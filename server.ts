@@ -1,0 +1,254 @@
+import http from 'node:http';
+import path from 'node:path';
+import express from 'express';
+import { WebSocket, WebSocketServer } from 'ws';
+import { createServer as createViteServer } from 'vite';
+import type { CallMode, PortalWsEvent } from './shared/types';
+import { loadConfig } from './server/config/env';
+import {
+  connectToMongoDB,
+  getMongoStatus,
+  isMongoConnected,
+} from './server/db/mongooseConnection';
+import { MongoClinicRepository } from './server/db/clinicRepository';
+import { LocalOnlySyncHook } from './server/integrations/sync/syncHook';
+import { BrowserWebSocketTransport } from './server/integrations/telephony/browserWsTransport';
+import { BrowserTestOutboundBridge } from './server/integrations/telephony/outboundBridge';
+import { RealtimeSyncHub } from './server/realtime/syncHub';
+import { NoShowAutoCallScheduler } from './server/scheduler/noShowScheduler';
+import { VoiceAgentSession } from './server/agent/voiceSession';
+import { computeCallCostSummary } from './server/agent/geminiCostTracker';
+import { resolveGeminiThinkingConfig } from './server/agent/thinkingConfig';
+import { createBookingsRouter } from './server/routes/bookingsRouter';
+import {
+  createPortalAuthRouter,
+  PortalAuthService,
+} from './server/routes/portalAuth';
+import { createPortalRouter } from './server/routes/portalRouter';
+
+async function bootstrap() {
+  const config = loadConfig();
+  const app = express();
+  app.use(express.json({ limit: '1mb' }));
+
+  // Phase 1: Single-Hospital MongoDB ONLY (via Mongoose). Never fall back to JSON or in-memory DB.
+  const repo = new MongoClinicRepository();
+  const syncHook = new LocalOnlySyncHook();
+  const outboundBridge = new BrowserTestOutboundBridge();
+  const syncHub = new RealtimeSyncHub();
+  const auth = new PortalAuthService(config.adminPasscode);
+
+  const mongoResult = await connectToMongoDB(config.mongodbUri);
+  if (!mongoResult.connected) {
+    console.error(
+      '[ClinicVoice] Start MongoDB (or check MONGODB_URI / Atlas IP whitelist) and click "Retry Connection" or restart the server.'
+    );
+  }
+
+  // Automatic No-Show Follow-Up Background Scheduler (runs every 30s when MongoDB is online)
+  const scheduler = new NoShowAutoCallScheduler({
+    repo,
+    syncHub,
+    outboundBridge,
+  });
+  scheduler.start();
+
+  // REST APIs (100% MongoDB-backed, single hospital)
+  app.use('/api/portal/auth', createPortalAuthRouter(auth));
+  app.use(
+    '/api/portal',
+    createPortalRouter({ repo, auth, syncHub, outboundBridge })
+  );
+  app.use('/api', createBookingsRouter(repo, config));
+
+  // Create HTTP server so Express and WebSockets share port 3000 cleanly
+  const server = http.createServer(app);
+
+  // WebSocket endpoints:
+  //   /ws/voice?mode=inbound|followup&followup_id=<id>
+  //   /ws/portal (real-time Admin Portal sync; auth via initial Bearer token frame)
+  const voiceWss = new WebSocketServer({ noServer: true });
+  const portalWss = new WebSocketServer({ noServer: true });
+
+  server.on('upgrade', (request, socket, head) => {
+    const urlPath = (request.url || '').split('?')[0];
+    if (urlPath === '/ws/voice') {
+      voiceWss.handleUpgrade(request, socket, head, (ws) => {
+        voiceWss.emit('connection', ws, request);
+      });
+    } else if (urlPath === '/ws/portal') {
+      portalWss.handleUpgrade(request, socket, head, (ws) => {
+        portalWss.emit('connection', ws, request);
+      });
+    }
+  });
+
+  voiceWss.on('connection', async (ws, request) => {
+    const transport = new BrowserWebSocketTransport(ws);
+
+    if (!isMongoConnected()) {
+      transport.sendEvent({
+        type: 'error',
+        message:
+          getMongoStatus().error ||
+          'MongoDB is not connected. Connect MongoDB before starting a voice call.',
+      });
+      transport.close();
+      return;
+    }
+
+    const parsedUrl = new URL(
+      request.url || '/ws/voice',
+      `http://localhost:${config.port}`
+    );
+    const modeParam = (parsedUrl.searchParams.get('mode') || 'inbound').trim();
+    const mode: CallMode = modeParam === 'followup' ? 'followup' : 'inbound';
+    const followupId =
+      (parsedUrl.searchParams.get('followup_id') || '').trim() || null;
+
+    const settings = await repo.getSettings();
+
+    let followupTask = null;
+    let followupAppointment = null;
+    if (mode === 'followup' && followupId) {
+      followupTask = await repo.getFollowupById(followupId);
+      if (!followupTask) {
+        transport.sendEvent({
+          type: 'error',
+          message: `Follow-up task "${followupId}" was not found.`,
+        });
+        transport.close();
+        return;
+      }
+      followupAppointment = await repo.getAppointmentById(
+        followupTask.appointment_id
+      );
+    }
+
+    const session = new VoiceAgentSession({
+      transport,
+      repo,
+      syncHook,
+      syncHub,
+      config,
+      settings,
+      mode,
+      followupTask,
+      followupAppointment,
+    });
+    void session.start();
+  });
+
+  portalWss.on('connection', (ws) => {
+    let authenticated = false;
+    let unregister: (() => void) | null = null;
+
+    const authTimeout = setTimeout(() => {
+      if (!authenticated) {
+        ws.close(4001, 'Authentication timeout');
+      }
+    }, 8_000);
+
+    ws.on('message', async (raw) => {
+      if (authenticated) return;
+      try {
+        const msg = JSON.parse(String(raw)) as {
+          type?: string;
+          token?: string;
+        };
+        if (msg.type !== 'auth' || !msg.token) {
+          ws.close(4001, 'Invalid auth message');
+          return;
+        }
+        const payload = auth.verifyToken(msg.token);
+        if (!payload) {
+          ws.close(4001, 'Invalid or expired token');
+          return;
+        }
+        if (!isMongoConnected()) {
+          ws.close(4003, 'MongoDB not connected');
+          return;
+        }
+
+        authenticated = true;
+        clearTimeout(authTimeout);
+        unregister = syncHub.registerPortalClient(ws);
+
+        const [settings, appointments, doctors, followups, callLogs] =
+          await Promise.all([
+            repo.getSettings(),
+            repo.listAppointments(),
+            repo.listDoctors(),
+            repo.listFollowups(),
+            repo.listCallLogs(),
+          ]);
+
+        const initEvent: PortalWsEvent = {
+          type: 'portal_init',
+          settings,
+          appointments,
+          doctors,
+          followups,
+          callLogs,
+          costSummary: computeCallCostSummary(callLogs),
+          activeCalls: syncHub.listActiveCalls(),
+          lastDoctorSyncAt: syncHub.getLastDoctorSyncAt(),
+        };
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify(initEvent));
+        }
+      } catch {
+        ws.close(4000, 'Malformed auth payload');
+      }
+    });
+
+    ws.once('close', () => {
+      clearTimeout(authTimeout);
+      if (unregister) unregister();
+    });
+  });
+
+  // Frontend serving: Vite middleware in development, static dist/ in production
+  if (config.nodeEnv !== 'production') {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  server.listen(config.port, '0.0.0.0', async () => {
+    console.info(
+      `[ClinicVoice] Server running on http://localhost:${config.port}`
+    );
+    if (isMongoConnected()) {
+      try {
+        const [settings, apptCount, doctors] = await Promise.all([
+          repo.getSettings(),
+          repo.countAppointments(),
+          repo.listDoctors({ activeOnly: true }),
+        ]);
+        console.info(
+          `[ClinicVoice] Single-Hospital Mode | Hospital: ${settings.hospital_name || '(not set yet — configure in Admin Portal)'} | Active Doctors: ${doctors.length} | Appointments: ${apptCount}`
+        );
+      } catch {
+        // Non-fatal startup log
+      }
+    }
+    const thinking = resolveGeminiThinkingConfig(config.geminiThinkingLevel);
+    console.info(
+      `[ClinicVoice] Model: ${config.geminiLiveModel} | Thinking: ${thinking.summary} (env GEMINI_THINKING_LEVEL=${config.geminiThinkingLevel}) | Voice: ${config.geminiLiveVoice} | MongoDB: ${isMongoConnected() ? 'CONNECTED' : 'DISCONNECTED'}`
+    );
+  });
+}
+
+bootstrap().catch((error) => {
+  console.error('[ClinicVoice] Fatal startup error:', error);
+  process.exit(1);
+});

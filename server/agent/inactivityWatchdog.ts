@@ -11,6 +11,7 @@ export type WatchdogIntakeField =
   | 'age'
   | 'phone'
   | 'service'
+  | 'doctor'
   | 'date'
   | 'time'
   | 'confirm';
@@ -29,7 +30,11 @@ export interface CallerUtteranceClassification {
 }
 
 export const DEFAULT_INACTIVITY_TIMEOUT_SECONDS = 30;
+export const DEFAULT_INACTIVITY_WARNING_GRACE_SECONDS = 18;
 export const DEFAULT_MAX_CALL_DURATION_SECONDS = 600;
+
+export const INACTIVITY_WARNING_LINE =
+  'Kya aap sun pa rahe hain? Agar aap bol rahe hain to kripya thoda zor se batayein, main sun rahi hoon.';
 
 export const INACTIVITY_CLOSING_LINE =
   'Lagta hai aap abhi vyast hain, isliye main call yahin samapt kar rahi hoon. Dhanyavaad! Aap kisi bhi samay dobara call karke appointment book kar sakte hain.';
@@ -46,6 +51,8 @@ export const OFF_TOPIC_REDIRECT_BY_FIELD: Record<WatchdogIntakeField, string> = 
     'Ji, pehle main aapka phone number note kar loon — kripya apna 10-digit mobile number batayein.',
   service:
     'Ji, pehle main aapki problem ya service note kar loon — aapko kis cheez ke liye appointment chahiye?',
+  doctor:
+    'Ji, pehle main doctor ka naam note kar loon — aap kis doctor se milna chahenge?',
   date: 'Ji, pehle main appointment ki date note kar loon — aapko kis din ki appointment chahiye?',
   time: 'Ji, pehle main appointment ka time note kar loon — aapko kis samay ka slot chahiye?',
   confirm:
@@ -79,14 +86,14 @@ const EXTRA_NOISE_TOKENS = new Set([
  * resets the inactivity watchdog regardless of which intake step we are on.
  */
 const RELATED_FLOW_PATTERNS: RegExp[] = [
-  // Booking / reschedule / cancel / inquiry intents
-  /\b(appointment|appoint|book|booking|schedule|reschedule|cancel|cancellation|slot|slots|visit|checkup|check-up|consultation|consult|opd|emergency|urgent|urgent care|followup|follow-up|karwana|karwani|karna|karni|badalna|badalni|milna|dikhana|dikha|ilaaj|ilaj|treatment|slip|token)\b/i,
+  // Booking / reschedule / cancel / inquiry intents (including "parcha" / "parchi" OPD slip)
+  /\b(appointment|appoint|book|booking|schedule|reschedule|cancel|cancellation|slot|slots|visit|checkup|check-up|consultation|consult|opd|emergency|urgent|urgent care|followup|follow-up|karwana|karwani|karna|karni|badalna|badalni|milna|dikhana|dikha|ilaaj|ilaj|treatment|slip|token|parcha|parchi|lagana|lagwana|banwana)\b/i,
   // Doctors, specialties, fees, timings, address, hospital info
   /\b(doctor|doctors|dr|specialist|dentist|dental|physician|ortho|orthopedic|orthopedics|dermatologist|dermatology|skin|cardio|cardiology|heart|pediatric|pediatrician|child|ent|gynae|gynecologist|physio|neuro|eye|ophthalmologist|surgeon|fee|fees|charge|charges|cost|price|kitna|kitni|paisa|paise|rupee|rupees|rs|timing|timings|open|opened|close|closed|hours|address|location|kahan|kaha|kidhar|pata|jagah|clinic|hospital|reception|callback|available|availability|kaun|kon|baithte|baithti|aate|aati|service|services|facility|facilities|test|tests|report|reports|xray|x-ray|lab|blood|ultrasound|scan)\b/i,
   // Symptoms & health concerns
-  /\b(pain|dard|ache|fever|bukhar|bukhaar|cough|khansi|cold|jukam|zukam|headache|migraine|stomach|pet|tooth|teeth|daant|dant|cavity|gum|allergy|rash|itching|khujli|bp|pressure|sugar|diabetes|chest|back|kamar|knee|ghutna|joint|jod|neck|gardan|ear|kaan|throat|gala|viral|infection|injury|chot|fracture|swelling|sujan|bleeding|dizzy|chakkar|vomit|ulti|problem|issue|bimari|tabiyat|tbiyat|sick|ill|unwell|health|medicine|dawai|dawa|tablet|prescription|cleaning|scaling|filling|root canal)\b/i,
-  // Devanagari equivalents
-  /(डॉक्टर|डाक्टर|फीस|चार्ज|टाइमिंग|समय|पता|लोकेशन|अपॉइंटमेंट|बुक|बुकिंग|कैंसल|रीशेड्यूल|स्लॉट|दर्द|बुखार|खांसी|जुकाम|दांत|इलाज|हॉस्पिटल|क्लिनिक|कितनी|कितना|कहाँ|कहां|कौन|सेवा|जांच|रिपोर्ट|दवाई|तबीयत|समस्या|परेशानी)/u,
+  /\b(pain|dard|ache|fever|bukhar|bukhaar|cough|khansi|cold|jukam|zukam|headache|migraine|stomach|pet|tooth|teeth|daant|dant|cavity|gum|allergy|rash|itching|khujli|bp|pressure|sugar|diabetes|chest|back|kamar|knee|ghutna|joint|jod|neck|gardan|ear|kaan|throat|gala|viral|infection|injury|injured|chot|fracture|swelling|sujan|bleeding|dizzy|chakkar|vomit|ulti|problem|issue|bimari|tabiyat|tbiyat|sick|ill|unwell|health|medicine|dawai|dawa|tablet|prescription|cleaning|scaling|filling|root canal|pair|pao|paon|foot|feet|leg|taang|ankle|takhna|sprain|moch|shoulder|kandha|wrist|bone|haddi)\b/i,
+  // Devanagari equivalents (including पर्चा/पर्ची, दिखाना, लगवाना, चेकअप, इलाज)
+  /(डॉक्टर|डाक्टर|फीस|चार्ज|टाइमिंग|समय|पता|लोकेशन|अपॉइंटमेंट|अपाइंटमेंट|पर्चा|पर्ची|लगाना|लगवाना|बनवाना|दिखाना|दिखवाना|बुक|बुकिंग|कैंसल|रद्द|रीशेड्यूल|स्लॉट|चेकअप|ओपीडी|दर्द|बुखार|खांसी|जुकाम|दांत|दाँत|पैर|चोट|हड्डी|घुटने|मोच|सूजन|इलाज|हॉस्पिटल|अस्पताल|क्लिनिक|कितनी|कितना|कहाँ|कहां|कौन|सेवा|जांच|जाँच|रिपोर्ट|दवाई|तबीयत|समस्या|परेशानी|मरीज)/u,
 ];
 
 /**
@@ -224,6 +231,40 @@ export function classifyCallerUtterance(
     };
   }
 
+  // 3b. Cross-field booking answers (Latin + Devanagari: age "मेरी उम्र 19 साल है" / "19 साल",
+  // phone number, date/time, or explicit name intro) MUST ALWAYS count as meaningful and never off-topic.
+  const normalizedDigitsText = cleanedText.replace(/[०-९]/g, (ch) =>
+    String('०१२३४५६७८९'.indexOf(ch))
+  );
+  const explicitNameIntro = NAME_INTRO_PATTERNS.some((p) => p.test(cleanedText));
+  const explicitAgeAnswer =
+    /\b(?:umar|umr|age)\b/i.test(normalizedDigitsText) ||
+    /\b\d{1,3}\s*(?:saal|sal|varsh|years?|yrs?|old)\b/i.test(normalizedDigitsText) ||
+    /(?:उम्र|उमर|साल|वर्ष|बरस)/u.test(normalizedDigitsText);
+  const explicitPhoneAnswer =
+    normalizedDigitsText.replace(/\D/g, '').length >= 10 ||
+    /(?:फोन|मोबाइल|नंबर)/u.test(normalizedDigitsText);
+  const explicitDateTimeAnswer =
+    /\b(?:aaj|kal|parso|today|tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b/i.test(
+      normalizedDigitsText
+    ) ||
+    /\b\d{1,2}(?::\d{2})?\s*(?:am|pm|baje)\b/i.test(normalizedDigitsText) ||
+    /(?:आज|कल|परसों|सुबह|दोपहर|शाम|बजे|तारीख)/u.test(normalizedDigitsText);
+
+  if (
+    explicitNameIntro ||
+    explicitAgeAnswer ||
+    explicitPhoneAnswer ||
+    explicitDateTimeAnswer
+  ) {
+    return {
+      category: 'meaningful_answer',
+      resetsWatchdog: true,
+      cleanedText,
+      reason: 'explicit_booking_field_answer',
+    };
+  }
+
   // 4. Field-specific relevance checks
   switch (currentField) {
     case 'greeting': {
@@ -269,9 +310,8 @@ export function classifyCallerUtterance(
           reason: 'caller_clarification',
         };
       }
-      // Plausible standalone name: 1-4 alphabetic words (e.g. "Krishna", "Krishna Gupta", "Dr Meera Nair")
-      // Reject long rambling sentences with no name/booking cues as off-topic.
-      const mostlyLetters = words.every((w) => /^[\p{L}.'-]+$/u.test(w));
+      // Plausible standalone name: 1-4 alphabetic words (Latin OR Devanagari including combining marks \p{M})
+      const mostlyLetters = words.every((w) => /^[\p{L}\p{M}.'-]+$/u.test(w));
       if (mostlyLetters && words.length >= 1 && words.length <= 4) {
         if (words.length === 1 && words[0].length < 3) {
           return {
@@ -351,6 +391,27 @@ export function classifyCallerUtterance(
         resetsWatchdog: false,
         cleanedText,
         reason: 'too_short_for_service',
+      };
+    }
+
+    case 'doctor': {
+      if (
+        CONFIRM_OR_CONTROL_PATTERNS.some((p) => p.test(cleanedText)) ||
+        words.length >= 2 ||
+        words[0].length >= 3
+      ) {
+        return {
+          category: 'meaningful_answer',
+          resetsWatchdog: true,
+          cleanedText,
+          reason: 'doctor_choice_or_clarification',
+        };
+      }
+      return {
+        category: 'noise_or_empty',
+        resetsWatchdog: false,
+        cleanedText,
+        reason: 'too_short_for_doctor',
       };
     }
 

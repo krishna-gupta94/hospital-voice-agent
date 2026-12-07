@@ -100,6 +100,11 @@ const AppointmentSchema = new Schema<BookingRecord>(
   { collection: 'appointments', versionKey: false }
 );
 AppointmentSchema.index({ appointment_date: 1, status: 1 });
+AppointmentSchema.index({
+  doctor_name: 1,
+  appointment_date: 1,
+  appointment_time: 1,
+});
 
 const FollowupCallSchema = new Schema<FollowupCallTask>(
   {

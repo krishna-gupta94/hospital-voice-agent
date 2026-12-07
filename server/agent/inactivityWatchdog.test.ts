@@ -14,6 +14,7 @@ import {
 import {
   classifyCallerUtterance,
   INACTIVITY_CLOSING_LINE,
+  INACTIVITY_WARNING_LINE,
 } from './inactivityWatchdog';
 
 class FakeClock implements TimerAdapter {
@@ -86,7 +87,7 @@ test('Classifier separates meaningful answers, related questions, background noi
   );
 });
 
-test('Acceptance Test 1 (Silence test): ~10s single reminder, NO 3rd repeat, ~30s polite closing line + automatic call end with inactivity_timeout', () => {
+test('Acceptance Test 1 (True-silence 2-stage test): 10s gentle reminder, 30s spoken warning + fresh 18s grace, then polite closing + inactivity_timeout', () => {
   const clock = new FakeClock();
   const silenceActions: SilenceAction[] = [];
   const timeoutActions: WatchdogTimeoutAction[] = [];
@@ -113,6 +114,7 @@ test('Acceptance Test 1 (Silence test): ~10s single reminder, NO 3rd repeat, ~30
       timers: clock,
       silenceWaitMs: 10_000,
       inactivityTimeoutMs: 30_000,
+      inactivityWarningGraceMs: 18_000,
       maxCallDurationMs: 600_000,
     }
   );
@@ -139,12 +141,12 @@ test('Acceptance Test 1 (Silence test): ~10s single reminder, NO 3rd repeat, ~30
   assert.equal(ctrl.getCurrentField(), 'name');
 
   // Caller stays completely silent
-  // At t=15.9s (9.9s after question): no reminder yet
+  // At t=15.9s (9.9s true silence): no reminder yet
   clock.advance(9_900);
   assert.equal(silenceActions.length, 0);
   assert.equal(timeoutActions.length, 0);
 
-  // At t=16s (10s after question): 1st and ONLY reminder fires!
+  // At t=16s (10s true silence): 1st and ONLY gentle reminder fires on 'name'!
   clock.advance(100);
   assert.equal(silenceActions.length, 1);
   assert.deepEqual(silenceActions[0], {
@@ -153,20 +155,42 @@ test('Acceptance Test 1 (Silence test): ~10s single reminder, NO 3rd repeat, ~30
     askedCount: 2,
   });
 
-  // Agent speaks reminder and finishes at t=18s
+  // Agent speaks reminder for 2s (timer PAUSED during AGENT_SPEAKING) and finishes at t=18s
   const rem = ctrl.shouldForwardModelAudio();
   assert.equal(rem.allowed, true);
   clock.advance(2_000);
-  ctrl.onGeminiTurnComplete('Kripya apna poora naam bata dijiye?');
+  ctrl.onGeminiTurnComplete('Maaf kijiye, shayad awaaz nahi aayi — kripya apna poora naam bata dijiye.');
   ctrl.onAgentPlaybackDone(rem.responseId);
 
-  // At t=33.9s (29.9s since lastMeaningfulResponseAt=4s): NO 3rd repeat, NO timeout yet
-  clock.advance(15_900);
+  // 19.9s more true silence (29.9s total true silence): NO warning and NO timeout yet!
+  clock.advance(19_900);
   assert.equal(silenceActions.length, 1);
   assert.equal(ctrl.getAskedCount('name'), 2);
   assert.equal(timeoutActions.length, 0);
 
-  // At t=34s (exact 30s since lastMeaningfulResponseAt=4s): watchdog TIMEOUT fires!
+  // At 30s total true silence (t=38s): Stage 1 spoken WARNING fires (NOT immediate hangup!)
+  clock.advance(100);
+  assert.equal(silenceActions.length, 2);
+  assert.deepEqual(silenceActions[1], {
+    kind: 'inactivity_warning',
+    field: 'name',
+    warningLine: INACTIVITY_WARNING_LINE,
+  });
+  assert.equal(timeoutActions.length, 0);
+
+  // Agent speaks warning line for 3s (timer PAUSED) and finishes at t=41s -> fresh 18s grace starts!
+  const warnAudio = ctrl.shouldForwardModelAudio();
+  assert.equal(warnAudio.allowed, true);
+  clock.advance(3_000);
+  ctrl.onGeminiTurnComplete(INACTIVITY_WARNING_LINE);
+  ctrl.onAgentPlaybackDone(warnAudio.responseId);
+
+  // 17.9s of silence after warning -> STILL ALIVE!
+  clock.advance(17_900);
+  assert.equal(timeoutActions.length, 0);
+  assert.equal(endedCalls.length, 0);
+
+  // Full 18s of complete silence after warning -> watchdog TIMEOUT fires!
   clock.advance(100);
   assert.equal(timeoutActions.length, 1);
   assert.equal(timeoutActions[0].reason, 'inactivity_timeout');
@@ -181,13 +205,13 @@ test('Acceptance Test 1 (Silence test): ~10s single reminder, NO 3rd repeat, ~30
   assert.equal(done.action, 'end_call_immediately');
   assert.equal(endedCalls.length, 1);
   assert.equal(endedCalls[0].code, 'inactivity_timeout');
-  assert.equal(silenceActions.length, 1); // Never repeated a 3rd time!
   assert.ok(logs.some((l) => l.includes('watchdog: reset')));
   assert.ok(logs.some((l) => l.includes('watchdog: reminder sent')));
+  assert.ok(logs.some((l) => l.includes('watchdog: warning sent')));
   assert.ok(logs.some((l) => l.includes('watchdog: TIMEOUT — closing call')));
 });
 
-test('Acceptance Test 2 (Noise-only test): claps/TV/VAD spikes NEVER stop reminder or reset 30s timer -> auto-ends at ~30s', () => {
+test('Acceptance Test 2 (Noise-only ASR tags): [noise]/(applause)/uh tags NEVER stop reminder or reset timer -> warning + 18s grace -> inactivity_timeout', () => {
   const clock = new FakeClock();
   const silenceActions: SilenceAction[] = [];
   const timeoutActions: WatchdogTimeoutAction[] = [];
@@ -203,6 +227,7 @@ test('Acceptance Test 2 (Noise-only test): claps/TV/VAD spikes NEVER stop remind
       timers: clock,
       silenceWaitMs: 10_000,
       inactivityTimeoutMs: 30_000,
+      inactivityWarningGraceMs: 18_000,
     }
   );
 
@@ -220,7 +245,7 @@ test('Acceptance Test 2 (Noise-only test): claps/TV/VAD spikes NEVER stop remind
   ctrl.onAgentPlaybackDone(nameQ.responseId);
   const anchor = ctrl.getLastMeaningfulResponseAt();
 
-  // Repeated background noise (raw VAD + claps + TV tags) throughout the 30s window
+  // Repeated non-speech ASR noise tags throughout the silence window
   for (const noise of [
     '[noise]',
     '(applause) clapping',
@@ -228,23 +253,30 @@ test('Acceptance Test 2 (Noise-only test): claps/TV/VAD spikes NEVER stop remind
     '(music) hmm',
   ]) {
     clock.advance(3_000);
-    ctrl.onRawVadActivity();
     const outcome = ctrl.onCallerTranscript(noise);
     assert.equal(outcome.action, 'noise_ignored');
-    // Noise NEVER resets lastMeaningfulResponseAt
     assert.equal(ctrl.getLastMeaningfulResponseAt(), anchor);
   }
 
-  // Reminder STILL fired at 10s despite continuous noise!
+  // Reminder STILL fired at 10s despite continuous noise tags!
   assert.equal(silenceActions.length, 1);
+  assert.equal(silenceActions[0].kind, 'reminder');
   const rem = ctrl.shouldForwardModelAudio();
   ctrl.onGeminiTurnComplete('Kripya apna naam batayein?');
   ctrl.onAgentPlaybackDone(rem.responseId);
 
-  // More noise up to 30s -> timeout STILL fires on time!
-  clock.advance(18_000);
-  ctrl.onRawVadActivity();
+  // Advance remaining 20s true silence -> spoken warning fires!
+  clock.advance(20_000);
+  assert.equal(silenceActions.length, 2);
+  assert.equal(silenceActions[1].kind, 'inactivity_warning');
+  const warnAudio = ctrl.shouldForwardModelAudio();
+  ctrl.onGeminiTurnComplete(INACTIVITY_WARNING_LINE);
+  ctrl.onAgentPlaybackDone(warnAudio.responseId);
+
+  // More noise tags during 18s grace -> STILL ignored, timeout fires at 18s!
+  clock.advance(10_000);
   assert.equal(ctrl.onCallerTranscript('(clapping) [noise]').action, 'noise_ignored');
+  clock.advance(8_000);
   assert.equal(timeoutActions.length, 1);
   assert.equal(timeoutActions[0].reason, 'inactivity_timeout');
 
@@ -356,15 +388,16 @@ test('Acceptance Test 3 (Normal flow test): timely answers complete full booking
   assert.equal(endedCalls[0].code, 'closing_silence_timeout');
 });
 
-test('Acceptance Test 4 (Off-topic test): redirects politely ONCE without resetting 30s timer, then closes with inactivity_timeout', () => {
+test('Acceptance Test 4 (Off-topic test): redirects politely ONCE without resetting silence counter, then warning + 18s grace + inactivity_timeout', () => {
   const clock = new FakeClock();
+  const silenceActions: SilenceAction[] = [];
   const redirects: OffTopicRedirectAction[] = [];
   const timeoutActions: WatchdogTimeoutAction[] = [];
   const endedCalls: Array<{ reason: string; code: CallEndReason }> = [];
 
   const ctrl = new ConversationController(
     {
-      onSilenceAction: () => {},
+      onSilenceAction: (a) => silenceActions.push(a),
       onOffTopicRedirect: (r) => redirects.push(r),
       onWatchdogTimeout: (t) => timeoutActions.push(t),
       onAutoEndCall: (reason, code) => endedCalls.push({ reason, code }),
@@ -373,6 +406,7 @@ test('Acceptance Test 4 (Off-topic test): redirects politely ONCE without resett
       timers: clock,
       silenceWaitMs: 10_000,
       inactivityTimeoutMs: 30_000,
+      inactivityWarningGraceMs: 18_000,
     }
   );
 
@@ -393,7 +427,7 @@ test('Acceptance Test 4 (Off-topic test): redirects politely ONCE without resett
   ctrl.onAgentPlaybackDone(nameQ.responseId);
   assert.equal(ctrl.getCurrentField(), 'name');
 
-  // Off-topic #1 at t=8s -> polite redirect ONCE, timer MUST NOT reset!
+  // Off-topic #1 at t=8s (4s of true silence elapsed) -> polite redirect ONCE, timer MUST NOT reset!
   clock.advance(4_000);
   const off1 = ctrl.onCallerTranscript('Aaj mausam bahut accha hai baarish ho rahi hai');
   assert.equal(off1.action, 'off_topic_redirect');
@@ -420,8 +454,24 @@ test('Acceptance Test 4 (Off-topic test): redirects politely ONCE without resett
   // Model output stays locked (no off-topic token burn)
   assert.equal(ctrl.shouldForwardModelAudio().allowed, false);
 
-  // At t=32s (exact 30s from lastMeaningfulResponseAt=2s): watchdog TIMEOUT fires!
-  clock.advance(12_000);
+  // 1s later (10s since redirect finished): reminder fires; complete reminder
+  clock.advance(1_000);
+  const rem = ctrl.shouldForwardModelAudio();
+  if (rem.allowed) {
+    ctrl.onGeminiTurnComplete('Kripya apna poora naam batayein.');
+    ctrl.onAgentPlaybackDone(rem.responseId);
+  }
+
+  // Advance remaining 16s true silence (4 + 10 + 16 = 30s total true silence) -> warning fires!
+  clock.advance(16_000);
+  assert.ok(silenceActions.some((a) => a.kind === 'inactivity_warning'));
+  const warnAudio = ctrl.shouldForwardModelAudio();
+  assert.equal(warnAudio.allowed, true);
+  ctrl.onGeminiTurnComplete(INACTIVITY_WARNING_LINE);
+  ctrl.onAgentPlaybackDone(warnAudio.responseId);
+
+  // Full 18s grace silence -> watchdog TIMEOUT fires!
+  clock.advance(18_000);
   assert.equal(timeoutActions.length, 1);
   assert.equal(timeoutActions[0].reason, 'inactivity_timeout');
 

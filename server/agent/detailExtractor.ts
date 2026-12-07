@@ -17,7 +17,7 @@ export function normalizePhoneDigits(raw: string): string {
 
 export function isValidPhone(raw: string): boolean {
   const digits = normalizePhoneDigits(raw);
-  return digits.length >= 10 && digits.length <= 15;
+  return digits.length === 10;
 }
 
 export function formatPhoneDisplay(raw: string): string {
@@ -26,6 +26,34 @@ export function formatPhoneDisplay(raw: string): string {
     return `${digits.slice(0, 5)} ${digits.slice(5)}`;
   }
   return digits || raw.trim();
+}
+
+/**
+ * Formats an ISO calendar date (`YYYY-MM-DD`) into a clear spoken/readable form
+ * like `"10 December 2026"` so the agent always reads back the exact resolved date.
+ */
+export function formatReadableCalendarDate(isoDate: string): string {
+  const match = String(isoDate || '')
+    .trim()
+    .match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!match) return String(isoDate || '').trim();
+  const year = Number(match[1]);
+  const monthIdx = Number(match[2]) - 1;
+  const day = Number(match[3]);
+  const d = new Date(year, monthIdx, day);
+  if (
+    Number.isNaN(d.getTime()) ||
+    d.getFullYear() !== year ||
+    d.getMonth() !== monthIdx ||
+    d.getDate() !== day
+  ) {
+    return String(isoDate || '').trim();
+  }
+  return d.toLocaleDateString('en-IN', {
+    day: 'numeric',
+    month: 'long',
+    year: 'numeric',
+  });
 }
 
 export function isFullName(raw: string): boolean {
@@ -129,3 +157,97 @@ export function mergeCollectedDetails(
 
   return next;
 }
+
+/**
+ * Lightweight deterministic server-side extraction of patient details from a
+ * finalized caller utterance so the receptionist UI & Admin Portal update live
+ * without forcing Gemini to invoke `update_collected_details` on every turn.
+ */
+export function extractDetailsFromTurn(
+  current: CollectedDetails,
+  callerText: string,
+  currentField: string
+): Partial<CollectedDetails> {
+  const text = String(callerText || '').trim();
+  if (!text) return {};
+  const patch: Partial<CollectedDetails> = {};
+
+  if (current.intent === 'unknown') {
+    if (/reschedule|badal|shift|change\s+(?:my\s+)?appointment/i.test(text)) {
+      patch.intent = 'reschedule';
+    } else if (/cancel|radd/i.test(text)) {
+      patch.intent = 'cancel';
+    } else if (/book|appointment|slot|milna|dikha/i.test(text)) {
+      patch.intent = 'booking';
+    }
+  }
+
+  // Phone: detect 10-digit Indian mobile numbers anywhere in speech
+  const digitsOnly = normalizePhoneDigits(text);
+  if (
+    !current.phone &&
+    (currentField === 'phone' || digitsOnly.length === 10) &&
+    isValidPhone(digitsOnly)
+  ) {
+    patch.phone = formatPhoneDisplay(digitsOnly);
+  }
+
+  // Age: detect age when prompted or explicitly stated ("32 saal", "age 32", "32 years")
+  if (!current.age) {
+    const explicitAge = text.match(
+      /(?:umar|umr|age(?:\s+is)?|i\s*am|main)\s*(\d{1,3})\b|\b(\d{1,3})\s*(?:saal|years?|yrs?)\b/i
+    );
+    const candidateAge = explicitAge
+      ? parseAge(explicitAge[1] || explicitAge[2])
+      : currentField === 'age'
+        ? parseAge(text)
+        : null;
+    if (candidateAge !== null) {
+      patch.age = String(candidateAge);
+    }
+  }
+
+  // Name: extract full name when prompted for name or explicitly stated ("mera naam X Y hai" / "my name is X Y")
+  if (!current.name) {
+    const stripTrailingCopula = (value: string): string =>
+      value
+        .replace(/[.!?,।]+$/g, '')
+        .replace(
+          /(?:\s+(?:hai|he|hain|hoon|hu|hun|ji|jee|sir|mam|madam|है|हैं|हूँ|हूं|जी))+[.!?,।]*$/iu,
+          ''
+        )
+        .trim();
+
+    const explicitName = text.match(
+      /(?:mera\s+(?:poora\s+|pura\s+)?naam|my\s+(?:full\s+)?name\s+is|i\s+am|this\s+is)\s+([a-zA-Z]+(?:\s+[a-zA-Z]+){1,3})/i
+    );
+    if (explicitName?.[1]) {
+      const candidate = stripTrailingCopula(explicitName[1]);
+      if (isFullName(candidate)) {
+        patch.name = candidate;
+      }
+    } else if (currentField === 'name') {
+      const cleaned = stripTrailingCopula(
+        text
+          .replace(/^(?:ji|haan|yes|hello|namaste)[,\s]+/i, '')
+          .replace(/[^a-zA-Z\s]/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim()
+      );
+      if (isFullName(cleaned) && cleaned.split(' ').length <= 4) {
+        patch.name = cleaned;
+      }
+    }
+  }
+
+  // Time: detect explicit time like "11:00 AM", "4:30 pm", "11 baje"
+  if (!current.time && (currentField === 'time' || /\b\d{1,2}(?::\d{2})?\s*(?:am|pm|baje)\b/i.test(text))) {
+    const timeMatch = text.match(/\b(\d{1,2}(?::\d{2})?\s*(?:am|pm|baje))\b/i);
+    if (timeMatch?.[1]) {
+      patch.time = timeMatch[1].trim();
+    }
+  }
+
+  return patch;
+}
+

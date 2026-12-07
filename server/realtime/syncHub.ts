@@ -11,6 +11,8 @@ import type {
 } from '../../shared/types';
 
 type DoctorChangeListener = (doctors: DoctorRecord[]) => void;
+type AppointmentChangeListener = (appointments: BookingRecord[]) => void;
+type SettingsChangeListener = (settings: HospitalSettings) => void;
 
 /**
  * RealtimeSyncHub bridges Voice Agent sessions, Admin Portal REST routes,
@@ -21,6 +23,8 @@ export class RealtimeSyncHub {
   private readonly portalClients = new Set<WebSocket>();
   private readonly activeCalls = new Map<string, ActiveCallSnapshot>();
   private readonly doctorListeners = new Set<DoctorChangeListener>();
+  private readonly appointmentListeners = new Set<AppointmentChangeListener>();
+  private readonly settingsListeners = new Set<SettingsChangeListener>();
   private lastDoctorSyncAt: string = new Date().toISOString();
 
   registerPortalClient(ws: WebSocket): () => void {
@@ -68,6 +72,20 @@ export class RealtimeSyncHub {
     };
   }
 
+  onAppointmentsChanged(listener: AppointmentChangeListener): () => void {
+    this.appointmentListeners.add(listener);
+    return () => {
+      this.appointmentListeners.delete(listener);
+    };
+  }
+
+  onSettingsChanged(listener: SettingsChangeListener): () => void {
+    this.settingsListeners.add(listener);
+    return () => {
+      this.settingsListeners.delete(listener);
+    };
+  }
+
   notifyBookingCreated(booking: BookingRecord): number {
     const delivered = this.broadcast({
       type: 'booking_created',
@@ -80,10 +98,18 @@ export class RealtimeSyncHub {
   }
 
   notifyAppointmentsChanged(appointments: BookingRecord[]): number {
-    return this.broadcast({
+    const delivered = this.broadcast({
       type: 'appointments_changed',
       appointments,
     });
+    for (const listener of this.appointmentListeners) {
+      try {
+        listener(appointments);
+      } catch (error) {
+        console.error('[RealtimeSyncHub] Appointment listener error:', error);
+      }
+    }
+    return delivered;
   }
 
   notifyDoctorsChanged(doctors: DoctorRecord[]): string {
@@ -130,6 +156,13 @@ export class RealtimeSyncHub {
       type: 'settings_changed',
       settings,
     });
+    for (const listener of this.settingsListeners) {
+      try {
+        listener(settings);
+      } catch (error) {
+        console.error('[RealtimeSyncHub] Settings listener error:', error);
+      }
+    }
   }
 
   notifyCallStarted(snapshot: ActiveCallSnapshot): void {
@@ -153,6 +186,17 @@ export class RealtimeSyncHub {
     this.broadcast({
       type: 'call_details_update',
       call: snapshot,
+    });
+  }
+
+  notifySyncError(message: string, bookingId?: string): void {
+    console.error(
+      `[RealtimeSyncHub] Sync error${bookingId ? ` (${bookingId})` : ''}: ${message}`
+    );
+    this.broadcast({
+      type: 'sync_error',
+      message,
+      bookingId,
     });
   }
 

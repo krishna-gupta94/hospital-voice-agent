@@ -75,7 +75,7 @@ export function extractMeaningfulWords(rawTranscript: string): string[] {
   const cleaned = String(rawTranscript || '')
     // Remove bracketed non-speech ASR tags like [noise], (cough), <inaudible>
     .replace(/\[[^\]]*\]|\([^)]*\)|<[^>]*>/g, ' ')
-    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .replace(/[^\p{L}\p{M}\p{N}\s]/gu, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 

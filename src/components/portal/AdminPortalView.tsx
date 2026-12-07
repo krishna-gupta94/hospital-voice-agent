@@ -302,6 +302,9 @@ export function AdminPortalView({
             prev.filter((c) => c.sessionId !== msg.sessionId)
           );
           break;
+        case 'sync_error':
+          setActionError(msg.message);
+          break;
       }
     };
 

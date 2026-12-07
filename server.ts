@@ -11,6 +11,7 @@ import {
   isMongoConnected,
 } from './server/db/mongooseConnection';
 import { MongoClinicRepository } from './server/db/clinicRepository';
+import { CachedClinicDataStore } from './server/db/clinicCache';
 import { LocalOnlySyncHook } from './server/integrations/sync/syncHook';
 import { BrowserWebSocketTransport } from './server/integrations/telephony/browserWsTransport';
 import { BrowserTestOutboundBridge } from './server/integrations/telephony/outboundBridge';
@@ -31,18 +32,45 @@ async function bootstrap() {
   const app = express();
   app.use(express.json({ limit: '1mb' }));
 
-  // Phase 1: Single-Hospital MongoDB ONLY (via Mongoose). Never fall back to JSON or in-memory DB.
-  const repo = new MongoClinicRepository();
+  // Phase 1: Single-Hospital MongoDB ONLY (via Mongoose) + RAM Prefetch Cache for <50ms live tool lookups.
+  const mongoRepo = new MongoClinicRepository();
   const syncHook = new LocalOnlySyncHook();
   const outboundBridge = new BrowserTestOutboundBridge();
   const syncHub = new RealtimeSyncHub();
   const auth = new PortalAuthService(config.adminPasscode);
+  const repo = new CachedClinicDataStore(mongoRepo, {
+    onBackgroundError: (failure) => {
+      syncHub.notifySyncError(
+        `Background MongoDB ${failure.operation} failed for booking ${failure.bookingId}: ${failure.error}`,
+        failure.bookingId
+      );
+    },
+  });
+
+  // Keep RAM cache immediately consistent whenever Admin Portal edits doctors, appointments, or settings
+  syncHub.onDoctorsChanged((doctors) => repo.syncDoctorsFromExternal(doctors));
+  syncHub.onAppointmentsChanged((appointments) =>
+    repo.syncAppointmentsFromExternal(appointments)
+  );
+  syncHub.onSettingsChanged((settings) =>
+    repo.syncSettingsFromExternal(settings)
+  );
 
   const mongoResult = await connectToMongoDB(config.mongodbUri);
   if (!mongoResult.connected) {
     console.error(
       '[ClinicVoice] Start MongoDB (or check MONGODB_URI / Atlas IP whitelist) and click "Retry Connection" or restart the server.'
     );
+  } else {
+    try {
+      const t0 = Date.now();
+      await repo.prefetch(true);
+      console.info(
+        `[ClinicVoice] In-memory cache prefetched from MongoDB in ${Date.now() - t0}ms`
+      );
+    } catch (err) {
+      console.error('[ClinicVoice] Initial cache prefetch failed:', err);
+    }
   }
 
   // Automatic No-Show Follow-Up Background Scheduler (runs every 30s when MongoDB is online)

@@ -1,4 +1,9 @@
-import type { CallEndReason, CallMode, CollectedDetails } from '../../shared/types';
+import type {
+  BookingRecord,
+  CallEndReason,
+  CallMode,
+  CollectedDetails,
+} from '../../shared/types';
 import {
   evaluateBufferedSpeechAfterPlayback,
   isRealMeaningfulSpeech,
@@ -7,11 +12,36 @@ import {
 import {
   classifyCallerUtterance,
   DEFAULT_INACTIVITY_TIMEOUT_SECONDS,
+  DEFAULT_INACTIVITY_WARNING_GRACE_SECONDS,
   DEFAULT_MAX_CALL_DURATION_SECONDS,
   getOffTopicRedirectLine,
   INACTIVITY_CLOSING_LINE,
+  INACTIVITY_WARNING_LINE,
   MAX_DURATION_CLOSING_LINE,
 } from './inactivityWatchdog';
+import {
+  deduplicateReplySentences,
+  detectAskedFieldInAgentText,
+  hasCrossTurnDuplicateSentence,
+  isConfirmationSummaryRequest,
+  isRepeatedGreetingUtterance,
+  sanitizeAgentUtterance,
+} from './replyCompleteness';
+import type { LockableField } from './collectedState';
+import {
+  CLARIFICATION_LINE,
+  mapLockableFieldToIntakeStep,
+  validateOutboundSpeech,
+} from './outboundSpeechGuard';
+
+export interface OutboundGuardContextSnapshot {
+  details: CollectedDetails;
+  savedBooking?: BookingRecord | null;
+  lockedFields: ReadonlySet<LockableField>;
+  hospitalCallbackNumber?: string;
+  isSlotConflictTurn?: boolean;
+  now?: Date;
+}
 
 export type ConversationState =
   | 'AGENT_SPEAKING'
@@ -25,13 +55,21 @@ export type IntakeFieldKey =
   | 'age'
   | 'phone'
   | 'service'
+  | 'doctor'
   | 'date'
   | 'time'
   | 'confirm';
 
 export type SilenceAction =
   | { kind: 'reminder'; field: IntakeFieldKey; askedCount: number }
-  | { kind: 'wait_notice'; field: IntakeFieldKey };
+  | { kind: 'wait_notice'; field: IntakeFieldKey }
+  | { kind: 'inactivity_warning'; field: IntakeFieldKey; warningLine: string };
+
+export type CallerActivitySource =
+  | 'audio_vad'
+  | 'partial_transcript'
+  | 'final_transcript'
+  | 'state_update';
 
 export interface WatchdogTimeoutAction {
   reason: 'inactivity_timeout' | 'max_duration';
@@ -111,22 +149,50 @@ const DEFAULT_TIMERS: TimerAdapter = {
 export const SILENCE_WAIT_MS = 10_000;
 export const CLOSING_WAIT_MS = 5_000;
 export const INACTIVITY_TIMEOUT_MS = DEFAULT_INACTIVITY_TIMEOUT_SECONDS * 1_000;
+export const INACTIVITY_WARNING_GRACE_MS =
+  DEFAULT_INACTIVITY_WARNING_GRACE_SECONDS * 1_000;
+export const RECENT_ACTIVITY_GUARD_MS = 5_000;
 export const MAX_CALL_DURATION_MS = DEFAULT_MAX_CALL_DURATION_SECONDS * 1_000;
 export const PLAYBACK_FALLBACK_MS = 15_000;
 export const WATCHDOG_CLOSING_FALLBACK_MS = 12_000;
 
+export const INTAKE_FIELD_ORDER: readonly IntakeFieldKey[] = [
+  'greeting',
+  'name',
+  'age',
+  'phone',
+  'service',
+  'doctor',
+  'date',
+  'time',
+  'confirm',
+] as const;
+
 /**
- * Returns the next uncollected booking field in strict intake order.
+ * Returns the next uncollected booking field in strict intake order:
+ * name -> age -> phone -> service -> doctor -> date -> time -> confirm.
  */
 export function getNextMissingField(
   details: CollectedDetails,
   greetingDone: boolean
 ): IntakeFieldKey {
-  if (!greetingDone) return 'greeting';
+  const hasProgressedPastGreeting = Boolean(
+    greetingDone ||
+      details.name.trim() ||
+      details.age.trim() ||
+      details.phone.trim() ||
+      details.service.trim() ||
+      details.doctor_name.trim() ||
+      details.date.trim() ||
+      details.time.trim() ||
+      (details.intent && details.intent !== 'unknown')
+  );
+  if (!hasProgressedPastGreeting) return 'greeting';
   if (!details.name) return 'name';
   if (!details.age) return 'age';
   if (!details.phone) return 'phone';
   if (!details.service) return 'service';
+  if (!details.doctor_name) return 'doctor';
   if (!details.date) return 'date';
   if (!details.time) return 'time';
   return 'confirm';
@@ -135,7 +201,7 @@ export function getNextMissingField(
 export function normalizeUtterance(text: string): string {
   return text
     .toLowerCase()
-    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .replace(/[^\p{L}\p{M}\p{N}\s]/gu, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -203,40 +269,59 @@ export class ConversationController {
   private currentTurnKind:
     | 'greeting'
     | 'reply'
+    | 'recovery'
+    | 'bridging'
     | 'silence_reminder'
     | 'silence_wait_notice'
+    | 'inactivity_warning'
     | 'off_topic_redirect'
     | 'watchdog_closing' = 'greeting';
   private lastCompletedTurnKind:
     | 'greeting'
     | 'reply'
+    | 'recovery'
+    | 'bridging'
     | 'silence_reminder'
     | 'silence_wait_notice'
+    | 'inactivity_warning'
     | 'off_topic_redirect'
     | 'watchdog_closing' = 'greeting';
   private geminiTurnStreaming = false;
   private dropCurrentGeminiTurn = false;
+  private intraTurnDedupTriggered = false;
   private currentTurnHadAudio = false;
   private waitingForPlaybackResponseId: number | null = null;
 
   // Repetition guard & per-field ask tracking
   private greetingCompleted = false;
+  private greetingSpokenCount = 0;
   private currentField: IntakeFieldKey = 'greeting';
   private askedCountByField = new Map<IntakeFieldKey, number>();
+  private stepQuestionsEmitted = new Set<IntakeFieldKey>();
+  private confirmationLocked = false;
+  private pendingChangeField: LockableField | null = null;
+  private nonBridgingResponseEmittedSinceCallerTurn = false;
+  private bridgingEmittedSinceCallerTurn = false;
+  private guardContext: OutboundGuardContextSnapshot | null = null;
   private reminderUsedForField = new Set<IntakeFieldKey>();
   private waitNoticeUsedForField = new Set<IntakeFieldKey>();
   private offTopicRedirectSentForField = new Set<IntakeFieldKey>();
   private lastAgentUtterance = '';
   private lastAgentField: IntakeFieldKey | null = null;
+  private lastAgentAskedField: IntakeFieldKey | null = null;
   private callerSpokeSinceLastAgent = false;
   private hasCallerTranscriptOrSpeech = false;
 
-  // Dedicated post-completion auto-closing state (kept strictly separate from 30s watchdog)
+  // Dedicated post-completion auto-closing state (kept strictly separate from inactivity watchdog)
   private pendingCloseAfterPlayback = false;
   private closingTimer: ReturnType<typeof setTimeout> | null = null;
 
-  // Server-side Inactivity Watchdog & Max Call Duration
+  // Server-side Inactivity Watchdog & Max Call Duration (true-silence-only)
   private lastMeaningfulResponseAt = 0;
+  private lastCallerActivityAt = 0;
+  private silenceStartedAt = -1;
+  private trueSilenceElapsedMs = 0;
+  private inactivityWarningSent = false;
   private inactivityTimer: ReturnType<typeof setTimeout> | null = null;
   private maxDurationTimer: ReturnType<typeof setTimeout> | null = null;
   private watchdogClosingFallbackTimer: ReturnType<typeof setTimeout> | null =
@@ -260,6 +345,8 @@ export class ConversationController {
   private readonly silenceWaitMs: number;
   private readonly closingWaitMs: number;
   private readonly inactivityTimeoutMs: number;
+  private readonly inactivityWarningGraceMs: number;
+  private readonly recentActivityGuardMs: number;
   private readonly maxCallDurationMs: number;
   private readonly mode: CallMode;
 
@@ -270,6 +357,8 @@ export class ConversationController {
       silenceWaitMs?: number;
       closingWaitMs?: number;
       inactivityTimeoutMs?: number;
+      inactivityWarningGraceMs?: number;
+      recentActivityGuardMs?: number;
       maxCallDurationMs?: number;
       mode?: CallMode;
     }
@@ -280,10 +369,15 @@ export class ConversationController {
     this.closingWaitMs = options?.closingWaitMs ?? CLOSING_WAIT_MS;
     this.inactivityTimeoutMs =
       options?.inactivityTimeoutMs ?? INACTIVITY_TIMEOUT_MS;
+    this.inactivityWarningGraceMs =
+      options?.inactivityWarningGraceMs ?? INACTIVITY_WARNING_GRACE_MS;
+    this.recentActivityGuardMs =
+      options?.recentActivityGuardMs ?? RECENT_ACTIVITY_GUARD_MS;
     this.maxCallDurationMs =
       options?.maxCallDurationMs ?? MAX_CALL_DURATION_MS;
     this.mode = options?.mode ?? 'inbound';
     this.lastMeaningfulResponseAt = this.now();
+    this.lastCallerActivityAt = this.now();
   }
 
   private now(): number {
@@ -310,8 +404,24 @@ export class ConversationController {
     return this.currentField;
   }
 
+  hasGreetingBeenSpoken(): boolean {
+    return this.greetingCompleted;
+  }
+
+  getGreetingSpokenCount(): number {
+    return this.greetingSpokenCount;
+  }
+
   getLastMeaningfulResponseAt(): number {
     return this.lastMeaningfulResponseAt;
+  }
+
+  getLastCallerActivityAt(): number {
+    return this.lastCallerActivityAt;
+  }
+
+  isInactivityWarningSent(): boolean {
+    return this.inactivityWarningSent;
   }
 
   isWatchdogClosing(): boolean {
@@ -322,8 +432,137 @@ export class ConversationController {
     return this.pendingCloseAfterPlayback;
   }
 
+  isGeminiTurnStreaming(): boolean {
+    return this.geminiTurnStreaming;
+  }
+
+  hasStepQuestionBeenEmitted(step: IntakeFieldKey): boolean {
+    return this.stepQuestionsEmitted.has(step);
+  }
+
+  markStepQuestionEmitted(step: IntakeFieldKey): void {
+    this.stepQuestionsEmitted.add(step);
+  }
+
+  getStepQuestionsEmitted(): ReadonlySet<IntakeFieldKey> {
+    return new Set(this.stepQuestionsEmitted);
+  }
+
+  isConfirmationLocked(): boolean {
+    return this.confirmationLocked;
+  }
+
+  getPendingChangeField(): LockableField | null {
+    return this.pendingChangeField;
+  }
+
+  /**
+   * Hard-locks confirmation once the caller confirms (Rule 3):
+   * the confirmation summary can NEVER be emitted again and no confirmed field
+   * can be re-asked unless the caller explicitly volunteers a single-field change.
+   */
+  lockConfirmation(): void {
+    this.confirmationLocked = true;
+    this.pendingChangeField = null;
+    this.stepQuestionsEmitted.add('confirm');
+  }
+
+  /**
+   * Enters the single-field caller-volunteered change flow:
+   * allows re-confirming ONLY `field` while keeping all other confirmed fields locked.
+   */
+  unlockForSingleFieldChange(field: LockableField): void {
+    this.confirmationLocked = true;
+    this.pendingChangeField = field;
+  }
+
+  /** Completes the single-field change flow and re-locks confirmation. */
+  confirmSingleFieldChange(): void {
+    this.pendingChangeField = null;
+    this.confirmationLocked = true;
+  }
+
+  /** Syncs the live collectedState & savedBooking snapshot for mid-stream outbound speech validation. */
+  syncGuardContext(ctx: OutboundGuardContextSnapshot): void {
+    this.guardContext = {
+      ...ctx,
+      details: { ...ctx.details },
+      lockedFields: new Set(ctx.lockedFields),
+    };
+  }
+
+  hasBridgingEmittedSinceCallerTurn(): boolean {
+    return this.bridgingEmittedSinceCallerTurn;
+  }
+
+  hasNonBridgingResponseEmittedSinceCallerTurn(): boolean {
+    return this.nonBridgingResponseEmittedSinceCallerTurn;
+  }
+
+  /**
+   * Unlocks model output for an automatic same-step recovery turn when the
+   * previous reply cut off mid-sentence (Problem 1) or was blocked by the outbound guard.
+   */
+  beginRecoveryTurn(): void {
+    if (this.disposed || this.watchdogClosingReason !== null) return;
+    this.clearSilenceTimer();
+    this.clearInactivityTimer();
+    this.clearClosingTimer();
+    this.clearPlaybackFallbackTimer();
+    this.waitingForPlaybackResponseId = null;
+    this.geminiTurnStreaming = false;
+    this.dropCurrentGeminiTurn = false;
+    this.currentTurnHadAudio = false;
+    this.allowModelOutput = true;
+    this.currentTurnKind = 'recovery';
+    this.setState('AGENT_SPEAKING');
+  }
+
+  /**
+   * Unlocks model output for at most ONE short bridging line per caller gap
+   * without counting it as a completed reply or locking out the real answer.
+   * Returns false if a bridging line or substantive reply was already emitted in this gap.
+   */
+  allowBridgingOutput(): boolean {
+    if (this.disposed || this.watchdogClosingReason !== null) return false;
+    if (
+      this.bridgingEmittedSinceCallerTurn ||
+      this.nonBridgingResponseEmittedSinceCallerTurn
+    ) {
+      return false;
+    }
+    this.clearSilenceTimer();
+    this.clearInactivityTimer();
+    this.bridgingEmittedSinceCallerTurn = true;
+    this.allowModelOutput = true;
+    this.dropCurrentGeminiTurn = false;
+    this.currentTurnKind = 'bridging';
+    return true;
+  }
+
+  /**
+   * Resets per-turn audio flags right after sending a tool response so that
+   * any short pre-tool acknowledgement or bridging line NEVER locks out the real post-tool answer.
+   */
+  beginPostToolResponse(): void {
+    if (this.disposed || this.watchdogClosingReason !== null) return;
+    this.clearSilenceTimer();
+    this.clearInactivityTimer();
+    this.clearPlaybackFallbackTimer();
+    this.waitingForPlaybackResponseId = null;
+    this.geminiTurnStreaming = false;
+    this.dropCurrentGeminiTurn = false;
+    this.intraTurnDedupTriggered = false;
+    this.currentTurnHadAudio = false;
+    this.allowModelOutput = true;
+    this.currentTurnKind = 'reply';
+  }
+
   private setState(next: ConversationState): void {
     if (this.state === next) return;
+    if (next === 'AGENT_SPEAKING' || next === 'CALLER_SPEAKING' || next === 'CLOSING') {
+      this.clearInactivityTimer();
+    }
     this.state = next;
     this.callbacks.onStateChange?.(next);
   }
@@ -337,13 +576,17 @@ export class ConversationController {
     this.pendingCloseAfterPlayback = false;
     this.watchdogClosingReason = null;
     this.pendingWatchdogTimeoutReason = null;
+    this.inactivityWarningSent = false;
+    this.trueSilenceElapsedMs = 0;
     this.currentField = 'greeting';
     this.askedCountByField.set('greeting', 1);
     this.currentTurnKind = 'greeting';
     this.allowModelOutput = true;
     this.dropCurrentGeminiTurn = false;
+    this.intraTurnDedupTriggered = false;
     this.currentTurnHadAudio = false;
     this.lastMeaningfulResponseAt = this.now();
+    this.lastCallerActivityAt = this.now();
     this.responseId += 1;
     this.setState('AGENT_SPEAKING');
     this.armMaxDurationTimer();
@@ -352,10 +595,16 @@ export class ConversationController {
 
   /**
    * Synchronizes the next missing intake field whenever collected details update.
+   * Strictly forward-only: once a field is captured and locked, progress never moves backwards.
    */
   syncDetails(details: CollectedDetails): void {
     const nextField = getNextMissingField(details, this.greetingCompleted);
-    if (nextField !== this.currentField) {
+    if (nextField !== 'greeting') {
+      this.greetingCompleted = true;
+    }
+    const currentIdx = INTAKE_FIELD_ORDER.indexOf(this.currentField);
+    const nextIdx = INTAKE_FIELD_ORDER.indexOf(nextField);
+    if (nextIdx > currentIdx) {
       this.currentField = nextField;
       this.silenceStage = 0;
       this.offTopicRedirectSentForField.delete(nextField);
@@ -376,16 +625,67 @@ export class ConversationController {
   }
 
   /**
-   * Called on raw browser VAD acoustic energy events.
+   * Resets the inactivity watchdog on ANY genuine caller activity:
+   * - incoming voice audio frames (PCM RMS / browser VAD)
+   * - partial or final non-noise transcripts
+   * - any collected-state update
    *
-   * CRITICAL (Rule 1 & Noise-Only Test):
-   * Raw VAD energy without transcribed meaningful words MUST NEVER reset
-   * `lastMeaningfulResponseAt`, MUST NEVER cancel the 10s silence reminder,
-   * and MUST NEVER keep an inactive call alive.
+   * Pauses silence/inactivity timers while the caller is speaking and cancels
+   * any pending inactivity warning/timeout so an answering caller is NEVER cut off.
+   */
+  onCallerActivity(source: CallerActivitySource): void {
+    if (
+      this.disposed ||
+      this.watchdogClosingReason !== null ||
+      this.pendingCloseAfterPlayback ||
+      this.state === 'CLOSING'
+    ) {
+      return;
+    }
+
+    const nowMs = this.now();
+    this.lastCallerActivityAt = nowMs;
+    this.lastMeaningfulResponseAt = nowMs;
+    this.trueSilenceElapsedMs = 0;
+    this.inactivityWarningSent = false;
+    if (this.pendingWatchdogTimeoutReason === 'inactivity_timeout') {
+      this.pendingWatchdogTimeoutReason = null;
+    }
+
+    if (source === 'state_update') {
+      if (this.state === 'WAITING_FOR_CALLER') {
+        this.silenceStartedAt = nowMs;
+        this.armSilenceTimer();
+        this.armInactivityTimer();
+      }
+      return;
+    }
+
+    if (this.state === 'AGENT_SPEAKING') {
+      // Never interrupt agent playback mid-sentence, but record recent caller activity
+      // so the watchdog cannot expire while the caller is starting to answer.
+      return;
+    }
+
+    this.clearSilenceTimer();
+    this.clearInactivityTimer();
+    this.callerSpokeSinceLastAgent = true;
+    this.hasCallerTranscriptOrSpeech = true;
+    this.nonBridgingResponseEmittedSinceCallerTurn = false;
+    this.bridgingEmittedSinceCallerTurn = false;
+    this.allowModelOutput = true;
+    this.currentTurnKind = 'reply';
+    this.silenceStage = 0;
+    this.setState('CALLER_SPEAKING');
+  }
+
+  /**
+   * Called on browser/server voice activity detection (VAD).
+   * Immediately resets the inactivity watchdog and pauses silence timers
+   * while the caller is actively speaking.
    */
   onRawVadActivity(): void {
-    // Intentionally a no-op for timers: only verified meaningful words reset
-    // the 10-second silence reminder and 30-second inactivity watchdog.
+    this.onCallerActivity('audio_vad');
   }
 
   /**
@@ -428,11 +728,17 @@ export class ConversationController {
       };
     }
 
-    // Off-topic spoken words: NEVER reset lastMeaningfulResponseAt or the 30s inactivity timer!
+    // Off-topic spoken words: keep flow on current field with ONE polite redirect,
+    // without resetting trueSilenceElapsedMs or lastMeaningfulResponseAt.
+    if (this.state === 'WAITING_FOR_CALLER' && this.silenceStartedAt >= 0) {
+      this.trueSilenceElapsedMs += Math.max(0, this.now() - this.silenceStartedAt);
+      this.silenceStartedAt = this.now();
+    }
     const field = this.currentField;
     if (!this.offTopicRedirectSentForField.has(field)) {
       this.offTopicRedirectSentForField.add(field);
       this.clearSilenceTimer();
+      this.clearInactivityTimer();
       this.callerSpokeSinceLastAgent = true;
       this.allowModelOutput = true;
       this.currentTurnKind = 'off_topic_redirect';
@@ -454,7 +760,7 @@ export class ConversationController {
     }
 
     // Caller already received a polite redirect for this field and is still off-topic:
-    // keep the 30s timer running untouched and do not allow chitchat output.
+    // keep the inactivity timer running untouched and do not allow chitchat output.
     this.callbacks.onWatchdogLog?.(
       `watchdog: off-topic ignored (field=${field}, awaiting meaningful answer before timeout)`
     );
@@ -467,21 +773,30 @@ export class ConversationController {
 
   /**
    * Explicitly records a verified meaningful caller response, resetting
-   * `lastMeaningfulResponseAt`, the 10-second silence timer, and the 30-second
-   * inactivity watchdog.
+   * `lastMeaningfulResponseAt`, `lastCallerActivityAt`, true silence elapsed,
+   * warning state, and silence timers.
    */
   private recordMeaningfulCallerTurn(label: string): void {
+    const nowMs = this.now();
     this.clearSilenceTimer();
-    this.lastMeaningfulResponseAt = this.now();
+    this.clearInactivityTimer();
+    this.lastMeaningfulResponseAt = nowMs;
+    this.lastCallerActivityAt = nowMs;
+    this.trueSilenceElapsedMs = 0;
+    this.inactivityWarningSent = false;
+    if (this.pendingWatchdogTimeoutReason === 'inactivity_timeout') {
+      this.pendingWatchdogTimeoutReason = null;
+    }
     this.callbacks.onWatchdogLog?.(`watchdog: reset (${label})`);
     this.callerSpokeSinceLastAgent = true;
     this.hasCallerTranscriptOrSpeech = true;
+    this.nonBridgingResponseEmittedSinceCallerTurn = false;
+    this.bridgingEmittedSinceCallerTurn = false;
     this.allowModelOutput = true;
     this.currentTurnKind = 'reply';
     this.silenceStage = 0;
     this.offTopicRedirectSentForField.delete(this.currentField);
     this.setState('CALLER_SPEAKING');
-    this.armInactivityTimer();
   }
 
   /**
@@ -498,7 +813,9 @@ export class ConversationController {
   }
 
   /**
-   * Called when verified caller speech finishes.
+   * Called when caller speech finishes. Keeps model output unlocked for Gemini's
+   * reply and transitions back to WAITING_FOR_CALLER with fresh true-silence timers
+   * so the call can never deadlock if Gemini fails to emit audio.
    */
   onCallerSpeechEnded(): void {
     if (this.disposed || this.watchdogClosingReason !== null) return;
@@ -507,6 +824,11 @@ export class ConversationController {
     if (this.state === 'CALLER_SPEAKING') {
       this.allowModelOutput = true;
       this.currentTurnKind = 'reply';
+      this.silenceStartedAt = this.now();
+      this.trueSilenceElapsedMs = 0;
+      this.setState('WAITING_FOR_CALLER');
+      this.armSilenceTimer();
+      this.armInactivityTimer();
     }
   }
 
@@ -543,6 +865,8 @@ export class ConversationController {
       this.lastMeaningfulResponseAt = this.now();
       this.callerSpokeSinceLastAgent = true;
       this.hasCallerTranscriptOrSpeech = true;
+      this.nonBridgingResponseEmittedSinceCallerTurn = false;
+      this.bridgingEmittedSinceCallerTurn = false;
       this.allowModelOutput = true;
       this.currentTurnKind = 'reply';
       this.silenceStage = 0;
@@ -573,16 +897,28 @@ export class ConversationController {
       this.watchdogClosingReason === null &&
       (detailsProgressed || toolName !== 'update_collected_details')
     ) {
-      this.lastMeaningfulResponseAt = this.now();
+      const nowMs = this.now();
+      this.lastMeaningfulResponseAt = nowMs;
+      this.lastCallerActivityAt = nowMs;
+      this.trueSilenceElapsedMs = 0;
+      this.inactivityWarningSent = false;
       this.callbacks.onWatchdogLog?.(
         `watchdog: reset (meaningful response — ${toolName})`
       );
-      this.armInactivityTimer();
+      if (this.state === 'WAITING_FOR_CALLER') {
+        this.silenceStartedAt = nowMs;
+        this.armInactivityTimer();
+      }
     }
 
     if (
       toolName !== 'update_collected_details' &&
-      this.watchdogClosingReason === null
+      this.watchdogClosingReason === null &&
+      (!this.nonBridgingResponseEmittedSinceCallerTurn ||
+        toolName === 'save_booking' ||
+        toolName === 'update_booking' ||
+        toolName === 'cancel_booking' ||
+        toolName === 'save_no_show_reason')
     ) {
       this.allowModelOutput = true;
       this.currentTurnKind = 'reply';
@@ -604,6 +940,7 @@ export class ConversationController {
 
       this.geminiTurnStreaming = true;
       this.dropCurrentGeminiTurn = false;
+      this.intraTurnDedupTriggered = false;
       this.currentTurnHadAudio = false;
       this.clearSilenceTimer();
       this.clearClosingTimer();
@@ -624,12 +961,22 @@ export class ConversationController {
   }
 
   /**
-   * Repetition guard called on streaming agent output transcription.
-   * Immediately blocks duplicate/near-duplicate turns when the caller did not speak.
+   * Repetition & Fix #5 Outbound Speech Guard called on streaming agent output transcription.
+   * Blocks:
+   * - Unsolicited / back-to-back non-bridging agent turns without an intervening caller turn
+   * - Repeated greetings after initial greeting
+   * - Intra-turn & cross-turn sentence duplicates
+   * - Invented / mismatched phone, date, or time readbacks against collectedState/savedBooking
+   * - Re-confirmation or re-asking locked fields after confirmationLocked
+   * - Out-of-order steps (e.g. date before problem/doctor)
+   * - Emitting a step's full question more than once (replaced with CLARIFICATION_LINE)
    */
   checkModelUtteranceText(candidateText: string): {
     suppress: boolean;
     reason?: string;
+    cleanedText?: string;
+    replacement?: string;
+    guardDetail?: string;
   } {
     if (this.disposed) return { suppress: true, reason: 'disposed' };
 
@@ -640,6 +987,7 @@ export class ConversationController {
       }
       this.geminiTurnStreaming = true;
       this.dropCurrentGeminiTurn = false;
+      this.intraTurnDedupTriggered = false;
       this.clearSilenceTimer();
       this.clearClosingTimer();
       if (this.currentTurnKind !== 'greeting') {
@@ -652,25 +1000,140 @@ export class ConversationController {
       return { suppress: true, reason: 'turn_already_dropped' };
     }
 
-    // Intentionally scheduled system turns are never blocked by the repetition guard
+    const sanitizedCandidate = sanitizeAgentUtterance(candidateText);
+
+    // 0. Once-Only Greeting Guard (Fix 5):
+    //    After the initial greeting has been spoken, NEVER allow the full greeting to
+    //    be repeated (e.g., after a mid-call compaction session restart).
     if (
+      this.greetingCompleted &&
+      this.currentTurnKind !== 'greeting' &&
+      isRepeatedGreetingUtterance(sanitizedCandidate)
+    ) {
+      this.dropCurrentGeminiTurn = true;
+      return {
+        suppress: true,
+        reason: 'repeated_greeting_guard',
+      };
+    }
+
+    // 1. Outgoing Intra-Turn Deduplication Guard (applies to EVERY turn kind):
+    //    Never allow the agent to repeat the same sentence or empathy+question
+    //    more than once inside a single reply (stops 2nd/3rd repeat audio immediately).
+    const dedup = deduplicateReplySentences(sanitizedCandidate);
+    if (dedup.hadDuplicate) {
+      this.dropCurrentGeminiTurn = true;
+      this.intraTurnDedupTriggered = true;
+      return {
+        suppress: true,
+        reason: 'intra_turn_repeat_guard',
+        cleanedText: dedup.cleaned,
+      };
+    }
+
+    // System-only non-intake turns (warnings, closings, bridging, silence reminders, redirects)
+    // bypass conversational field/cross-turn guards.
+    if (
+      this.currentTurnKind === 'bridging' ||
       this.currentTurnKind === 'silence_reminder' ||
       this.currentTurnKind === 'silence_wait_notice' ||
+      this.currentTurnKind === 'inactivity_warning' ||
       this.currentTurnKind === 'off_topic_redirect' ||
       this.currentTurnKind === 'watchdog_closing'
     ) {
       return { suppress: false };
     }
 
-    // If the caller hasn't spoken since the last agent utterance and the model starts
-    // repeating the same line or the same field question, suppress immediately!
+    const candidateAskedField = detectAskedFieldInAgentText(sanitizedCandidate);
+
+    // 2. Unsolicited Cross-Turn Repetition Guard (caller has NOT spoken yet; skipped for intentional recoveries)
     if (
+      this.currentTurnKind !== 'recovery' &&
       !this.callerSpokeSinceLastAgent &&
-      this.lastAgentUtterance &&
-      isDuplicateOrNearDuplicate(this.lastAgentUtterance, candidateText)
+      ((this.lastAgentUtterance &&
+        (isDuplicateOrNearDuplicate(this.lastAgentUtterance, sanitizedCandidate) ||
+          hasCrossTurnDuplicateSentence(
+            this.lastAgentUtterance,
+            sanitizedCandidate
+          ))) ||
+        (candidateAskedField !== null &&
+          this.lastAgentAskedField !== null &&
+          candidateAskedField === this.lastAgentAskedField))
     ) {
       this.dropCurrentGeminiTurn = true;
       return { suppress: true, reason: 'duplicate_utterance_guard' };
+    }
+
+    // 3. Fix Prompt #5 Server-Side Outbound Speech Guard:
+    //    Runs on both 'reply' and 'recovery' turns (never on initial 'greeting')!
+    if (this.currentTurnKind !== 'greeting') {
+      if (this.guardContext) {
+        const verdict = validateOutboundSpeech({
+          text: sanitizedCandidate,
+          details: this.guardContext.details,
+          savedBooking: this.guardContext.savedBooking ?? null,
+          currentStep: this.currentField,
+          stepQuestionsEmitted: this.stepQuestionsEmitted,
+          lockedFields: this.guardContext.lockedFields,
+          confirmationLocked: this.confirmationLocked,
+          pendingChangeField: this.pendingChangeField,
+          hospitalCallbackNumber: this.guardContext.hospitalCallbackNumber,
+          isSlotConflictTurn: this.guardContext.isSlotConflictTurn,
+          now: this.guardContext.now,
+        });
+        if (!verdict.allowed) {
+          this.dropCurrentGeminiTurn = true;
+          return {
+            suppress: true,
+            reason: verdict.reason,
+            replacement: verdict.replacement,
+            guardDetail: verdict.detail,
+          };
+        }
+      } else {
+        // Standalone fallback checks even when guardContext was not attached
+        const pendingStep = mapLockableFieldToIntakeStep(this.pendingChangeField);
+        if (this.confirmationLocked && !this.pendingChangeField) {
+          if (
+            candidateAskedField === 'confirm' ||
+            isConfirmationSummaryRequest(sanitizedCandidate)
+          ) {
+            this.dropCurrentGeminiTurn = true;
+            return { suppress: true, reason: 'confirmation_already_locked' };
+          }
+          if (candidateAskedField && candidateAskedField !== 'greeting') {
+            this.dropCurrentGeminiTurn = true;
+            return { suppress: true, reason: 'locked_field_reask' };
+          }
+        }
+        if (
+          this.callerSpokeSinceLastAgent &&
+          candidateAskedField &&
+          candidateAskedField !== 'greeting' &&
+          candidateAskedField !== pendingStep &&
+          this.stepQuestionsEmitted.has(candidateAskedField)
+        ) {
+          this.dropCurrentGeminiTurn = true;
+          return {
+            suppress: true,
+            reason: 'step_question_already_asked',
+            replacement: CLARIFICATION_LINE,
+          };
+        }
+      }
+    }
+
+    // 4. Consecutive Reply Cross-Turn Deduplication Guard:
+    //    Even after caller input, never speak the exact same sentence or
+    //    empathy+question block from the immediately preceding agent reply.
+    if (
+      this.currentTurnKind !== 'recovery' &&
+      this.callerSpokeSinceLastAgent &&
+      this.lastAgentUtterance &&
+      hasCrossTurnDuplicateSentence(this.lastAgentUtterance, sanitizedCandidate)
+    ) {
+      this.dropCurrentGeminiTurn = true;
+      return { suppress: true, reason: 'cross_turn_repeat_guard' };
     }
 
     return { suppress: false };
@@ -680,34 +1143,59 @@ export class ConversationController {
    * Called when Gemini emits `serverContent.turnComplete`.
    * Locks further unsolicited model output and waits for browser playback
    * completion before starting either the 5-second CLOSING timer, immediate
-   * watchdog hangup, or the 10-second silence reminder + 30-second watchdog.
+   * watchdog hangup, or the 10-second silence reminder + true-silence watchdog.
    */
   onGeminiTurnComplete(finalAgentText: string): {
     wasSuppressed: boolean;
+    isBridging: boolean;
     responseId: number;
   } {
     const completedId = this.responseId;
     const wasSuppressed = this.dropCurrentGeminiTurn;
+    const intraDedup = this.intraTurnDedupTriggered;
     const hadAudio = this.currentTurnHadAudio;
 
     this.geminiTurnStreaming = false;
     this.dropCurrentGeminiTurn = false;
+    this.intraTurnDedupTriggered = false;
     this.currentTurnHadAudio = false;
 
-    if (wasSuppressed) {
-      return { wasSuppressed: true, responseId: completedId };
+    // If only the repeated 2nd/3rd tail inside this turn was clipped (intraDedup),
+    // the clean first sentence already played — finalize normally instead of dropping!
+    if (wasSuppressed && !intraDedup) {
+      return { wasSuppressed: true, isBridging: false, responseId: completedId };
     }
 
-    const trimmed = finalAgentText.trim();
+    const trimmed = deduplicateReplySentences(finalAgentText).cleaned;
     if (trimmed) {
       this.lastAgentUtterance = trimmed;
       this.lastAgentField = this.currentField;
+      const asked = detectAskedFieldInAgentText(trimmed);
+      if (asked) {
+        this.lastAgentAskedField = asked;
+        // Rule 1 (Step Lock): mark this step's full question emitted so it can NEVER be emitted again!
+        if (
+          this.currentTurnKind === 'reply' ||
+          this.currentTurnKind === 'recovery'
+        ) {
+          this.stepQuestionsEmitted.add(asked);
+        }
+      }
     }
 
     this.lastCompletedTurnKind = this.currentTurnKind;
 
-    if (this.currentTurnKind === 'greeting') {
+    if (
+      this.currentTurnKind === 'greeting' ||
+      (this.currentField === 'greeting' &&
+        this.currentTurnKind !== 'bridging' &&
+        Boolean(trimmed || hadAudio))
+    ) {
+      if (!this.greetingCompleted) {
+        this.greetingSpokenCount = 1;
+      }
       this.greetingCompleted = true;
+      this.stepQuestionsEmitted.add('greeting');
       if (this.currentField === 'greeting') {
         this.currentField = 'name';
       }
@@ -716,10 +1204,20 @@ export class ConversationController {
       this.askedCountByField.set(this.currentField, prevAsked + 1);
     }
 
-    // After speaking once, lock model output until caller speaks or timer fires
+    // Bridging line completes WITHOUT locking out the subsequent real answer (Rule 5a & 5b)
+    if (this.currentTurnKind === 'bridging') {
+      this.allowModelOutput = true;
+      this.currentTurnKind = 'reply';
+      return { wasSuppressed: false, isBridging: true, responseId: completedId };
+    }
+
+    // After speaking ONE substantive non-bridging response, lock further output until caller speaks!
     if (trimmed || hadAudio) {
       this.allowModelOutput = false;
       this.callerSpokeSinceLastAgent = false;
+      if (this.currentTurnKind !== 'greeting') {
+        this.nonBridgingResponseEmittedSinceCallerTurn = true;
+      }
       this.waitingForPlaybackResponseId = completedId;
 
       // Safety fallback in case browser playback_done is delayed/lost
@@ -731,7 +1229,7 @@ export class ConversationController {
       }, PLAYBACK_FALLBACK_MS);
     }
 
-    return { wasSuppressed: false, responseId: completedId };
+    return { wasSuppressed: false, isBridging: false, responseId: completedId };
   }
 
   /**
@@ -869,9 +1367,22 @@ export class ConversationController {
       return { action: 'enter_closing' };
     }
 
-    // 5. Mid-flow conversation -> wait silently for caller with 10s silence reminder + 30s watchdog
+    // 5. Mid-flow conversation -> wait silently for caller with 10s silence reminder + true-silence watchdog
+    const nowMs = this.now();
+    this.silenceStartedAt = nowMs;
+    if (
+      this.lastCompletedTurnKind === 'greeting' ||
+      this.lastCompletedTurnKind === 'reply' ||
+      this.lastCompletedTurnKind === 'recovery'
+    ) {
+      this.trueSilenceElapsedMs = 0;
+      this.inactivityWarningSent = false;
+    }
     this.setState('WAITING_FOR_CALLER');
-    this.armSilenceTimer();
+    // Only arm 10s reminder if warning hasn't already been sent
+    if (!this.inactivityWarningSent) {
+      this.armSilenceTimer();
+    }
     this.armInactivityTimer();
     return { action: 'wait_for_caller' };
   }
@@ -926,8 +1437,13 @@ export class ConversationController {
 
       const activeField = this.currentField;
 
-      // Stage 1 (after 10s of no meaningful response): repeat the question ONCE in simpler form
+      // Stage 1 (after 10s of true silence): gently re-ask CURRENT uncaptured field ONCE (never skip ahead)
       if (!this.reminderUsedForField.has(activeField) && this.silenceStage === 0) {
+        if (this.silenceStartedAt >= 0) {
+          this.trueSilenceElapsedMs += Math.max(0, this.now() - this.silenceStartedAt);
+          this.silenceStartedAt = this.now();
+        }
+        this.clearInactivityTimer();
         this.reminderUsedForField.add(activeField);
         this.silenceStage = 1;
         const nextCount = (this.askedCountByField.get(activeField) ?? 1) + 1;
@@ -963,20 +1479,27 @@ export class ConversationController {
     }, this.silenceWaitMs);
   }
 
+  /**
+   * Arms the inactivity watchdog ONLY during true silence (`WAITING_FOR_CALLER`).
+   * - Stage A (before warning): waits full `inactivityTimeoutMs` (default 30s) of true silence.
+   * - Stage B (after spoken warning finishes playing): waits a FRESH `inactivityWarningGraceMs` (18s)
+   *   of complete silence before closing the call.
+   */
   private armInactivityTimer(): void {
     this.clearInactivityTimer();
     if (
       this.disposed ||
       this.inactivityTimeoutMs <= 0 ||
       this.pendingCloseAfterPlayback ||
-      this.state === 'CLOSING' ||
+      this.state !== 'WAITING_FOR_CALLER' ||
       this.watchdogClosingReason !== null
     ) {
       return;
     }
 
-    const elapsed = Math.max(0, this.now() - this.lastMeaningfulResponseAt);
-    const remainingMs = Math.max(0, this.inactivityTimeoutMs - elapsed);
+    const remainingMs = this.inactivityWarningSent
+      ? this.inactivityWarningGraceMs
+      : Math.max(0, this.inactivityTimeoutMs - this.trueSilenceElapsedMs);
 
     this.inactivityTimer = this.timers.setTimeout(() => {
       this.inactivityTimer = null;
@@ -1007,9 +1530,50 @@ export class ConversationController {
       return;
     }
 
+    // Never fire inactivity warning/timeout while caller is speaking or had activity within the last few seconds!
+    if (reason === 'inactivity_timeout') {
+      if (this.state === 'CALLER_SPEAKING') {
+        return;
+      }
+      const sinceActivityMs = this.now() - this.lastCallerActivityAt;
+      if (sinceActivityMs < this.recentActivityGuardMs) {
+        const waitMoreMs = Math.max(
+          500,
+          this.recentActivityGuardMs - sinceActivityMs
+        );
+        this.inactivityTimer = this.timers.setTimeout(() => {
+          this.inactivityTimer = null;
+          this.handleWatchdogExpiration('inactivity_timeout');
+        }, waitMoreMs);
+        return;
+      }
+    }
+
     // Never collide with an in-progress 1-2s agent turn: queue closing line right after playback finishes
     if (this.state === 'AGENT_SPEAKING') {
-      this.pendingWatchdogTimeoutReason = reason;
+      if (reason === 'max_duration' || this.inactivityWarningSent) {
+        this.pendingWatchdogTimeoutReason = reason;
+      }
+      return;
+    }
+
+    // 2-stage inactivity protection: ALWAYS speak a warning line first and wait a fresh 18s grace period
+    if (reason === 'inactivity_timeout' && !this.inactivityWarningSent) {
+      this.clearSilenceTimer();
+      this.clearInactivityTimer();
+      this.inactivityWarningSent = true;
+      this.allowModelOutput = true;
+      this.currentTurnKind = 'inactivity_warning';
+      this.dropCurrentGeminiTurn = false;
+      this.currentTurnHadAudio = false;
+      this.callbacks.onWatchdogLog?.(
+        `watchdog: warning sent (field=${this.currentField}, awaiting ${Math.round(this.inactivityWarningGraceMs / 1000)}s grace)`
+      );
+      this.callbacks.onSilenceAction({
+        kind: 'inactivity_warning',
+        field: this.currentField,
+        warningLine: INACTIVITY_WARNING_LINE,
+      });
       return;
     }
 

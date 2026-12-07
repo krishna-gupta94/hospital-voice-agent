@@ -246,7 +246,8 @@ export type PortalWsEvent =
   | { type: 'call_started'; call: ActiveCallSnapshot }
   | { type: 'call_details_update'; call: ActiveCallSnapshot }
   | { type: 'call_updated'; call: ActiveCallSnapshot }
-  | { type: 'call_ended'; sessionId: string };
+  | { type: 'call_ended'; sessionId: string }
+  | { type: 'sync_error'; message: string; bookingId?: string };
 
 export type ClientWsEvent =
   | { type: 'audio'; data: string }

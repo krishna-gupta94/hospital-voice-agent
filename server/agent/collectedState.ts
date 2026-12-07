@@ -1,0 +1,1560 @@
+import {
+  INITIAL_COLLECTED_DETAILS,
+  type CollectedDetails,
+  type DoctorRecord,
+} from '../../shared/types';
+import {
+  formatPhoneDisplay,
+  formatReadableCalendarDate,
+  formatRelativeDates,
+  isFullName,
+  isValidPhone,
+  mergeCollectedDetails,
+  normalizePhoneDigits,
+  parseAge,
+} from './detailExtractor';
+import type { IntakeFieldKey } from './conversationController';
+
+export type LockableField =
+  | 'name'
+  | 'age'
+  | 'phone'
+  | 'service'
+  | 'doctor_name'
+  | 'date'
+  | 'time';
+
+export interface PendingFieldChange {
+  field: LockableField;
+  previousValue: string;
+  newValue: string;
+}
+
+const LEADING_NAME_FILLERS = new Set([
+  'ji',
+  'haan',
+  'han',
+  'ha',
+  'yes',
+  'hello',
+  'namaste',
+  'namaskar',
+  'hi',
+  'hey',
+  'actually',
+  'well',
+  'um',
+  'uh',
+  'mera',
+  'meri',
+  'my',
+  'full',
+  'poora',
+  'pura',
+  'naam',
+  'name',
+  'is',
+  'hai',
+  'he',
+  'hoon',
+  'hu',
+  'hun',
+  'this',
+  'myself',
+  'i',
+  'am',
+  'patient',
+  'ka',
+  'ki',
+  'mr',
+  'mrs',
+  'ms',
+  'shri',
+  'smt',
+  // Devanagari leading fillers
+  'जी',
+  'हाँ',
+  'हां',
+  'नमस्ते',
+  'नमस्कार',
+  'मेरा',
+  'मेरी',
+  'पूरा',
+  'नाम',
+  'है',
+  'हूँ',
+  'हूं',
+  'मैं',
+  'मरीज',
+  'का',
+  'की',
+]);
+
+const TRAILING_NAME_FILLERS = new Set([
+  'hai',
+  'he',
+  'hain',
+  'hey',
+  'hoon',
+  'hu',
+  'hun',
+  'ji',
+  'jee',
+  'sir',
+  'mam',
+  'maam',
+  'madam',
+  'bol',
+  'raha',
+  'rahi',
+  'speaking',
+  'naam',
+  'name',
+  // Devanagari trailing fillers & copulas
+  'है',
+  'हैं',
+  'हूँ',
+  'हूं',
+  'था',
+  'थी',
+  'थे',
+  'जी',
+  'बोल',
+  'रहा',
+  'रही',
+  'नाम',
+]);
+
+const NON_NAME_WORDS = new Set([
+  'appointment',
+  'book',
+  'booking',
+  'doctor',
+  'hospital',
+  'clinic',
+  'cancel',
+  'reschedule',
+  'phone',
+  'number',
+  'mobile',
+  'umar',
+  'umr',
+  'age',
+  'saal',
+  'years',
+  'pain',
+  'dard',
+  'daant',
+  'dant',
+  'dental',
+  'pair',
+  'chot',
+  'foot',
+  'injury',
+  'tomorrow',
+  'today',
+  'kal',
+  'aaj',
+  'parso',
+  'baje',
+  'am',
+  'pm',
+  'subah',
+  'shaam',
+  'morning',
+  'evening',
+  'thank',
+  'thanks',
+  'dhanyavaad',
+  'sahi',
+  'theek',
+  'thik',
+  'bilkul',
+  'accha',
+  'achha',
+  'bahut',
+  'badhiya',
+  'confirm',
+  'okay',
+  'ok',
+  'mujhe',
+  'mujhko',
+  'mere',
+  'humko',
+  'ek',
+  'karna',
+  'karni',
+  'karwana',
+  'karwani',
+  'chahiye',
+  'haan',
+  'han',
+  'nahi',
+  'nahin',
+  'kya',
+  'kab',
+  'kaise',
+  'kaun',
+  'parcha',
+  'parchi',
+  'lagana',
+  'lagwana',
+  // Devanagari non-name words
+  'पर्चा',
+  'पर्ची',
+  'लगाना',
+  'लगवाना',
+  'अपॉइंटमेंट',
+  'अपाइंटमेंट',
+  'बुक',
+  'बुकिंग',
+  'डॉक्टर',
+  'अस्पताल',
+  'हॉस्पिटल',
+  'क्लिनिक',
+  'उम्र',
+  'उमर',
+  'साल',
+  'वर्ष',
+  'नंबर',
+  'फोन',
+  'मोबाइल',
+  'मुझे',
+  'मुझको',
+  'एक',
+  'करना',
+  'करनी',
+  'करवाना',
+  'चाहिए',
+  'दांत',
+  'दाँत',
+  'पैर',
+  'चोट',
+  'इलाज',
+  'दर्द',
+  'बुखार',
+  'आज',
+  'कल',
+  'परसों',
+  'बजे',
+  'सुबह',
+  'शाम',
+  'हाँ',
+  'हां',
+  'नहीं',
+  'सही',
+  'ठीक',
+  'बिल्कुल',
+  'कन्फर्म',
+]);
+
+const SPOKEN_DIGIT_WORDS: Record<string, string> = {
+  zero: '0',
+  oh: '0',
+  o: '0',
+  shunya: '0',
+  sunya: '0',
+  one: '1',
+  ek: '1',
+  two: '2',
+  do: '2',
+  three: '3',
+  teen: '3',
+  four: '4',
+  char: '4',
+  chaar: '4',
+  five: '5',
+  fivee: '5',
+  paanch: '5',
+  panch: '5',
+  six: '6',
+  chhe: '6',
+  che: '6',
+  chhah: '6',
+  seven: '7',
+  saat: '7',
+  sat: '7',
+  eight: '8',
+  aath: '8',
+  ath: '8',
+  nine: '9',
+  nau: '9',
+  no: '9',
+};
+
+const SPOKEN_AGE_WORDS: Record<string, number> = {
+  ten: 10,
+  das: 10,
+  eleven: 11,
+  gyarah: 11,
+  twelve: 12,
+  barah: 12,
+  thirteen: 13,
+  terah: 13,
+  fourteen: 14,
+  chaudah: 14,
+  fifteen: 15,
+  pandrah: 15,
+  sixteen: 16,
+  solah: 16,
+  seventeen: 17,
+  satrah: 17,
+  eighteen: 18,
+  atharah: 18,
+  nineteen: 19,
+  unnis: 19,
+  twenty: 20,
+  bees: 20,
+  bis: 20,
+  ikkis: 21,
+  bais: 22,
+  teis: 23,
+  chaubis: 24,
+  pachis: 25,
+  pachees: 25,
+  chhabbis: 26,
+  sattais: 27,
+  atthais: 28,
+  untis: 29,
+  thirty: 30,
+  tees: 30,
+  tis: 30,
+  paitis: 35,
+  paintis: 35,
+  forty: 40,
+  chalis: 40,
+  chaalis: 40,
+  paitalis: 45,
+  fifty: 50,
+  pachas: 50,
+  pachaas: 50,
+  sixty: 60,
+  saath: 60,
+  seventy: 70,
+  sattar: 70,
+  eighty: 80,
+  assi: 80,
+  ninety: 90,
+  nabbe: 90,
+  // Devanagari spoken age words
+  'दस': 10,
+  'ग्यारह': 11,
+  'बारह': 12,
+  'तेरह': 13,
+  'चौदह': 14,
+  'पंद्रह': 15,
+  'सोलह': 16,
+  'सत्रह': 17,
+  'अठारह': 18,
+  'उन्नीस': 19,
+  'बीस': 20,
+  'इक्कीस': 21,
+  'बाईस': 22,
+  'तेईस': 23,
+  'चौबीस': 24,
+  'पच्चीस': 25,
+  'तीस': 30,
+  'पैंतीस': 35,
+  'चालीस': 40,
+  'पैंतालीस': 45,
+  'पचास': 50,
+  'साठ': 60,
+  'सत्तर': 70,
+  'अस्सी': 80,
+  'नब्बे': 90,
+};
+
+const DEVANAGARI_DIGITS: Record<string, string> = {
+  '०': '0',
+  '१': '1',
+  '२': '2',
+  '३': '3',
+  '४': '4',
+  '५': '5',
+  '६': '6',
+  '७': '7',
+  '८': '8',
+  '९': '9',
+};
+
+function convertDevanagariDigits(raw: string): string {
+  return String(raw || '').replace(/[०-९]/g, (ch) => DEVANAGARI_DIGITS[ch] ?? ch);
+}
+
+/**
+ * Cleans caller filler words from a spoken person name:
+ * - "Mera naam hai Krishna Gupta" -> "Krishna Gupta"
+ * - "Haan ji mera poora naam Rahul Verma hai" -> "Rahul Verma"
+ * - "My name is Priya Sharma" -> "Priya Sharma"
+ */
+export function cleanPersonName(raw: string): string {
+  // Preserve Unicode letters AND combining marks (\p{M}) so Devanagari matras stay intact!
+  let text = String(raw || '')
+    .replace(/[^\p{L}\p{M}\s.'-]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!text) return '';
+
+  // If an explicit name intro ("Mera naam ...", "My name is ...", "मेरा नाम ...") appears
+  // after an earlier sentence (e.g. "Mujhe appointment book karna hai. Mera naam Krishna Gupta hai."),
+  // slice from the explicit intro so the earlier intent words don't abort name capture!
+  const midIntroLatin = text.match(
+    /(?:mera\s+(?:poora\s+|pura\s+)?naam(?:\s+hai)?|patient\s+(?:ka\s+)?naam(?:\s+hai)?|my\s+(?:full\s+)?name(?:\s+is)?)\s+(.+)$/i
+  );
+  if (midIntroLatin?.[1]) {
+    text = midIntroLatin[1].trim();
+  } else {
+    const midIntroDevanagari = text.match(
+      /(?:मेरा\s+(?:पूरा\s+)?नाम(?:\s+है)?|मरीज\s+का\s+नाम(?:\s+है)?)\s+(.+)$/u
+    );
+    if (midIntroDevanagari?.[1]) {
+      text = midIntroDevanagari[1].trim();
+    } else {
+      // Remove explicit Latin or Devanagari intro prefixes cleanly
+      text = text.replace(
+        /^(?:(?:ji|haan|han|yes|hello|namaste|actually)\s+)*(?:mera\s+(?:poora\s+|pura\s+)?naam(?:\s+hai)?|patient\s+(?:ka\s+)?naam(?:\s+hai)?|my\s+(?:full\s+)?name(?:\s+is)?|i\s+am|i'm|this\s+is|myself|naam(?:\s+hai)?)\s+/i,
+        ''
+      );
+      text = text.replace(
+        /^(?:(?:जी|हाँ|हां|नमस्ते)\s+)*(?:मेरा\s+(?:पूरा\s+)?नाम(?:\s+है)?|मरीज\s+का\s+नाम(?:\s+है)?|नाम(?:\s+है)?)\s+/u,
+        ''
+      );
+    }
+  }
+
+  const stripTokenPunct = (t: string): string =>
+    t.replace(/^[.'-]+|[.'-]+$/g, '');
+
+  const tokens = text.split(/\s+/).filter(Boolean);
+  while (
+    tokens.length > 0 &&
+    LEADING_NAME_FILLERS.has(stripTokenPunct(tokens[0]).toLowerCase())
+  ) {
+    tokens.shift();
+  }
+  while (
+    tokens.length > 0 &&
+    TRAILING_NAME_FILLERS.has(
+      stripTokenPunct(tokens[tokens.length - 1]).toLowerCase()
+    )
+  ) {
+    tokens.pop();
+  }
+
+  // Stop before any non-name clause ("Krishna Gupta aur meri umr 20" / "कृष्णा गुप्ता और मेरी उम्र 19")
+  const kept: string[] = [];
+  for (const rawTok of tokens) {
+    const tok = rawTok.length > 2 ? rawTok.replace(/\.+$/g, '') : rawTok;
+    const stripped = stripTokenPunct(tok);
+    if (!stripped) continue;
+    const low = stripped.toLowerCase();
+    if (
+      NON_NAME_WORDS.has(low) ||
+      low === 'aur' ||
+      low === 'and' ||
+      low === 'meri' ||
+      low === 'mera' ||
+      low === 'my' ||
+      low === 'और' ||
+      low === 'मेरी' ||
+      low === 'मेरा'
+    ) {
+      break;
+    }
+    if (/^[a-zA-Z.'-]+$/.test(tok)) {
+      kept.push(tok.charAt(0).toUpperCase() + tok.slice(1));
+    } else if (/^[\p{L}\p{M}.'-]+$/u.test(tok)) {
+      kept.push(tok);
+    }
+  }
+
+  // Strip any trailing copula/filler left behind before a stopped clause or after punctuation
+  // (e.g., "Meenu Gupta hai, meri umar 25" or "Meenu Gupta hai." -> "Meenu Gupta")
+  while (
+    kept.length > 0 &&
+    TRAILING_NAME_FILLERS.has(
+      stripTokenPunct(kept[kept.length - 1]).toLowerCase()
+    )
+  ) {
+    kept.pop();
+  }
+  while (
+    kept.length > 0 &&
+    LEADING_NAME_FILLERS.has(stripTokenPunct(kept[0]).toLowerCase())
+  ) {
+    kept.shift();
+  }
+
+  if (kept.length < 2 || kept.length > 4) {
+    return '';
+  }
+  const cleaned = kept.join(' ').replace(/\.+$/g, '').trim();
+  return isFullName(cleaned) ? cleaned : '';
+}
+
+/**
+ * Extracts a clean integer age (1-120) from Hindi (Devanagari/Hinglish) or English speech:
+ * - "मेरी उम्र 19 साल है।" -> 19
+ * - "19 साल" -> 19
+ * - "Meri umr hai 20 saal" -> 20
+ * - "bees saal" / "उन्नीस साल" -> 20 / 19
+ */
+export function extractSpokenAge(
+  raw: string,
+  allowBareNumber = false
+): number | null {
+  const text = convertDevanagariDigits(String(raw || '').trim());
+  if (!text) return null;
+
+  // Never confuse a 10-digit phone number or a time like "11:00 AM" / "11 baje" / "11 बजे" with an age
+  const withoutPhoneAndTime = text
+    .replace(/\b\d{6,}\b/g, ' ')
+    .replace(/\b\d{1,2}(?::\d{2})?\s*(?:am|pm|baje|बजे)\b/giu, ' ');
+
+  const explicitLatin = withoutPhoneAndTime.match(
+    /(?:umar|umr|age)(?:\s+(?:hai|he|is))?\s*(\d{1,3})\b|\b(\d{1,3})\s*(?:saal|sal|varsh|years?|yrs?|old)\b/i
+  );
+  if (explicitLatin) {
+    return parseAge(explicitLatin[1] || explicitLatin[2]);
+  }
+
+  const explicitDevanagari = withoutPhoneAndTime.match(
+    /(?:उम्र|उमर)(?:\s+(?:है))?\s*(\d{1,3})|(\d{1,3})\s*(?:साल|वर्ष|बरस)/u
+  );
+  if (explicitDevanagari) {
+    return parseAge(explicitDevanagari[1] || explicitDevanagari[2]);
+  }
+
+  // Check spoken Hindi/English/Devanagari age words (e.g. "bees saal", "उन्नीस साल", "twenty five years")
+  const low = withoutPhoneAndTime.toLowerCase();
+  const hasAgeCue =
+    allowBareNumber ||
+    /\b(umar|umr|age|saal|sal|varsh|years?|yrs?|old)\b/i.test(low) ||
+    /(?:उम्र|उमर|साल|वर्ष|बरस)/u.test(withoutPhoneAndTime);
+  if (hasAgeCue) {
+    // Compound English ("twenty five", "thirty two")
+    const compound = low.match(
+      /\b(twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)[\s-]+(one|two|three|four|five|six|seven|eight|nine)\b/i
+    );
+    if (compound) {
+      const tens = SPOKEN_AGE_WORDS[compound[1].toLowerCase()] ?? 0;
+      const onesMap: Record<string, number> = {
+        one: 1,
+        two: 2,
+        three: 3,
+        four: 4,
+        five: 5,
+        six: 6,
+        seven: 7,
+        eight: 8,
+        nine: 9,
+      };
+      const val = tens + (onesMap[compound[2].toLowerCase()] ?? 0);
+      if (val >= 1 && val <= 120) return val;
+    }
+
+    for (const tok of withoutPhoneAndTime
+      .toLowerCase()
+      .split(/[^\p{L}\p{M}]+/u)
+      .filter(Boolean)) {
+      if (tok in SPOKEN_AGE_WORDS) {
+        return SPOKEN_AGE_WORDS[tok];
+      }
+    }
+  }
+
+  if (allowBareNumber) {
+    return parseAge(withoutPhoneAndTime);
+  }
+
+  return null;
+}
+
+/**
+ * Extracts phone digits from numeric OR spoken Hindi/English digit sequences
+ * (supports "98765 43210", "nine eight seven...", "nau aath saat...", "double 8", Devanagari digits).
+ *
+ * Phone integrity guarantee:
+ * - NEVER silently slices off leading digits via `.slice(-10)` on garbled >10-digit inputs
+ *   (e.g. "9410460640 55" must NOT become "1046064055"!).
+ * - Strips non-phone numeric patterns (times like "5:00 PM", dates like "2026-12-08") first.
+ * - Returns exact 10 digits only when a clean 10-digit phone number (or +91/0 prefixed 10 digits)
+ *   is unambiguously present; otherwise returns the raw normalized count so `isValidPhone` fails
+ *   and triggers digit-by-digit re-confirmation.
+ */
+export function extractSpokenPhoneDigits(raw: string): string {
+  const converted = convertDevanagariDigits(String(raw || ''));
+
+  // Remove unambiguous non-phone numbers (ISO dates, clock times, explicit ages) before digit extraction
+  const scrubbed = converted
+    .replace(/\b20\d{2}-\d{2}-\d{2}\b/g, ' ')
+    .replace(/\b\d{1,2}:\d{2}\s*(?:a\.?m\.?|p\.?m\.?)?\b/gi, ' ')
+    .replace(/\b\d{1,2}\s*(?:a\.?m\.?|p\.?m\.?|baje|बजे|saal|sal|years?|yrs?|tareek|tareekh|tarikh|तारीख)\b/giu, ' ');
+
+  const directDigits = normalizePhoneDigits(scrubbed);
+  if (directDigits.length === 10) {
+    return directDigits;
+  }
+
+  // If the utterance had extra stray digits outside a clear standalone 10-digit phone token
+  // (e.g. "9410460640 55" -> extract the standalone "9410460640", NEVER "1046064055";
+  // but if mashed together as "941046064055" with 12 non-+91 digits -> reject so caller re-confirms!)
+  if (directDigits.length > 10) {
+    const standaloneMatches = Array.from(
+      scrubbed.matchAll(/(?<!\d)(?:\+?91[\s-]?)?([6-9]\d{4}[\s-]?\d{5}|[6-9]\d{9})(?!\d)/g)
+    ).map((m) => normalizePhoneDigits(m[1]));
+    if (standaloneMatches.length === 1 && standaloneMatches[0].length === 10) {
+      return standaloneMatches[0];
+    }
+    return directDigits;
+  }
+
+  // Walk token-by-token combining raw digit runs and spoken digit words
+  const tokens = scrubbed
+    .toLowerCase()
+    .replace(/[^\da-z\s]/g, ' ')
+    .split(/\s+/)
+    .filter(Boolean);
+
+  let built = '';
+  let repeatNext = 1;
+
+  for (const tok of tokens) {
+    if (tok === 'double') {
+      repeatNext = 2;
+      continue;
+    }
+    if (tok === 'triple') {
+      repeatNext = 3;
+      continue;
+    }
+    if (/^\d+$/.test(tok)) {
+      built += tok.repeat(repeatNext);
+      repeatNext = 1;
+      continue;
+    }
+    // Avoid treating "no" as 9 unless surrounded by digits/phone context
+    if (tok === 'no' && built.length === 0) {
+      repeatNext = 1;
+      continue;
+    }
+    if (tok in SPOKEN_DIGIT_WORDS) {
+      built += SPOKEN_DIGIT_WORDS[tok].repeat(repeatNext);
+      repeatNext = 1;
+      continue;
+    }
+    repeatNext = 1;
+  }
+
+  return normalizePhoneDigits(built);
+}
+
+/**
+ * Extracts explicit active doctor mentions from a transcript line.
+ * Returns ALL active doctors mentioned in the utterance.
+ */
+export function findMentionedActiveDoctors(
+  text: string,
+  activeDoctors: DoctorRecord[]
+): DoctorRecord[] {
+  const low = String(text || '').toLowerCase();
+  if (!low || activeDoctors.length === 0) return [];
+
+  const matched: DoctorRecord[] = [];
+  for (const doc of activeDoctors) {
+    if (!doc.active) continue;
+    const fullClean = doc.doctor_name
+      .toLowerCase()
+      .replace(/^dr\.?\s*/i, '')
+      .trim();
+    const parts = fullClean.split(/\s+/).filter((p) => p.length >= 3);
+    const fullHit = low.includes(fullClean);
+    // Match "Dr. <first>" or "Dr. <last>" or surname if unique/distinctive
+    const drPartHit = parts.some((p) =>
+      new RegExp(`\\b(?:dr\\.?|doctor)\\s+${p}\\b`, 'i').test(low)
+    );
+    const surname = parts[parts.length - 1];
+    const surnameHit =
+      surname &&
+      surname.length >= 4 &&
+      new RegExp(`\\b${surname}\\b`, 'i').test(low);
+
+    if (fullHit || drPartHit || surnameHit) {
+      matched.push(doc);
+    }
+  }
+  return matched;
+}
+
+const SPOKEN_DAY_OF_MONTH_WORDS: Record<string, number> = {
+  ek: 1, one: 1, first: 1, pehli: 1, 'एक': 1, 'पहली': 1,
+  do: 2, two: 2, second: 2, doosri: 2, 'दो': 2, 'दूसरी': 2,
+  teen: 3, three: 3, third: 3, teesri: 3, 'तीन': 3,
+  char: 4, chaar: 4, four: 4, fourth: 4, 'चार': 4,
+  paanch: 5, panch: 5, five: 5, fifth: 5, 'पांच': 5, 'पाँच': 5,
+  chhe: 6, che: 6, six: 6, sixth: 6, 'छह': 6, 'छे': 6,
+  saat: 7, sat: 7, seven: 7, seventh: 7, 'सात': 7,
+  aath: 8, ath: 8, eight: 8, eighth: 8, 'आठ': 8,
+  nau: 9, nine: 9, ninth: 9, 'नौ': 9,
+  das: 10, ten: 10, tenth: 10, 'दस': 10,
+  gyarah: 11, eleven: 11, eleventh: 11, 'ग्यारह': 11,
+  barah: 12, twelve: 12, twelfth: 12, 'बारह': 12,
+  terah: 13, thirteen: 13, 'तेरह': 13,
+  chaudah: 14, fourteen: 14, 'चौदह': 14,
+  pandrah: 15, fifteen: 15, 'पंद्रह': 15,
+  solah: 16, sixteen: 16, 'सोलह': 16,
+  satrah: 17, seventeen: 17, 'सत्रह': 17,
+  atharah: 18, eighteen: 18, 'अठारह': 18,
+  unnis: 19, nineteen: 19, 'उन्नीस': 19,
+  bees: 20, bis: 20, twenty: 20, 'बीस': 20,
+  ikkis: 21, 'इक्कीस': 21,
+  bais: 22, 'बाईस': 22,
+  teis: 23, 'तेईस': 23,
+  chaubis: 24, 'चौबीस': 24,
+  pachis: 25, pachees: 25, 'पच्चीस': 25,
+  chhabbis: 26, 'छब्बीस': 26,
+  sattais: 27, 'सत्ताईस': 27,
+  atthais: 28, 'अट्ठाईस': 28,
+  untis: 29, 'उनतीस': 29,
+  tees: 30, tis: 30, thirty: 30, 'तीस': 30,
+  ikattis: 31, 'इकतीस': 31,
+};
+
+function formatDateIsoFromParts(year: number, monthIdx: number, day: number): string | null {
+  const candidate = new Date(year, monthIdx, day);
+  if (
+    Number.isNaN(candidate.getTime()) ||
+    candidate.getFullYear() !== year ||
+    candidate.getMonth() !== monthIdx ||
+    candidate.getDate() !== day
+  ) {
+    return null;
+  }
+  return `${year}-${String(monthIdx + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+}
+
+function resolveUpcomingDayOfMonth(day: number, now: Date): string | null {
+  if (!Number.isInteger(day) || day < 1 || day > 31) return null;
+  let year = now.getFullYear();
+  let month = now.getMonth();
+  if (day < now.getDate()) {
+    month += 1;
+    if (month > 11) {
+      month = 0;
+      year += 1;
+    }
+  }
+  // If target month doesn't have that day (e.g., 31st in Feb), advance until a valid month matches
+  for (let i = 0; i < 12; i++) {
+    const iso = formatDateIsoFromParts(year, month, day);
+    if (iso) return iso;
+    month += 1;
+    if (month > 11) {
+      month = 0;
+      year += 1;
+    }
+  }
+  return null;
+}
+
+/**
+ * Resolves spoken Hindi, Hinglish, Devanagari, or English dates to ISO `YYYY-MM-DD`:
+ * - Relative: "aaj"/"आज", "kal"/"कल"/"tomorrow", "parso"/"परसों"/"day after tomorrow"
+ * - Day + tareekh: "10 tareek", "10 tareekh", "10 tarikh", "10 तारीख", "das tareek", "दस तारीख", "10th"
+ * - Named months: "10 December", "December 10", "10 Dec 2026", "10 दिसंबर", "दिसंबर 10"
+ * - Weekdays: "Monday", "Somvar", etc.
+ */
+export function resolveDateFromSpeech(
+  text: string,
+  now: Date = new Date()
+): string | null {
+  const dates = formatRelativeDates(now);
+  const low = convertDevanagariDigits(String(text || '')).toLowerCase();
+
+  const isoMatch = low.match(/\b(20\d{2}-\d{2}-\d{2})\b/);
+  if (isoMatch) return isoMatch[1];
+
+  if (/\b(parso|parson|day\s+after\s+tomorrow)\b|(?:परसों|परसो)/iu.test(low)) {
+    return dates.dayAfterIso;
+  }
+  if (/\b(kal|tomorrow)\b|(?:कल)/iu.test(low)) {
+    return dates.tomorrowIso;
+  }
+  if (/\b(aaj|aj|today)\b|(?:आज)/iu.test(low)) {
+    return dates.todayIso;
+  }
+
+  // Named month + day ("7 December 2026", "December 7", "10 Dec", "10 दिसंबर", "दिसंबर 10")
+  const months: Record<string, number> = {
+    jan: 0, january: 0, 'जनवरी': 0,
+    feb: 1, february: 1, 'फरवरी': 1,
+    mar: 2, march: 2, 'मार्च': 2,
+    apr: 3, april: 3, 'अप्रैल': 3,
+    may: 4, 'मई': 4,
+    jun: 5, june: 5, 'जून': 5,
+    jul: 6, july: 6, 'जुलाई': 6,
+    aug: 7, august: 7, 'अगस्त': 7,
+    sep: 8, sept: 8, september: 8, 'सितंबर': 8, 'सितम्बर': 8,
+    oct: 9, october: 9, 'अक्टूबर': 9, 'अक्तूबर': 9,
+    nov: 10, november: 10, 'नवंबर': 10, 'नवम्बर': 10,
+    dec: 11, december: 11, 'दिसंबर': 11, 'दिसम्बर': 11,
+  };
+  const monthPattern =
+    '(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|जनवरी|फरवरी|मार्च|अप्रैल|मई|जून|जुलाई|अगस्त|सितंबर|सितम्बर|अक्टूबर|अक्तूबर|नवंबर|नवम्बर|दिसंबर|दिसम्बर)';
+
+  const dmy = low.match(
+    new RegExp(
+      `(?:^|[^\\d])(\\d{1,2})(?:st|nd|rd|th)?\\s+(?:of\\s+)?${monthPattern}(?:[,\\s]+(20\\d{2}))?(?:$|[^\\p{L}\\p{M}])`,
+      'iu'
+    )
+  );
+  if (dmy) {
+    const day = Number(dmy[1]);
+    const month = months[dmy[2].toLowerCase()];
+    const year = dmy[3] ? Number(dmy[3]) : now.getFullYear();
+    if (month !== undefined && day >= 1 && day <= 31) {
+      const iso = formatDateIsoFromParts(year, month, day);
+      if (iso) return iso;
+    }
+  }
+
+  const mdy = low.match(
+    new RegExp(
+      `(?:^|[^\\p{L}\\p{M}])${monthPattern}\\s+(\\d{1,2})(?:st|nd|rd|th)?(?:[,\\s]+(20\\d{2}))?(?:$|[^\\d])`,
+      'iu'
+    )
+  );
+  if (mdy) {
+    const month = months[mdy[1].toLowerCase()];
+    const day = Number(mdy[2]);
+    const year = mdy[3] ? Number(mdy[3]) : now.getFullYear();
+    if (month !== undefined && day >= 1 && day <= 31) {
+      const iso = formatDateIsoFromParts(year, month, day);
+      if (iso) return iso;
+    }
+  }
+
+  // Hindi/Hinglish/Devanagari day-of-month ("10 tareek", "10 tareekh", "10 tarikh", "10 तारीख", "10th")
+  const numericTareek = low.match(
+    /(?:^|[^\d])(\d{1,2})\s*(?:tareekh|tareek|tarikh|tarik|date|तारीख|तारीक)(?:$|[^\p{L}\p{M}])/iu
+  );
+  if (numericTareek) {
+    const iso = resolveUpcomingDayOfMonth(Number(numericTareek[1]), now);
+    if (iso) return iso;
+  }
+
+  const ordinalDay = low.match(/\b(\d{1,2})(?:st|nd|rd|th)\b/i);
+  if (ordinalDay) {
+    const iso = resolveUpcomingDayOfMonth(Number(ordinalDay[1]), now);
+    if (iso) return iso;
+  }
+
+  // Spoken word + tareekh ("das tareek", "दस तारीख", "barah tarikh")
+  const spokenTareek = low.match(
+    /([\p{L}\p{M}]+)\s+(?:tareekh|tareek|tarikh|tarik|तारीख|तारीक)/iu
+  );
+  if (spokenTareek) {
+    const dayWord = spokenTareek[1].toLowerCase();
+    const dayNum = SPOKEN_DAY_OF_MONTH_WORDS[dayWord];
+    if (dayNum) {
+      const iso = resolveUpcomingDayOfMonth(dayNum, now);
+      if (iso) return iso;
+    }
+  }
+
+  // Weekday resolution ("Monday", "Somvar", etc.) -> next upcoming occurrence
+  const weekdays: Record<string, number> = {
+    sunday: 0, ravivar: 0,
+    monday: 1, somvar: 1, somwar: 1,
+    tuesday: 2, mangalvar: 2, mangalwar: 2,
+    wednesday: 3, budhvar: 3, budhwar: 3,
+    thursday: 4, guruvar: 4, guruwar: 4,
+    friday: 5, shukravar: 5, shukrawar: 5,
+    saturday: 6, shanivar: 6, shaniwar: 6,
+  };
+  for (const [name, targetDay] of Object.entries(weekdays)) {
+    if (new RegExp(`\\b${name}\\b`, 'i').test(low)) {
+      const base = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+      const diff = (targetDay - base.getDay() + 7) % 7 || 7;
+      base.setDate(base.getDate() + diff);
+      const y = base.getFullYear();
+      const m = String(base.getMonth() + 1).padStart(2, '0');
+      const d = String(base.getDate()).padStart(2, '0');
+      return `${y}-${m}-${d}`;
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Builds a clean confirmation summary STRICTLY from THIS call's `collectedState`
+ * (never from previous bookings or defaults), including readable calendar date.
+ */
+export function buildConfirmationSummary(details: CollectedDetails): string {
+  const parts: string[] = [];
+  if (details.name.trim()) parts.push(`Name: ${details.name.trim()}`);
+  if (details.age.trim()) parts.push(`Age: ${details.age.trim()}`);
+  if (details.phone.trim()) parts.push(`Phone: ${details.phone.trim()}`);
+  if (details.service.trim()) parts.push(`Problem: ${details.service.trim()}`);
+  if (details.doctor_name.trim()) parts.push(`Doctor: ${details.doctor_name.trim()}`);
+  if (details.date.trim()) {
+    const readable = formatReadableCalendarDate(details.date.trim());
+    parts.push(`Date: ${readable} (${details.date.trim()})`);
+  }
+  if (details.time.trim()) parts.push(`Time: ${details.time.trim()}`);
+  return parts.join(', ');
+}
+
+function resolveTimeFromSpeech(text: string): string | null {
+  const low = convertDevanagariDigits(text).toLowerCase();
+
+  const ampm = low.match(/\b(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)\b/i);
+  if (ampm) {
+    const h = Number(ampm[1]);
+    const m = ampm[2] ?? '00';
+    const mer = ampm[3].toLowerCase().startsWith('p') ? 'PM' : 'AM';
+    if (h >= 1 && h <= 12) {
+      return `${h}:${m} ${mer}`;
+    }
+  }
+
+  const baje = low.match(
+    /(?:(subah|morning|dopahar|afternoon|shaam|sham|evening|raat|night|सुबह|दोपहर|शाम|रात)\s+)?(\d{1,2})(?::(\d{2}))?\s*(?:baje|बजे)/iu
+  );
+  if (baje) {
+    const period = (baje[1] || '').toLowerCase();
+    const h = Number(baje[2]);
+    const m = baje[3] ?? '00';
+    if (h >= 1 && h <= 12) {
+      let mer = 'AM';
+      if (
+        period === 'shaam' ||
+        period === 'sham' ||
+        period === 'evening' ||
+        period === 'dopahar' ||
+        period === 'afternoon' ||
+        period === 'raat' ||
+        period === 'night' ||
+        period === 'दोपहर' ||
+        period === 'शाम' ||
+        period === 'रात' ||
+        (h >= 1 && h <= 7 && period !== 'subah' && period !== 'morning' && period !== 'सुबह')
+      ) {
+        mer = 'PM';
+      }
+      return `${h}:${m} ${mer}`;
+    }
+  }
+
+  return null;
+}
+
+const CORRECTION_CUE =
+  /\b(nahi|nahin|galat|wrong|change|badal|badalna|actually|sorry|correction|not|doosra|dusra)\b|(?:नहीं|गलत|बदल)/iu;
+
+const SYMPTOM_OR_SERVICE_CUE =
+  /\b(daant|dant|dental|tooth|teeth|pair|foot|leg|chot|injury|fracture|knee|ghutna|back|kamar|ortho|orthopedic|fever|bukhaar|bukhar|cough|khansi|cold|skin|twacha|eye|aankh|heart|dil|checkup|consultation|cleaning|scaling|root canal|pain|dard|ilaaj|ilaj|treatment|swelling|sujan|sprain|moch|allergy|rash)\b|(?:दांत|दाँत|पैर|चोट|हड्डी|घुटने|कमर|बुखार|खांसी|जुकाम|त्वचा|आंख|दिल|चेकअप|सफाई|दर्द|इलाज|सूजन|मोच)/iu;
+
+/**
+ * Single Source of Truth for a live call's collected patient details.
+ *
+ * Guarantees:
+ * - Every captured field is cleaned BEFORE saving ("Mera naam hai Krishna Gupta" -> "Krishna Gupta").
+ * - Once a core field (name, age, phone, service, date, time) is captured, it is LOCKED so the
+ *   conversation state strictly moves forward and NEVER re-asks a locked field.
+ * - Locked fields can still be updated if the caller explicitly requests a correction.
+ * - Panel and agent always read from this exact same state object (zero lag, zero mismatch).
+ */
+export class CallCollectedState {
+  private details: CollectedDetails;
+  private readonly lockedFields = new Set<LockableField>();
+  private pendingPhoneFragment = '';
+  private reconfirmationRequired = false;
+  private pendingFieldChange: PendingFieldChange | null = null;
+
+  constructor(initial?: Partial<CollectedDetails>) {
+    this.details = mergeCollectedDetails(
+      { ...INITIAL_COLLECTED_DETAILS },
+      initial ?? {}
+    );
+    if (this.details.name) {
+      const cleaned = cleanPersonName(this.details.name);
+      if (cleaned) {
+        this.details.name = cleaned;
+      }
+    }
+    if (this.details.name && isFullName(this.details.name)) {
+      this.lockedFields.add('name');
+    }
+    if (this.details.age && parseAge(this.details.age) !== null) {
+      this.lockedFields.add('age');
+    }
+    if (this.details.phone && isValidPhone(this.details.phone)) {
+      this.lockedFields.add('phone');
+    }
+    if (this.details.service) this.lockedFields.add('service');
+    if (this.details.doctor_name) this.lockedFields.add('doctor_name');
+    if (this.details.date) this.lockedFields.add('date');
+    if (this.details.time) this.lockedFields.add('time');
+  }
+
+  getDetails(): CollectedDetails {
+    return { ...this.details };
+  }
+
+  isFieldLocked(field: LockableField): boolean {
+    return this.lockedFields.has(field);
+  }
+
+  getLockedFields(): LockableField[] {
+    return Array.from(this.lockedFields);
+  }
+
+  getLockedFieldSet(): ReadonlySet<LockableField> {
+    return new Set(this.lockedFields);
+  }
+
+  isReconfirmationRequired(): boolean {
+    return this.reconfirmationRequired;
+  }
+
+  getPendingFieldChange(): PendingFieldChange | null {
+    return this.pendingFieldChange ? { ...this.pendingFieldChange } : null;
+  }
+
+  /**
+   * Marks the booking confirmed by the caller, locks EVERY captured field so
+   * none can be re-asked, and clears any single-field pending change.
+   */
+  markConfirmedByCaller(): void {
+    this.reconfirmationRequired = false;
+    this.pendingFieldChange = null;
+    this.details.confirmed = true;
+    if (this.details.name) this.lockedFields.add('name');
+    if (this.details.age) this.lockedFields.add('age');
+    if (this.details.phone) this.lockedFields.add('phone');
+    if (this.details.service) this.lockedFields.add('service');
+    if (this.details.doctor_name) this.lockedFields.add('doctor_name');
+    if (this.details.date) this.lockedFields.add('date');
+    if (this.details.time) this.lockedFields.add('time');
+  }
+
+  /**
+   * Builds a concise single-field re-confirmation line for a caller-volunteered
+   * change to ONE locked/confirmed field — NEVER re-asking or recapping all 6 fields.
+   */
+  buildSingleFieldReconfirmPrompt(): string | null {
+    const change = this.pendingFieldChange;
+    if (!change) return null;
+    switch (change.field) {
+      case 'time':
+        return `Theek hai, samay badal kar ${change.newValue} kar doon?`;
+      case 'date': {
+        const readable = formatReadableCalendarDate(change.newValue);
+        return `Theek hai, tareekh badal kar ${readable} kar doon?`;
+      }
+      case 'doctor_name':
+        return `Theek hai, doctor badal kar ${change.newValue} kar doon?`;
+      case 'phone':
+        return `Theek hai, phone number update karke ${change.newValue} kar doon?`;
+      case 'age':
+        return `Theek hai, umar update karke ${change.newValue} saal kar doon?`;
+      case 'name':
+        return `Theek hai, naam update karke ${change.newValue} kar doon?`;
+      case 'service':
+        return `Theek hai, problem update karke ${change.newValue} kar doon?`;
+      default:
+        return null;
+    }
+  }
+
+  buildConfirmationSummary(): string {
+    return buildConfirmationSummary(this.details);
+  }
+
+  /** Returns the next unlocked intake field in strict forward-only order. */
+  getNextUnlockedField(greetingDone: boolean): IntakeFieldKey {
+    if (!greetingDone) return 'greeting';
+    if (!this.lockedFields.has('name') && !this.details.name) return 'name';
+    if (!this.lockedFields.has('age') && !this.details.age) return 'age';
+    if (!this.lockedFields.has('phone') && !this.details.phone) return 'phone';
+    if (!this.lockedFields.has('service') && !this.details.service) return 'service';
+    if (!this.lockedFields.has('doctor_name') && !this.details.doctor_name) return 'doctor';
+    if (!this.lockedFields.has('date') && !this.details.date) return 'date';
+    if (!this.lockedFields.has('time') && !this.details.time) return 'time';
+    return 'confirm';
+  }
+
+  /** Compact human-readable summary of locked state for recovery / prompt anchoring. */
+  formatLockedSummary(): string {
+    const items: string[] = [];
+    if (this.details.name) items.push(`name=${this.details.name}`);
+    if (this.details.age) items.push(`age=${this.details.age}`);
+    if (this.details.phone) items.push(`phone=${this.details.phone}`);
+    if (this.details.service) items.push(`service=${this.details.service}`);
+    if (this.details.doctor_name) items.push(`doctor=${this.details.doctor_name}`);
+    if (this.details.date) items.push(`date=${this.details.date}`);
+    if (this.details.time) items.push(`time=${this.details.time}`);
+    if (this.details.noShowReason)
+      items.push(`no_show_reason=${this.details.noShowReason}`);
+    return items.length > 0 ? items.join(', ') : 'none yet';
+  }
+
+  /**
+   * Merges a structured patch (e.g. from a tool call), cleaning values and locking
+   * valid fields. Never overwrites a locked field with empty/garbage text.
+   */
+  applyToolPatch(
+    patch: Partial<CollectedDetails>,
+    options?: { allowOverwriteLocked?: boolean; lockDoctor?: boolean }
+  ): boolean {
+    const before = JSON.stringify(this.details);
+    const cleanedPatch: Partial<CollectedDetails> = { ...patch };
+
+    if (typeof cleanedPatch.name === 'string') {
+      const cleaned = cleanPersonName(cleanedPatch.name);
+      if (cleaned) {
+        cleanedPatch.name = cleaned;
+      } else if (this.lockedFields.has('name')) {
+        delete cleanedPatch.name;
+      }
+    }
+
+    if (cleanedPatch.age !== undefined && cleanedPatch.age !== null) {
+      const parsed = extractSpokenAge(String(cleanedPatch.age), true);
+      if (parsed !== null) {
+        cleanedPatch.age = String(parsed);
+      } else if (this.lockedFields.has('age')) {
+        delete cleanedPatch.age;
+      }
+    }
+
+    if (typeof cleanedPatch.phone === 'string') {
+      const digits = extractSpokenPhoneDigits(cleanedPatch.phone);
+      if (isValidPhone(digits)) {
+        cleanedPatch.phone = formatPhoneDisplay(digits);
+      } else if (this.lockedFields.has('phone')) {
+        delete cleanedPatch.phone;
+      }
+    }
+
+    const allow = options?.allowOverwriteLocked ?? false;
+    const fieldsToCheck: LockableField[] = [
+      'name',
+      'age',
+      'phone',
+      'service',
+      'doctor_name',
+      'date',
+      'time',
+    ];
+    for (const f of fieldsToCheck) {
+      if (!allow && this.lockedFields.has(f) && f !== 'doctor_name') {
+        delete cleanedPatch[f];
+      }
+    }
+
+    this.details = mergeCollectedDetails(this.details, cleanedPatch);
+
+    if (this.details.name && isFullName(this.details.name)) {
+      this.lockedFields.add('name');
+    }
+    if (this.details.age && parseAge(this.details.age) !== null) {
+      this.lockedFields.add('age');
+    }
+    if (this.details.phone && isValidPhone(this.details.phone)) {
+      this.lockedFields.add('phone');
+      this.pendingPhoneFragment = '';
+    }
+    if (this.details.service) this.lockedFields.add('service');
+    if (this.details.doctor_name && options?.lockDoctor) {
+      this.lockedFields.add('doctor_name');
+    }
+    if (this.details.date) this.lockedFields.add('date');
+    if (this.details.time) this.lockedFields.add('time');
+
+    return JSON.stringify(this.details) !== before;
+  }
+
+  /**
+   * Immediately updates the single source of truth from a caller utterance.
+   * Returns `{ changed, newlyCaptured }` so the server can push `{ type: 'details' }`
+   * to the UI panel and sync `ConversationController` instantaneously.
+   */
+  ingestCallerUtterance(
+    callerText: string,
+    currentField: IntakeFieldKey,
+    activeDoctors: DoctorRecord[] = [],
+    now: Date = new Date(),
+    options?: { lockFields?: boolean }
+  ): {
+    changed: boolean;
+    newlyCaptured: LockableField[];
+    volunteeredChange: PendingFieldChange | null;
+  } {
+    const text = String(callerText || '').trim();
+    if (!text) {
+      return {
+        changed: false,
+        newlyCaptured: [],
+        volunteeredChange: this.getPendingFieldChange(),
+      };
+    }
+
+    const shouldLock = options?.lockFields ?? true;
+    const lockIfAllowed = (field: LockableField) => {
+      if (shouldLock) {
+        this.lockedFields.add(field);
+      }
+    };
+
+    const before = JSON.stringify(this.details);
+    const wasConfirmedBefore = Boolean(this.details.confirmed);
+    const newlyCaptured: LockableField[] = [];
+    const volunteeredChanges: PendingFieldChange[] = [];
+    const isCorrection = CORRECTION_CUE.test(text);
+    const scheduleChangeCue =
+      /\b(?:kar\s+dijiye|kar\s+do|rakh\s+dijiye|shift|change|instead|make\s+it|move\s+to|reschedule)\b|(?:कर\s+दीजिए|कर\s+दो|रख\s+दीजिए|बदल)/iu.test(
+        text
+      );
+
+    // 1. Intent (Latin + Devanagari including "पर्चा लगाना")
+    //    Cancellation intent requires EXPLICIT cancellation phrasing — never triggered by booking details!
+    if (this.details.intent === 'unknown') {
+      if (
+        /\b(?:reschedule|badal|badalna|shift|change\s+(?:my\s+)?appointment)\b|(?:रीशेड्यूल|बदलना)/iu.test(
+          text
+        )
+      ) {
+        this.details.intent = 'reschedule';
+      } else if (
+        /\b(?:cancel|cancellation|radd)\b|(?:कैंसल|कॅन्सल|रद्द)/iu.test(text)
+      ) {
+        this.details.intent = 'cancel';
+      } else if (
+        /\b(?:book|booking|appointment|slot|milna|dikha|ilaaj|ilaj|parcha|parchi)\b|(?:पर्चा|पर्ची|लगाना|लगवाना|अपॉइंटमेंट|अपाइंटमेंट|बुक|दिखाना|इलाज)/iu.test(
+          text
+        )
+      ) {
+        this.details.intent = 'booking';
+      }
+    }
+
+    // 2. Full Name (Latin + Devanagari; never capture intent sentences like "मुझे एक पर्चा लगाना है।")
+    if (
+      !this.lockedFields.has('name') ||
+      ((isCorrection || scheduleChangeCue) && /naam|name|नाम/iu.test(text))
+    ) {
+      const hasNameIntro =
+        /\b(?:mera\s+(?:poora\s+|pura\s+)?naam|my\s+(?:full\s+)?name|i\s+am|i'm|this\s+is|naam\s+hai)\b|(?:मेरा\s+(?:पूरा\s+)?नाम|नाम\s+है)/iu.test(
+          text
+        );
+      const isIntentSentence =
+        /\b(?:appointment|book|booking|reschedule|cancel|slot|doctor|ilaaj|ilaj|checkup|dard|pain|chot|injury|parcha|parchi)\b|(?:पर्चा|पर्ची|लगाना|अपॉइंटमेंट|अपाइंटमेंट|बुक|डॉक्टर|इलाज|दर्द|चोट|उम्र|उमर|साल|नंबर)/iu.test(
+          text
+        );
+      if (
+        hasNameIntro ||
+        (currentField === 'name' && !isIntentSentence) ||
+        ((isCorrection || scheduleChangeCue) && /naam|name|नाम/iu.test(text))
+      ) {
+        const cleaned = cleanPersonName(text);
+        if (cleaned) {
+          const prev = this.details.name;
+          const changedAfterLock = Boolean(
+            prev && prev !== cleaned && this.lockedFields.has('name')
+          );
+          this.details.name = cleaned;
+          lockIfAllowed('name');
+          newlyCaptured.push('name');
+          if (changedAfterLock && shouldLock) {
+            volunteeredChanges.push({
+              field: 'name',
+              previousValue: prev,
+              newValue: cleaned,
+            });
+          }
+        }
+      }
+    }
+
+    // 3. Age (Latin + Devanagari: "मेरी उम्र 19 साल है।", "19 साल", "Meri umr hai 20 saal")
+    if (
+      !this.lockedFields.has('age') ||
+      ((isCorrection || scheduleChangeCue) &&
+        /umar|umr|age|saal|उम्र|उमर|साल/iu.test(text))
+    ) {
+      const parsedAge = extractSpokenAge(text, currentField === 'age');
+      if (parsedAge !== null) {
+        const prev = this.details.age;
+        const nextAge = String(parsedAge);
+        const changedAfterLock = Boolean(
+          prev && prev !== nextAge && this.lockedFields.has('age')
+        );
+        this.details.age = nextAge;
+        lockIfAllowed('age');
+        newlyCaptured.push('age');
+        if (changedAfterLock && shouldLock) {
+          volunteeredChanges.push({
+            field: 'age',
+            previousValue: prev,
+            newValue: nextAge,
+          });
+        }
+      }
+    }
+
+    // 4. Phone Number (numeric + Devanagari digits + spoken words + split-chunk accumulation)
+    //    NEVER silently slice >10 digits from the left — require exact 10 digits!
+    if (
+      !this.lockedFields.has('phone') ||
+      ((isCorrection || scheduleChangeCue) &&
+        /phone|number|mobile|फोन|नंबर|मोबाइल/iu.test(text))
+    ) {
+      const chunkDigits = extractSpokenPhoneDigits(text);
+      if (isValidPhone(chunkDigits)) {
+        const prev = this.details.phone;
+        const formatted = formatPhoneDisplay(chunkDigits);
+        const changedAfterLock = Boolean(
+          prev && prev !== formatted && this.lockedFields.has('phone')
+        );
+        this.details.phone = formatted;
+        lockIfAllowed('phone');
+        this.pendingPhoneFragment = '';
+        newlyCaptured.push('phone');
+        if (changedAfterLock && shouldLock) {
+          volunteeredChanges.push({
+            field: 'phone',
+            previousValue: prev,
+            newValue: formatted,
+          });
+        }
+      } else if (
+        shouldLock &&
+        currentField === 'phone' &&
+        chunkDigits.length >= 2 &&
+        chunkDigits.length < 10
+      ) {
+        const combined = normalizePhoneDigits(
+          `${this.pendingPhoneFragment}${chunkDigits}`
+        );
+        if (combined.length === 10) {
+          this.details.phone = formatPhoneDisplay(combined);
+          this.lockedFields.add('phone');
+          this.pendingPhoneFragment = '';
+          newlyCaptured.push('phone');
+        } else if (combined.length < 10) {
+          this.pendingPhoneFragment = combined;
+        } else {
+          // Exceeded 10 digits across chunks — reset fragment so caller re-confirms exact 10 digits
+          this.pendingPhoneFragment = '';
+        }
+      }
+    }
+
+    // 5. Doctor explicitly chosen/mentioned by caller
+    const mentionedDoctors = findMentionedActiveDoctors(text, activeDoctors);
+    if (mentionedDoctors.length === 1) {
+      const nextDoc = mentionedDoctors[0].doctor_name;
+      if (this.details.doctor_name !== nextDoc) {
+        const prev = this.details.doctor_name;
+        const changedAfterLock = Boolean(
+          prev && this.lockedFields.has('doctor_name')
+        );
+        this.details.doctor_name = nextDoc;
+        lockIfAllowed('doctor_name');
+        newlyCaptured.push('doctor_name');
+        if (changedAfterLock && shouldLock) {
+          volunteeredChanges.push({
+            field: 'doctor_name',
+            previousValue: prev,
+            newValue: nextDoc,
+          });
+        }
+      } else if (shouldLock) {
+        this.lockedFields.add('doctor_name');
+      }
+    }
+
+    // 6. Service / Problem (NEVER mistake phone/summary confirmations like "Haan, bilkul sahi hai" for a health concern!)
+    const isConfirmationOrAck =
+      /^(?:(?:ji|haan|han|ha|yes|yeah|yep|ok|okay|bilkul|ekdum|sahi|correct|right|theek|thik|accha|achha|confirm|kar\s+dijiye|kar\s+do|hai|hain|saari|sari|details|sabhi|जी|हाँ|हां|बिल्कुल|सही|ठीक|है|हैं|कन्फर्म)[,.\s!?।]*)+$/iu.test(
+        text
+      );
+    const hasSymptomCue = SYMPTOM_OR_SERVICE_CUE.test(text);
+    const isLikelyServiceAnswer =
+      !isConfirmationOrAck &&
+      (hasSymptomCue ||
+        (currentField === 'service' &&
+          text.split(/\s+/).length >= 2 &&
+          !isValidPhone(extractSpokenPhoneDigits(text))));
+
+    if (
+      (!this.lockedFields.has('service') || isCorrection || hasSymptomCue) &&
+      isLikelyServiceAnswer
+    ) {
+      const cleanedService = text
+        .replace(/^(?:haan|han|yes|ji|actually|mujhe|mere\s+ko|i\s+need|i\s+want|i\s+have|मुझे|हाँ|जी)[,\s]+/iu, '')
+        .replace(/\s+(?:karana\s+hai|karwana\s+hai|chahiye|hai|कराना\s+है|करवाना\s+है|है)[.!?।]*$/iu, '')
+        .trim();
+      if (cleanedService.length >= 3) {
+        const prev = this.details.service;
+        const nextSvc = cleanedService.slice(0, 140);
+        const changedAfterLock = Boolean(
+          prev && prev !== nextSvc && this.lockedFields.has('service')
+        );
+        this.details.service = nextSvc;
+        lockIfAllowed('service');
+        newlyCaptured.push('service');
+        if (changedAfterLock && shouldLock && (wasConfirmedBefore || currentField === 'confirm')) {
+          volunteeredChanges.push({
+            field: 'service',
+            previousValue: prev,
+            newValue: nextSvc,
+          });
+        }
+      }
+    }
+
+    // 7. Date — resolve relative/Hindi/calendar dates; ALSO allow caller to change date during
+    //    confirmation/post-confirmation (e.g., "10 tareek ko kar dijiye") and trigger single-field re-confirm!
+    const resolvedDate = resolveDateFromSpeech(text, now);
+    let scheduleChangedAfterLock = false;
+    if (
+      resolvedDate &&
+      (!this.lockedFields.has('date') ||
+        currentField === 'date' ||
+        currentField === 'confirm' ||
+        wasConfirmedBefore ||
+        isCorrection ||
+        scheduleChangeCue)
+    ) {
+      const hadPreviousDate = Boolean(this.details.date);
+      const isDifferentDate = resolvedDate !== this.details.date;
+      if (!hadPreviousDate || isDifferentDate) {
+        const prev = this.details.date;
+        if (hadPreviousDate && isDifferentDate && shouldLock) {
+          scheduleChangedAfterLock = true;
+          volunteeredChanges.push({
+            field: 'date',
+            previousValue: prev,
+            newValue: resolvedDate,
+          });
+        }
+        this.details.date = resolvedDate;
+        lockIfAllowed('date');
+        newlyCaptured.push('date');
+      }
+    }
+
+    // 8. Time — allow caller to volunteer a time change during confirmation/post-confirmation
+    //    and trigger single-field re-confirm!
+    const resolvedTime = resolveTimeFromSpeech(text);
+    if (
+      resolvedTime &&
+      (!this.lockedFields.has('time') ||
+        currentField === 'time' ||
+        currentField === 'confirm' ||
+        wasConfirmedBefore ||
+        isCorrection ||
+        scheduleChangeCue)
+    ) {
+      const hadPreviousTime = Boolean(this.details.time);
+      const isDifferentTime =
+        resolvedTime.toLowerCase() !== this.details.time.toLowerCase();
+      if (!hadPreviousTime || isDifferentTime) {
+        const prev = this.details.time;
+        if (hadPreviousTime && isDifferentTime && shouldLock) {
+          scheduleChangedAfterLock = true;
+          volunteeredChanges.push({
+            field: 'time',
+            previousValue: prev,
+            newValue: resolvedTime,
+          });
+        }
+        this.details.time = resolvedTime;
+        lockIfAllowed('time');
+        newlyCaptured.push('time');
+      }
+    }
+
+    if (
+      shouldLock &&
+      (scheduleChangedAfterLock ||
+        (volunteeredChanges.length > 0 &&
+          (wasConfirmedBefore || currentField === 'confirm')))
+    ) {
+      this.details.confirmed = false;
+      this.reconfirmationRequired = true;
+      this.pendingFieldChange = volunteeredChanges[volunteeredChanges.length - 1] ?? null;
+    } else if (
+      shouldLock &&
+      (currentField === 'confirm' || this.pendingFieldChange !== null) &&
+      isConfirmationOrAck &&
+      !resolvedDate &&
+      !resolvedTime &&
+      volunteeredChanges.length === 0
+    ) {
+      this.markConfirmedByCaller();
+    }
+
+    // Default intent to 'booking' once any booking detail (name, age, phone, service, date, time)
+    // is captured so the call stays firmly in the booking flow and NEVER drifts into cancellation.
+    if (
+      this.details.intent === 'unknown' &&
+      (this.details.name ||
+        this.details.age ||
+        this.details.phone ||
+        this.details.service ||
+        this.details.date ||
+        this.details.time)
+    ) {
+      this.details.intent = 'booking';
+    }
+
+    return {
+      changed: JSON.stringify(this.details) !== before,
+      newlyCaptured,
+      volunteeredChange: this.getPendingFieldChange(),
+    };
+  }
+
+  /**
+   * Synchronizes the currently discussed active doctor from the agent's spoken reply
+   * ONLY while the caller has not yet locked their doctor choice.
+   * NEVER copies phone numbers or overwrites a caller-selected doctor from agent speech
+   * (prevents old-booking data bleed or hallucinated phone readbacks from mutating state).
+   */
+  ingestAgentUtterance(
+    agentText: string,
+    activeDoctors: DoctorRecord[] = []
+  ): boolean {
+    const text = String(agentText || '').trim();
+    if (!text) return false;
+    const before = JSON.stringify(this.details);
+
+    // Once the caller explicitly chose a doctor in THIS call, NEVER overwrite it from agent speech!
+    if (this.lockedFields.has('doctor_name')) {
+      return false;
+    }
+
+    const mentioned = findMentionedActiveDoctors(text, activeDoctors);
+    if (mentioned.length === 1) {
+      this.details.doctor_name = mentioned[0].doctor_name;
+    } else if (mentioned.length >= 2) {
+      this.details.doctor_name = '';
+    }
+
+    return JSON.stringify(this.details) !== before;
+  }
+
+  /** Clears stale doctor_name when multiple doctors are offered and caller hasn't chosen yet. */
+  clearUnconfirmedDoctor(): boolean {
+    if (this.lockedFields.has('doctor_name') || !this.details.doctor_name) {
+      return false;
+    }
+    this.details.doctor_name = '';
+    return true;
+  }
+}

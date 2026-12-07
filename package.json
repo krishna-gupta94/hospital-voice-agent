@@ -8,7 +8,8 @@
     "start": "node server.ts",
     "build": "vite build",
     "preview": "vite preview",
-    "test": "tsx --test server/agent/detailExtractor.test.ts server/agent/tools.test.ts server/scheduler/noShowScheduler.test.ts server/agent/conversationController.test.ts server/agent/bargeInEvaluator.test.ts",
+    "test": "tsx --test server/**/*.test.ts",
+    "test:run": "tsx --test server/**/*.test.ts",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit"
   },

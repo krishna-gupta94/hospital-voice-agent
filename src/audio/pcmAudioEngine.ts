@@ -21,8 +21,9 @@ export interface PcmAudioEngineCallbacks {
   onPlaybackComplete: () => void;
 }
 
-const CALLER_SILENCE_END_MS = 750;
-const POST_PLAYBACK_ECHO_TAIL_MS = 240;
+const CALLER_SILENCE_END_MS = 500;
+const POST_PLAYBACK_ECHO_TAIL_MS = 180;
+const PLAYBACK_DRAIN_GRACE_MS = 140;
 
 function downsampleTo16k(
   input: Float32Array,
@@ -103,6 +104,7 @@ export class PcmAudioEngine {
   private stopped = false;
 
   private turnCompletedPendingDrain = false;
+  private playbackDrainTimer: ReturnType<typeof setTimeout> | null = null;
   private activeOutputRms = 0;
   private echoHoldUntilMs = 0;
 
@@ -151,7 +153,7 @@ export class PcmAudioEngine {
     this.nextStartTime = this.outputCtx.currentTime;
 
     this.sourceNode = this.inputCtx.createMediaStreamSource(this.mediaStream);
-    this.processorNode = this.inputCtx.createScriptProcessor(2048, 1, 1);
+    this.processorNode = this.inputCtx.createScriptProcessor(1024, 1, 1);
     this.silentGain = this.inputCtx.createGain();
     this.silentGain.gain.value = 0;
 
@@ -224,6 +226,10 @@ export class PcmAudioEngine {
     const chunkRms = computeRms(floatSamples);
     this.activeOutputRms = this.activeOutputRms * 0.6 + chunkRms * 0.4;
     this.turnCompletedPendingDrain = false;
+    if (this.playbackDrainTimer !== null) {
+      clearTimeout(this.playbackDrainTimer);
+      this.playbackDrainTimer = null;
+    }
 
     const audioBuffer = this.outputCtx.createBuffer(
       1,
@@ -238,7 +244,7 @@ export class PcmAudioEngine {
 
     const now = this.outputCtx.currentTime;
     if (this.nextStartTime < now) {
-      this.nextStartTime = now + 0.02;
+      this.nextStartTime = now + 0.035;
     }
 
     const wasEmpty = this.activeSources.size === 0;
@@ -270,13 +276,28 @@ export class PcmAudioEngine {
     if (this.stopped) return;
     if (this.activeSources.size > 0) return;
     if (this.turnCompletedPendingDrain) {
-      this.turnCompletedPendingDrain = false;
-      this.callbacks.onPlaybackComplete();
+      if (this.playbackDrainTimer !== null) {
+        clearTimeout(this.playbackDrainTimer);
+      }
+      // Small drain grace prevents mid-sentence chunk jitter from falsely ending playback
+      // or prematurely starting the 5-second post-booking close timer.
+      this.playbackDrainTimer = setTimeout(() => {
+        this.playbackDrainTimer = null;
+        if (this.stopped || this.activeSources.size > 0 || !this.turnCompletedPendingDrain) {
+          return;
+        }
+        this.turnCompletedPendingDrain = false;
+        this.callbacks.onPlaybackComplete();
+      }, PLAYBACK_DRAIN_GRACE_MS);
     }
   }
 
   interruptPlayback(): void {
     this.turnCompletedPendingDrain = false;
+    if (this.playbackDrainTimer !== null) {
+      clearTimeout(this.playbackDrainTimer);
+      this.playbackDrainTimer = null;
+    }
     for (const source of this.activeSources) {
       try {
         source.onended = null;

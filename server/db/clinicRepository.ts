@@ -68,6 +68,7 @@ export interface UpdateHospitalSettingsInput {
 }
 
 export interface CreateAppointmentInput {
+  id?: string;
   patient_name: string;
   age: number | null;
   phone: string;
@@ -612,7 +613,7 @@ export class MongoClinicRepository implements ClinicDataStore {
 
     const now = new Date().toISOString();
     const record: BookingRecord = {
-      id: generateId('APT'),
+      id: input.id ? sanitizeString(input.id, 80) : generateId('APT'),
       patient_name: sanitizeString(input.patient_name, 120),
       age: Number.isFinite(parsedAge) ? parsedAge : null,
       phone:

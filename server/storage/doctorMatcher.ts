@@ -2,51 +2,521 @@ import type { DoctorRecord } from '../../shared/types';
 import { normalizeDoctorKey } from './slotUtils';
 
 /**
- * Generic Hindi/Hinglish <-> English symptom synonyms so callers speaking
- * Hindi/Hinglish ("bukhaar", "twacha", "daant", "aankh", "haddi") match
- * doctors tagged in English or Hindi inside the admin portal.
- * Contains ZERO clinic names, doctor names, or clinic-specific assumptions.
+ * Generic Hindi/Hinglish/Devanagari <-> English symptom synonyms so callers
+ * describing any medical problem match the right active doctor(s) across ALL
+ * hospital specialties (Dental, Orthopedics, General Medicine, Skin, Eye, Heart,
+ * Pediatrics, Gynecology, ENT, Neurology, etc.).
+ * Contains ZERO hospital names or doctor names.
  */
 const SYMPTOM_SYNONYMS: Record<string, string[]> = {
-  fever: ['bukhaar', 'bukhar', 'bukar', 'viral', 'tap', 'temperature', 'cold', 'cough', 'khansi', 'zukam'],
-  skin: ['twacha', 'chamdi', 'dermatology', 'dermatologist', 'acne', 'pimple', 'rash', 'allergy', 'khujli', 'daag', 'eczema', 'hair'],
-  eye: ['aankh', 'aankhon', 'nazar', 'vision', 'ophthalmology', 'ophthalmologist', 'cataract', 'chashma', 'motiyabind'],
-  orthopedic: ['haddi', 'jod', 'joint', 'bone', 'knee', 'ghutna', 'kamar', 'back', 'fracture', 'ortho'],
-  dental: ['daant', 'dant', 'tooth', 'teeth', 'molar', 'masuda', 'gums', 'cavity', 'root canal', 'scaling', 'cleaning'],
-  heart: ['dil', 'cardiology', 'cardiologist', 'cardiac', 'chest', 'chhati', 'bp', 'blood pressure'],
-  child: ['bachcha', 'bacha', 'pediatric', 'pediatrician', 'kids', 'baby'],
-  women: ['gynecology', 'gynecologist', 'pregnancy', 'maternity', 'mahila'],
-  general: ['checkup', 'physician', 'medicine', 'consult', 'consultation', 'follow', 'pain', 'dard'],
+  orthopedics: [
+    'orthopedic',
+    'orthopedics',
+    'orthopaedic',
+    'orthopaedics',
+    'ortho',
+    'haddi',
+    'haddiyan',
+    'jod',
+    'jodon',
+    'joint',
+    'joints',
+    'bone',
+    'bones',
+    'knee',
+    'ghutna',
+    'ghutne',
+    'kamar',
+    'back',
+    'spine',
+    'reedh',
+    'fracture',
+    'pair',
+    'pao',
+    'paon',
+    'pairo',
+    'pairon',
+    'foot',
+    'feet',
+    'leg',
+    'legs',
+    'taang',
+    'tang',
+    'ankle',
+    'takhna',
+    'chot',
+    'injury',
+    'injured',
+    'sprain',
+    'moch',
+    'swelling',
+    'sujan',
+    'soojan',
+    'shoulder',
+    'kandha',
+    'arm',
+    'haath',
+    'hath',
+    'wrist',
+    'kalai',
+    'elbow',
+    'kohni',
+    'muscle',
+    'ligament',
+    'पैर',
+    'चोट',
+    'हड्डी',
+    'घुटने',
+    'मोच',
+    'कमर',
+  ],
+  dental: [
+    'dental',
+    'dentist',
+    'daant',
+    'dant',
+    'daanton',
+    'tooth',
+    'teeth',
+    'molar',
+    'masuda',
+    'masude',
+    'gums',
+    'gum',
+    'cavity',
+    'root canal',
+    'rct',
+    'scaling',
+    'cleaning',
+    'filling',
+    'braces',
+    'crown',
+    'jaw',
+    'jabda',
+    'दांत',
+    'दंत',
+    'मसूड़े',
+  ],
+  fever: [
+    'fever',
+    'bukhaar',
+    'bukhar',
+    'bukar',
+    'viral',
+    'tap',
+    'temperature',
+    'cold',
+    'cough',
+    'khansi',
+    'zukam',
+    'jukam',
+    'flu',
+    'बुखार',
+    'खांसी',
+    'जुकाम',
+  ],
+  skin: [
+    'skin',
+    'twacha',
+    'chamdi',
+    'dermatology',
+    'dermatologist',
+    'acne',
+    'pimple',
+    'rash',
+    'allergy',
+    'khujli',
+    'daag',
+    'eczema',
+    'hair',
+    'fungal',
+    'त्वचा',
+    'खुजली',
+  ],
+  eye: [
+    'eye',
+    'eyes',
+    'aankh',
+    'aankhon',
+    'nazar',
+    'vision',
+    'ophthalmology',
+    'ophthalmologist',
+    'cataract',
+    'chashma',
+    'motiyabind',
+    'आंख',
+    'नजर',
+  ],
+  heart: [
+    'heart',
+    'dil',
+    'cardiology',
+    'cardiologist',
+    'cardiac',
+    'chest',
+    'chhati',
+    'palpitation',
+    'bp',
+    'blood pressure',
+    'हृदय',
+    'दिल',
+  ],
+  child: [
+    'child',
+    'children',
+    'bachcha',
+    'bacha',
+    'bachche',
+    'pediatric',
+    'pediatrician',
+    'kids',
+    'baby',
+    'infant',
+    'बच्चा',
+  ],
+  women: [
+    'women',
+    'gynecology',
+    'gynecologist',
+    'obstetrics',
+    'pregnancy',
+    'pregnant',
+    'maternity',
+    'mahila',
+    'periods',
+    'pcod',
+    'pcos',
+    'महिला',
+  ],
+  ent: [
+    'ent',
+    'ear',
+    'kaan',
+    'nose',
+    'naak',
+    'throat',
+    'gala',
+    'sinus',
+    'tonsil',
+    'कान',
+    'नाक',
+    'गला',
+  ],
+  neuro: [
+    'neuro',
+    'neurology',
+    'neurologist',
+    'brain',
+    'migraine',
+    'nerve',
+    'seizure',
+    'vertigo',
+    'chakkar',
+  ],
+  general: [
+    'general',
+    'physician',
+    'internal',
+    'medicine',
+    'checkup',
+    'check-up',
+    'weakness',
+    'kamzori',
+    'stomach',
+    'pet',
+    'acidity',
+    'gas',
+    'sugar',
+    'diabetes',
+    'thyroid',
+    'headache',
+    'sir dard',
+  ],
 };
 
-function expandQueryTokens(rawQuery: string): string[] {
-  const normalized = String(rawQuery || '')
+// Broad umbrella words that should only activate general/physician matching if no
+// specific specialty matched (so "tooth pain" or "foot injury pain" doesn't dilute
+// dental/orthopedics results with unrelated specialties).
+const BROAD_SYMPTOM_TOKENS = new Set([
+  'pain',
+  'dard',
+  'consult',
+  'consultation',
+  'ilaaj',
+  'ilaj',
+  'treatment',
+  'problem',
+  'issue',
+  'dikkat',
+  'takleef',
+  'follow',
+  'followup',
+  'check',
+  'mujhe',
+  'mera',
+  'meri',
+  'mere',
+  'hai',
+  'hain',
+  'karana',
+  'karwana',
+  'chahiye',
+  'mein',
+  'me',
+  'ka',
+  'ki',
+  'ke',
+  'aur',
+  'and',
+  'with',
+  'for',
+  'need',
+  'have',
+]);
+
+// Map specialty canonical group -> representative tokens that appear in doctor tags/text
+const SPECIALTY_HAYSTACK_KEYWORDS: Record<string, string[]> = {
+  orthopedics: ['orthopedic', 'orthopedics', 'orthopaedic', 'ortho', 'bone', 'joint', 'spine', 'fracture', 'trauma'],
+  dental: ['dental', 'dentist', 'tooth', 'teeth', 'scaling', 'root canal', 'oral'],
+  fever: ['general', 'physician', 'internal', 'medicine', 'fever', 'viral'],
+  skin: ['skin', 'dermatology', 'dermatologist', 'acne'],
+  eye: ['eye', 'ophthalmology', 'ophthalmologist', 'vision'],
+  heart: ['heart', 'cardiology', 'cardiologist', 'cardiac'],
+  child: ['pediatric', 'pediatrician', 'child'],
+  women: ['gynecology', 'gynecologist', 'obstetrics', 'maternity'],
+  ent: ['ent', 'ear', 'nose', 'throat'],
+  neuro: ['neurology', 'neurologist', 'neuro'],
+  general: ['general', 'physician', 'internal', 'medicine'],
+};
+
+function normalizeQuery(raw: string): string {
+  return String(raw || '')
     .toLowerCase()
-    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .replace(/[^\p{L}\p{M}\p{N}\s]/gu, ' ')
     .replace(/\s+/g, ' ')
     .trim();
+}
 
+function detectSpecialtyGroups(rawQuery: string): string[] {
+  const normalized = normalizeQuery(rawQuery);
   if (!normalized) return [];
 
   const rawTokens = normalized.split(' ').filter((t) => t.length >= 2);
-  const expanded = new Set<string>(rawTokens);
+  const matchedGroups: string[] = [];
 
-  for (const [canonical, aliases] of Object.entries(SYMPTOM_SYNONYMS)) {
-    const allTerms = [canonical, ...aliases];
-    const matched = allTerms.some(
-      (term) =>
-        normalized.includes(term) ||
-        rawTokens.some((tok) => tok === term || tok.startsWith(term))
-    );
+  for (const [group, aliases] of Object.entries(SYMPTOM_SYNONYMS)) {
+    const matched = aliases.some((term) => {
+      if (term.includes(' ')) {
+        return normalized.includes(term);
+      }
+      return rawTokens.some(
+        (tok) =>
+          tok === term ||
+          (term.length >= 4 && tok.startsWith(term)) ||
+          (tok.length >= 4 && term.startsWith(tok))
+      );
+    });
     if (matched) {
-      expanded.add(canonical);
-      for (const alias of aliases) {
-        expanded.add(alias);
+      matchedGroups.push(group);
+    }
+  }
+
+  return matchedGroups;
+}
+
+function scoreDoctorForSingleQuery(
+  doctor: DoctorRecord,
+  rawQuery: string,
+  specificGroups: string[]
+): number {
+  const normalized = normalizeQuery(rawQuery);
+  if (!normalized) return 0;
+
+  const haystack = [
+    doctor.doctor_name,
+    doctor.specializations_text,
+    ...doctor.specialization_tags,
+  ]
+    .join(' ')
+    .toLowerCase();
+
+  let score = 0;
+
+  // 1. Direct specialty-group match (strongest signal — handles Hindi/Hinglish/English synonyms)
+  for (const group of specificGroups) {
+    const keywords = SPECIALTY_HAYSTACK_KEYWORDS[group] ?? [group];
+    const hit = keywords.some((kw) => haystack.includes(kw));
+    if (hit) {
+      score += 10;
+    }
+  }
+
+  // 2. Direct token match (excluding generic filler words when specific specialty matched)
+  const rawTokens = normalized
+    .split(' ')
+    .filter((t) => t.length >= 2 && !BROAD_SYMPTOM_TOKENS.has(t));
+
+  for (const tok of rawTokens) {
+    if (haystack.includes(tok)) {
+      const inTags = doctor.specialization_tags.some((tag) =>
+        tag.toLowerCase().includes(tok)
+      );
+      score += inTags ? 4 : 2;
+    }
+  }
+
+  // 3. Also match expanded synonym aliases for any detected group
+  for (const group of specificGroups) {
+    const aliases = SYMPTOM_SYNONYMS[group] ?? [];
+    for (const alias of aliases) {
+      if (alias.length >= 3 && haystack.includes(alias)) {
+        score += 2;
       }
     }
   }
 
-  return Array.from(expanded);
+  return score;
+}
+
+export interface ProblemDoctorGroup {
+  problem: string;
+  doctors: DoctorRecord[];
+}
+
+export interface MultiProblemMatchResult {
+  doctors: DoctorRecord[];
+  problemGroups: ProblemDoctorGroup[];
+}
+
+const SPECIALTY_LABELS: Record<string, string> = {
+  orthopedics: 'Orthopedics (Bone / Joint / Injury)',
+  dental: 'Dental',
+  fever: 'General Medicine / Fever',
+  skin: 'Dermatology / Skin',
+  eye: 'Ophthalmology / Eye',
+  heart: 'Cardiology / Heart',
+  child: 'Pediatrics / Child',
+  women: 'Gynecology',
+  ent: 'ENT',
+  neuro: 'Neurology',
+  general: 'General Physician / Internal Medicine',
+};
+
+/**
+ * Matches a caller's spoken problem(s) per problem across ALL specialties in the
+ * hospital's ACTIVE doctors directory.
+ *
+ * Example: "Mujhe daant ka ilaaj karana hai aur pair mein chot hai"
+ * -> matches BOTH Dental doctors (Dr. Meera Deshmukh, Dr. Rohan Kulkarni)
+ *    AND Orthopedics doctor (Dr. Vikram Patel), grouped cleanly per problem.
+ */
+export function matchActiveDoctorsByProblems(
+  doctors: DoctorRecord[],
+  problemOrSpecialization: string
+): MultiProblemMatchResult {
+  const activeDoctors = doctors.filter((d) => d.active);
+  const cleaned = String(problemOrSpecialization || '').trim();
+  if (!cleaned || activeDoctors.length === 0) {
+    return { doctors: [], problemGroups: [] };
+  }
+
+  // Split multi-problem phrases ("daant ka ilaaj aur pair mein chot", "dental and foot injury", etc.)
+  const clauses = cleaned
+    .split(/\b(?:aur|and|plus|also|saath\s+hi|saath\s+mein|saath\s+me)\b|[,;&/+]/i)
+    .map((c) => c.trim())
+    .filter((c) => c.length >= 2);
+
+  const detectedGroupsAll = detectSpecialtyGroups(cleaned);
+  const problemGroups: ProblemDoctorGroup[] = [];
+  const seenDoctorIds = new Set<string>();
+  const combinedDoctors: DoctorRecord[] = [];
+
+  const addGroup = (label: string, matched: DoctorRecord[]) => {
+    if (matched.length === 0) return;
+    const existing = problemGroups.find((g) => g.problem === label);
+    if (existing) {
+      for (const doc of matched) {
+        if (!existing.doctors.some((d) => d.id === doc.id)) {
+          existing.doctors.push(doc);
+        }
+      }
+    } else {
+      problemGroups.push({ problem: label, doctors: [...matched] });
+    }
+    for (const doc of matched) {
+      if (!seenDoctorIds.has(doc.id)) {
+        seenDoctorIds.add(doc.id);
+        combinedDoctors.push(doc);
+      }
+    }
+  };
+
+  // Strategy A: If multiple distinct specialty groups are detected (e.g. dental + orthopedics),
+  // match EVERY specialty group independently so no specialty is drowned out by another!
+  if (detectedGroupsAll.length >= 2) {
+    for (const group of detectedGroupsAll) {
+      const scored = activeDoctors
+        .map((doctor) => ({
+          doctor,
+          score: scoreDoctorForSingleQuery(doctor, group, [group]),
+        }))
+        .filter((e) => e.score > 0)
+        .sort(
+          (a, b) =>
+            b.score - a.score ||
+            a.doctor.doctor_name.localeCompare(b.doctor.doctor_name)
+        )
+        .map((e) => e.doctor);
+
+      addGroup(SPECIALTY_LABELS[group] ?? group, scored);
+    }
+  }
+
+  // Strategy B: Also score each clause individually (catches custom hospital tags not in synonym map)
+  const unitsToCheck = clauses.length > 1 ? clauses : [cleaned];
+  for (const unit of unitsToCheck) {
+    const unitGroups = detectSpecialtyGroups(unit);
+    const scored = activeDoctors
+      .map((doctor) => ({
+        doctor,
+        score: scoreDoctorForSingleQuery(doctor, unit, unitGroups),
+      }))
+      .filter((e) => e.score > 0)
+      .sort(
+        (a, b) =>
+          b.score - a.score ||
+          a.doctor.doctor_name.localeCompare(b.doctor.doctor_name)
+      )
+      .map((e) => e.doctor);
+
+    if (scored.length > 0) {
+      const label =
+        unitGroups.length === 1
+          ? SPECIALTY_LABELS[unitGroups[0]] ?? unit
+          : unit;
+      // Only add if this clause found doctors not already captured, or no groups exist yet
+      const hasNewDoctor = scored.some((d) => !seenDoctorIds.has(d.id));
+      if (hasNewDoctor || problemGroups.length === 0) {
+        addGroup(label, scored);
+      }
+    }
+  }
+
+  // Strategy C: If still nothing matched and the query contains broad pain/consultation terms,
+  // check for general/physician doctors
+  if (combinedDoctors.length === 0) {
+    const normalized = normalizeQuery(cleaned);
+    if (/\b(pain|dard|consult|consultation|checkup|treatment|ilaaj|ilaj)\b/i.test(normalized)) {
+      const fallbackGeneral = activeDoctors.filter((doctor) => {
+        const hay = `${doctor.specializations_text} ${doctor.specialization_tags.join(' ')}`.toLowerCase();
+        return /\b(general|physician|internal|medicine)\b/.test(hay);
+      });
+      addGroup(SPECIALTY_LABELS.general, fallbackGeneral);
+    }
+  }
+
+  return { doctors: combinedDoctors, problemGroups };
 }
 
 /**
@@ -58,42 +528,7 @@ export function matchActiveDoctorsForProblem(
   doctors: DoctorRecord[],
   problemOrSpecialization: string
 ): DoctorRecord[] {
-  const activeDoctors = doctors.filter((d) => d.active);
-  const tokens = expandQueryTokens(problemOrSpecialization);
-  if (tokens.length === 0) {
-    return [];
-  }
-
-  const scored: { doctor: DoctorRecord; score: number }[] = [];
-
-  for (const doctor of activeDoctors) {
-    const haystack = [
-      doctor.doctor_name,
-      doctor.specializations_text,
-      ...doctor.specialization_tags,
-    ]
-      .join(' ')
-      .toLowerCase();
-
-    let score = 0;
-    for (const token of tokens) {
-      if (haystack.includes(token)) {
-        // Exact tag match scores highest
-        const inTags = doctor.specialization_tags.some((tag) =>
-          tag.toLowerCase().includes(token)
-        );
-        score += inTags ? 3 : 1;
-      }
-    }
-
-    if (score > 0) {
-      scored.push({ doctor, score });
-    }
-  }
-
-  return scored
-    .sort((a, b) => b.score - a.score || a.doctor.doctor_name.localeCompare(b.doctor.doctor_name))
-    .map((entry) => entry.doctor);
+  return matchActiveDoctorsByProblems(doctors, problemOrSpecialization).doctors;
 }
 
 /**

@@ -12,9 +12,10 @@ export interface AppConfig {
   port: number;
   nodeEnv: string;
   geminiApiKey: string;
+  voiceModel: string;
   geminiLiveModel: string;
   geminiLiveVoice: string;
-  geminiThinkingLevel: string;
+  geminiThinkingLevel?: string;
   geminiPricing: GeminiPricingRates;
   inactivityTimeoutSeconds: number;
   maxCallDurationSeconds: number;
@@ -68,19 +69,26 @@ function parseNonNegativeFloat(
 }
 
 export function loadConfig(): AppConfig {
+  const resolvedVoiceModel = (
+    process.env.VOICE_MODEL ||
+    process.env.GEMINI_LIVE_MODEL ||
+    'gemini-3.8-live'
+  ).trim();
+  const resolvedVoiceName = (
+    process.env.VOICE_NAME ||
+    process.env.GEMINI_LIVE_VOICE ||
+    'Kore'
+  ).trim();
+
   return {
     port: Number(process.env.PORT || 3000),
     nodeEnv: process.env.NODE_ENV || 'development',
 
-    // Phase 1 — Required Gemini Live API configuration
+    // Phase 1 — Required Gemini Live API configuration (gemini-3.8-live, no thinkingConfig)
     geminiApiKey: (process.env.GEMINI_API_KEY || '').trim(),
-    geminiLiveModel: (process.env.GEMINI_LIVE_MODEL || 'gemini-4-live').trim(),
-    geminiLiveVoice: (process.env.GEMINI_LIVE_VOICE || 'Kore').trim(),
-    geminiThinkingLevel: (
-      process.env.GEMINI_THINKING_LEVEL || 'MINIMAL'
-    )
-      .trim()
-      .toUpperCase(),
+    voiceModel: resolvedVoiceModel,
+    geminiLiveModel: resolvedVoiceModel,
+    geminiLiveVoice: resolvedVoiceName,
 
     // Phase 1 — Per-call Gemini token pricing rates (configurable via .env, never hardcoded in calculations)
     geminiPricing: {

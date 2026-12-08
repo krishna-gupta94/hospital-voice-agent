@@ -400,14 +400,18 @@ test('SessionLatencyTracker spans caller end -> tool -> first audio and formats 
   );
 });
 
-test('Compressed system prompt is >50% smaller than v12 while preserving all mandatory rules', () => {
+test('Full uncompressed system prompt includes hospital name, Hindi greeting, live tools, and mandatory honesty rules', () => {
   const prompt = buildSystemInstruction(BASE_SETTINGS, []);
-  // v12 baseline was 10,771 chars (2,573 exact tokens)
   assert.ok(
-    prompt.length < 4500,
-    `Expected compressed prompt <4500 chars, got ${prompt.length}`
+    prompt.length > 3500,
+    `Expected full uncompressed system prompt >3500 chars, got ${prompt.length}`
   );
   assert.ok(prompt.includes('Sunrise Health Hospital'));
+  assert.ok(
+    prompt.includes(
+      'Namaste, Sunrise Health Hospital me aapka swagat hai. Main aapki kya madad kar sakti hoon?'
+    )
+  );
   assert.ok(prompt.includes('get_hospital_info'));
   assert.ok(prompt.includes('get_doctors_for_problem'));
   assert.ok(prompt.includes('get_doctor_schedule'));
@@ -415,11 +419,14 @@ test('Compressed system prompt is >50% smaller than v12 while preserving all man
   assert.ok(prompt.includes('DIGIT BY DIGIT'));
   assert.ok(
     prompt.includes(
+      'Iske baare me main reception se confirm karke batati hoon'
+    )
+  );
+  assert.ok(
+    prompt.includes(
       'Lagta hai aap abhi vyast hain, isliye main call yahin samapt kar rahi hoon.'
     )
   );
-  // Must NOT dump static doctor profiles or static address into system prompt
-  assert.ok(!prompt.includes('42 MG Road, Indore'));
 });
 
 test('extractDetailsFromTurn extracts live patient details without extra Gemini tool calls', () => {

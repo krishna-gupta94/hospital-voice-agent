@@ -13,7 +13,6 @@ import {
   resolveDateFromSpeech,
 } from './collectedState';
 import { ConversationController } from './conversationController';
-import { SessionContextManager } from './contextManager';
 import {
   formatReadableCalendarDate,
   isValidPhone,
@@ -24,9 +23,9 @@ import {
   isFalseBookingConfirmationReply,
   isRepeatedGreetingUtterance,
 } from './replyCompleteness';
-import { LiveSessionHandover } from './sessionHandover';
 import { buildSystemInstruction } from './systemPrompt';
 import { executeAgentTool } from './tools';
+import { isHindiOpeningGreetingRepeat } from './voiceSessionConfig';
 
 const TEST_SETTINGS: HospitalSettings = {
   hospital_name: 'Sunrise Health Hospital',
@@ -433,85 +432,59 @@ describe('Combined Hallucination Fix (CALL-A8B82C48 & 17:09 IST)', () => {
     assert.equal(bookings.length, 0);
   });
 
-  it('(c) speaks the full greeting strictly ONCE across compaction restarts and never re-asks captured fields or confirms prematurely', async () => {
+  it('(c) speaks the full greeting strictly ONCE and never re-asks captured fields or confirms prematurely', async () => {
     const initialPrompt = buildSystemInstruction(TEST_SETTINGS, TEST_DOCTORS, fixedNow);
-    const compactedPrompt = buildSystemInstruction(TEST_SETTINGS, TEST_DOCTORS, fixedNow, {
-      isCompactionResume: true,
-    });
 
     assert.ok(
-      initialPrompt.includes('Hello, thank you for calling Sunrise Health Hospital'),
-      'Initial prompt should include the opening greeting once'
+      initialPrompt.includes(
+        'Namaste, Sunrise Health Hospital me aapka swagat hai. Main aapki kya madad kar sakti hoon?'
+      ),
+      'System prompt should include the Part 3 Hindi opening greeting'
     );
     assert.ok(
-      !compactedPrompt.includes('Hello, thank you for calling Sunrise Health Hospital'),
-      'Compacted prompt MUST NOT contain the full opening greeting text'
-    );
-    assert.ok(
-      compactedPrompt.includes('NEVER repeat the greeting'),
-      'Compacted prompt must instruct continuation without re-greeting'
+      initialPrompt.includes('NEVER repeat the greeting'),
+      'System prompt must instruct never repeating the greeting later in the call'
     );
 
     const ctrl = new ConversationController({ onSilenceAction: () => {} });
     const collected = new CallCollectedState();
-    const ctxMgr = new SessionContextManager({ maxRecentVerbatimTurns: 3 });
-    const handover = new LiveSessionHandover<{ id: string; closed: boolean }>();
 
     try {
-      const gen1 = handover.reserveGeneration();
-      handover.installInitialSession({ id: 'gen-1', closed: false }, gen1);
-
       // Turn 1: Opening greeting spoken ONCE
       ctrl.beginInitialGreeting();
       ctrl.shouldForwardModelAudio();
-      const greetingLine =
-        "Hello, thank you for calling Sunrise Health Hospital. I'm here to help you schedule, reschedule or cancel an appointment. How can I assist you today?";
-      assert.equal(ctrl.checkModelUtteranceText(greetingLine).suppress, false);
-      ctrl.onGeminiTurnComplete(greetingLine);
+      const hindiGreeting =
+        'Namaste, Sunrise Health Hospital me aapka swagat hai. Main aapki kya madad kar sakti hoon?';
+      assert.equal(ctrl.checkModelUtteranceText(hindiGreeting).suppress, false);
+      ctrl.onGeminiTurnComplete(hindiGreeting);
       ctrl.onAgentPlaybackDone(ctrl.getCurrentResponseId());
 
       assert.equal(ctrl.hasGreetingBeenSpoken(), true);
       assert.equal(ctrl.getGreetingSpokenCount(), 1);
 
-      // Capture contact details (name + age + phone) -> triggers milestone compaction
+      // Capture contact details (name + age + phone) in the same single session
       collected.ingestCallerUtterance('Mera naam Krishna Gupta hai.', 'name', TEST_DOCTORS, fixedNow);
       collected.ingestCallerUtterance('25 saal', 'age', TEST_DOCTORS, fixedNow);
       collected.ingestCallerUtterance('9410460640', 'phone', TEST_DOCTORS, fixedNow);
       ctrl.syncDetails(collected.getDetails());
       assert.equal(ctrl.getCurrentField(), 'service');
 
-      const compactDecision = ctxMgr.shouldCompactSession(collected.getDetails(), 3);
-      assert.equal(compactDecision.shouldCompact, true);
-      const compactBlock = ctxMgr.buildCompactedContextBlock(
-        collected.getDetails(),
-        ctrl.getCurrentField()
-      );
-      assert.ok(compactBlock.promptBlock.includes('greeting DONE'));
+      // Caller speaks next -> if model tries to repeat the greeting (Hindi or English), guard suppresses it!
+      assert.equal(isHindiOpeningGreetingRepeat(hindiGreeting), true);
 
-      // Handover to gen 2
-      const res = await handover.performHandover({
-        openReplacement: async (gen) => ({ id: `gen-${gen}`, closed: false }),
-        closeSession: (s) => {
-          s.closed = true;
-        },
-        replayAudioFrame: () => {},
-        isCallClosed: () => false,
-      });
-      assert.equal(res.ok, true);
-      assert.equal(res.generation, 2);
-
-      // Caller speaks after compaction -> if model tries to repeat the greeting, guard suppresses it!
       ctrl.onCallerTranscript('Daant toot gaya hai.');
       ctrl.shouldForwardModelAudio();
-      const repeatAttempt = ctrl.checkModelUtteranceText(greetingLine);
+      const englishRepeat =
+        "Hello, thank you for calling Sunrise Health Hospital. I'm here to help you schedule, reschedule or cancel an appointment. How can I assist you today?";
+      const repeatAttempt = ctrl.checkModelUtteranceText(englishRepeat);
       assert.equal(repeatAttempt.suppress, true);
       assert.equal(repeatAttempt.reason, 'repeated_greeting_guard');
       assert.equal(ctrl.shouldForwardModelAudio().allowed, false);
-      ctrl.onGeminiTurnComplete(greetingLine);
+      ctrl.onGeminiTurnComplete(englishRepeat);
       assert.equal(
         ctrl.getGreetingSpokenCount(),
         1,
-        'Greeting spoken count must remain strictly 1 after compaction'
+        'Greeting spoken count must remain strictly 1 across the entire call'
       );
 
       // Continuation turn on the actual next field succeeds cleanly
@@ -521,6 +494,7 @@ describe('Combined Hallucination Fix (CALL-A8B82C48 & 17:09 IST)', () => {
         'Ji, daant ke ilaaj ke liye Dr. Rohan Kulkarni aur Dr. Meera Deshmukh available hain. Aap kisse milna chahenge?';
       assert.equal(ctrl.checkModelUtteranceText(continuationLine).suppress, false);
       assert.equal(isRepeatedGreetingUtterance(continuationLine), false);
+      assert.equal(isHindiOpeningGreetingRepeat(continuationLine), false);
       ctrl.onGeminiTurnComplete(continuationLine);
       assert.equal(ctrl.getGreetingSpokenCount(), 1);
 

@@ -6,7 +6,7 @@ import type {
   FollowupCallTask,
   HospitalSettings,
   TranscriptEntry,
-} from '../../shared/types';
+} from '../../shared/types.ts';
 
 export interface HospitalSettingsDoc extends HospitalSettings {
   key: string;

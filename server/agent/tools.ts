@@ -6,11 +6,11 @@ import type {
   ConversationIntent,
   HospitalSettings,
   TranscriptEntry,
-} from '../../shared/types';
-import type { ClinicDataStore } from '../db/clinicRepository';
-import { CachedClinicDataStore } from '../db/clinicCache';
-import type { BookingSyncHook } from '../integrations/sync/syncHook';
-import { getSpokenHospitalName } from './systemPrompt';
+} from '../../shared/types.ts';
+import type { ClinicDataStore } from '../db/clinicRepository.ts';
+import { CachedClinicDataStore } from '../db/clinicCache.ts';
+import type { BookingSyncHook } from '../integrations/sync/syncHook.ts';
+import { getSpokenHospitalName } from './systemPrompt.ts';
 import {
   formatReadableCalendarDate,
   isFullName,
@@ -18,14 +18,15 @@ import {
   mergeCollectedDetails,
   normalizePhoneDigits,
   parseAge,
-} from './detailExtractor';
+} from './detailExtractor.ts';
 import {
   buildConfirmationSummary,
   cleanPersonName,
   resolveDateFromSpeech,
-} from './collectedState';
-import { matchActiveDoctorsByProblems } from '../storage/doctorMatcher';
-import { normalizeDateKey, normalizeSlotTimeKey } from '../storage/slotUtils';
+} from './collectedState.ts';
+import { matchActiveDoctorsByProblems } from '../storage/doctorMatcher.ts';
+import { isActiveBookingStatus } from '../storage/appointmentMatcher.ts';
+import { normalizeDateKey, normalizeSlotTimeKey } from '../storage/slotUtils.ts';
 
 export function buildAgentFunctionDeclarations(
   settings: HospitalSettings,
@@ -74,7 +75,8 @@ export function buildAgentFunctionDeclarations(
     {
       name: 'save_booking',
       _modes: ['inbound'],
-      description: 'Save new booking after summary + explicit yes.',
+      description:
+        'Save a BRAND NEW appointment after summary + explicit yes. NEVER use for rescheduling an existing appointment (use update_booking instead).',
       parameters: {
         type: Type.OBJECT,
         properties: {
@@ -91,36 +93,40 @@ export function buildAgentFunctionDeclarations(
     },
     {
       name: 'find_booking',
-      description: 'Find appointment by phone/name.',
+      description:
+        'List ALL existing and active appointments for a patient by phone, name, or booking_id. Always call this when the caller asks about their appointments or wants to check, reschedule, or cancel.',
       parameters: {
         type: Type.OBJECT,
         properties: {
-          phone: { type: Type.STRING, description: 'Phone.' },
-          name: { type: Type.STRING, description: 'Name.' },
+          phone: { type: Type.STRING, description: 'Registered phone number.' },
+          name: { type: Type.STRING, description: 'Patient name (Hindi or English).' },
+          booking_id: { type: Type.STRING, description: 'Optional appointment ID (e.g. APT-...).' },
         },
       },
     },
     {
       name: 'update_booking',
-      description: 'Reschedule booking after summary + yes.',
+      description:
+        'Reschedule an EXISTING appointment (change its date, time, or doctor) by booking id after find_booking + caller confirmation. NEVER call save_booking to reschedule.',
       parameters: {
         type: Type.OBJECT,
         properties: {
-          id: { type: Type.STRING, description: 'Booking ID.' },
-          new_date: { type: Type.STRING, description: 'YYYY-MM-DD.' },
-          new_time: { type: Type.STRING, description: 'e.g. 11:30 AM.' },
-          doctor_name: { type: Type.STRING, description: 'Doctor name.' },
+          id: { type: Type.STRING, description: 'Exact existing Booking ID from find_booking.' },
+          new_date: { type: Type.STRING, description: 'New date YYYY-MM-DD.' },
+          new_time: { type: Type.STRING, description: 'New time e.g. 11:30 AM.' },
+          doctor_name: { type: Type.STRING, description: 'Optional doctor name.' },
         },
         required: ['id', 'new_date', 'new_time'],
       },
     },
     {
       name: 'cancel_booking',
-      description: 'Cancel booking after clear yes.',
+      description:
+        'Cancel an EXISTING appointment by booking id after find_booking + clear caller confirmation.',
       parameters: {
         type: Type.OBJECT,
         properties: {
-          id: { type: Type.STRING, description: 'Booking ID.' },
+          id: { type: Type.STRING, description: 'Exact existing Booking ID from find_booking.' },
         },
         required: ['id'],
       },
@@ -178,6 +184,8 @@ export interface ToolExecutionResult {
   response: Record<string, unknown>;
   summary: string;
   booking?: BookingRecord;
+  /** All matching bookings returned by `find_booking` so outbound readback guards allow listing them. */
+  foundBookings?: BookingRecord[];
   action?: 'created' | 'updated' | 'cancelled' | 'no_show_reason_saved';
   bookingsChanged: boolean;
   followupsChanged?: boolean;
@@ -483,6 +491,40 @@ export async function executeAgentTool(
       const date = resolvedDate.trim();
       const time = String(args.time || '').trim();
 
+      // HARD GUARD: NEVER allow save_booking to create a duplicate NEW appointment when
+      // the caller is trying to RESCHEDULE or CANCEL an existing appointment!
+      if (
+        enforceCurrentCallState &&
+        (captured.intent === 'reschedule' || captured.intent === 'cancel')
+      ) {
+        const callerAskedForBrandNew = ctx
+          .getTranscript()
+          .some(
+            (e) =>
+              e.speaker === 'caller' &&
+              /\b(?:new\s+appointment|naya\s+appointment|nayi\s+appointment|book\s+(?:a\s+)?new|ek\s+aur\s+appointment|another\s+appointment)\b|(?:नया\s+अपॉइंटमेंट|नई\s+अपॉइंटमेंट|नया\s+पर्चा|एक\s+और\s+अपॉइंटमेंट)/iu.test(
+                e.text
+              )
+          );
+        if (!callerAskedForBrandNew) {
+          return {
+            response: {
+              ok: false,
+              do_not_confirm: true,
+              blocked_reason: 'wrong_tool_for_existing_booking_intent',
+              intent: captured.intent,
+              error:
+                captured.intent === 'reschedule'
+                  ? 'SAVE BLOCKED: The caller wants to RESCHEDULE an existing appointment, NOT book a brand new one! Call find_booking first to inspect their active appointments, confirm which one to move, and then call update_booking with its exact booking id.'
+                  : 'SAVE BLOCKED: The caller wants to CANCEL an existing appointment, NOT book a new one! Call find_booking first and then call cancel_booking with its exact booking id.',
+            },
+            summary: `Blocked save_booking during ${captured.intent} flow (must use ${captured.intent === 'reschedule' ? 'update_booking' : 'cancel_booking'})`,
+            bookingsChanged: false,
+            cached: true,
+          };
+        }
+      }
+
       // HARD VALIDATION (Fixes 1, 2, 3, 4, 6):
       // For inbound calls, ALL 6 fields must have been captured during THIS call in
       // `collectedState`, and the save arguments MUST match THIS call's state (never
@@ -773,87 +815,175 @@ export async function executeAgentTool(
     }
 
     case 'find_booking': {
-      const phone = typeof args.phone === 'string' ? args.phone.trim() : '';
-      const name = typeof args.name === 'string' ? args.name.trim() : '';
+      const currentDetails = ctx.getDetails();
+      const bookingIdArg = String(args.booking_id ?? args.id ?? '').trim();
+      const phoneArg = typeof args.phone === 'string' ? args.phone.trim() : '';
+      const nameArg = typeof args.name === 'string' ? args.name.trim() : '';
 
-      if (!phone && !name) {
+      // Fall back to phone/name already captured in THIS call if the model omitted arguments
+      const phone = phoneArg || (!bookingIdArg && !nameArg ? currentDetails.phone.trim() : '');
+      const name = nameArg || (!bookingIdArg && !phoneArg && !phone ? currentDetails.name.trim() : '');
+
+      if (!bookingIdArg && !phone && !name) {
         return {
           response: {
             ok: false,
             error:
-              'Please provide at least a phone number or patient name to search.',
+              'Please provide a phone number, patient name, or booking_id to search existing appointments.',
           },
-          summary: 'Find booking required phone or name',
+          summary: 'Find booking required phone, name, or booking_id',
           bookingsChanged: false,
           cached: cachedWarm,
         };
       }
 
       const matches = await ctx.repo.findAppointments({
+        id: bookingIdArg || undefined,
         phone: phone || undefined,
         name: name || undefined,
         includeCancelled: true,
       });
 
-      const activeMatches = matches.filter((m) => m.status !== 'cancelled');
+      const activeMatches = matches.filter((m) => isActiveBookingStatus(m.status));
+      const otherMatches = matches.filter((m) => !isActiveBookingStatus(m.status));
       const primary = activeMatches[0] ?? matches[0];
-      const currentDetails = ctx.getDetails();
 
-      // FIX 1 (HEADLINE BUG): PREVIOUS BOOKINGS ARE STRICTLY READ-ONLY REFERENCE!
+      const callerMentionedExistingBooking = ctx
+        .getTranscript()
+        .some(
+          (e) =>
+            e.speaker === 'caller' &&
+            /\b(?:reschedule|re-schedule|cancel|cancellation|radd|badal|badalna|badalni|shift|change\s+(?:my\s+)?(?:appointment|booking|time|date)|kitni\s+appointment|existing|my\s+appointments?|my\s+bookings?|check\s+(?:my\s+)?(?:appointment|booking))\b|(?:रीशेड्यूल|रिशेड्यूल|रिसेड्यूल|कैंसल|कॅन्सल|केंसिल|रद्द|बदल|चेंज|शिफ्ट|कितनी\s+अपॉइंटमेंट|मेरी\s+(?:सारी\s+)?अपॉइंटमेंट|कौन.*अपॉइंटमेंट|अपॉइंटमेंट.*(?:चेक|देख|बदल|कैंसल))/iu.test(
+              e.text
+            )
+        );
+
+      // FIX 1 (HEADLINE BUG): PREVIOUS BOOKINGS ARE STRICTLY READ-ONLY REFERENCE FOR NEW BOOKINGS!
       // NEVER copy age, phone, service, doctor_name, date, or time from previous bookings into
-      // collectedState. Only record matchedBookingId when caller explicitly wants reschedule/cancel/followup.
+      // collectedState. Only attach matchedBookingId when caller is checking/rescheduling/cancelling
+      // AND there is a single unambiguous active booking.
       const isExistingBookingFlow =
         ctx.mode === 'followup' ||
         currentDetails.intent === 'reschedule' ||
-        currentDetails.intent === 'cancel';
+        currentDetails.intent === 'cancel' ||
+        currentDetails.intent === 'inquiry' ||
+        (currentDetails.intent === 'unknown' && callerMentionedExistingBooking);
 
-      if (primary && isExistingBookingFlow) {
+      if (activeMatches.length === 1 && isExistingBookingFlow) {
         ctx.setDetails(
           mergeCollectedDetails(currentDetails, {
-            matchedBookingId: primary.id,
+            matchedBookingId: activeMatches[0].id,
           })
         );
       }
 
-      const instruction = isExistingBookingFlow
-        ? 'Previous booking(s) returned for reschedule/cancel reference ONLY. Confirm the target booking ID with the caller before updating or cancelling.'
-        : 'READ-ONLY REFERENCE ONLY: Caller is booking a NEW appointment. NEVER copy or inherit age, phone, problem, doctor, date, or time from these previous bookings — collect every detail fresh from THIS call.';
+      const formatBookingItem = (b: BookingRecord, idx?: number) => ({
+        ...(idx !== undefined ? { index: idx } : {}),
+        id: b.id,
+        patient_name: b.patient_name,
+        age: b.age,
+        phone: b.phone,
+        service_or_problem: b.service_or_problem,
+        doctor_name: b.doctor_name,
+        appointment_date: b.appointment_date,
+        readable_date: formatReadableCalendarDate(b.appointment_date),
+        appointment_time: b.appointment_time,
+        status: b.status,
+      });
+
+      const activeSummaryLines = activeMatches.map(
+        (b, i) =>
+          `${i + 1}) ${b.id}: ${b.doctor_name || hospitalName} on ${formatReadableCalendarDate(b.appointment_date)} (${b.appointment_date}) at ${b.appointment_time} [${b.service_or_problem || 'consultation'}, status=${b.status}]`
+      );
+      const activeSummaryText =
+        activeSummaryLines.length > 0
+          ? activeSummaryLines.join('; ')
+          : 'None';
+
+      let instruction: string;
+      if (!isExistingBookingFlow) {
+        instruction =
+          'READ-ONLY REFERENCE ONLY: Caller is booking a NEW appointment. NEVER copy or inherit age, phone, problem, doctor, date, or time from these previous bookings — collect every detail fresh from THIS call.';
+      } else if (activeMatches.length === 0) {
+        instruction =
+          otherMatches.length > 0
+            ? `No ACTIVE appointments found (only ${otherMatches.length} past/cancelled record(s)). Politely inform the caller there are no active upcoming appointments under this phone/name, and ask if they used another number or want to book a new appointment.`
+            : 'No appointments found for this phone/name. Politely ask the caller to verify their 10-digit registered mobile number or spelling of their name.';
+      } else if (activeMatches.length === 1) {
+        const only = activeMatches[0];
+        instruction = `Found 1 ACTIVE appointment (${only.id}): ${only.patient_name} with ${only.doctor_name || hospitalName} on ${formatReadableCalendarDate(only.appointment_date)} at ${only.appointment_time} (status: ${only.status}). Tell the caller these details clearly, confirm it is the appointment they want to ${currentDetails.intent === 'cancel' ? 'cancel' : 'update/reschedule'}, and use ${currentDetails.intent === 'cancel' ? 'cancel_booking' : 'update_booking'} with id="${only.id}". NEVER call save_booking to reschedule!`;
+      } else {
+        instruction = `Found ${activeMatches.length} ACTIVE appointments: ${activeSummaryText}. Tell the caller clearly that they have ${activeMatches.length} active appointments, list ALL of them (doctor, readable date, time), and ask WHICH ONE they want to reschedule or cancel. Then call update_booking or cancel_booking using that chosen appointment's exact id. NEVER call save_booking to reschedule!`;
+      }
 
       return {
         response: {
           ok: true,
-          read_only_reference: true,
+          read_only_reference: !isExistingBookingFlow,
           count: matches.length,
-          bookings: matches.map((b) => ({
-            id: b.id,
-            patient_name: b.patient_name,
-            age: b.age,
-            phone: b.phone,
-            service_or_problem: b.service_or_problem,
-            doctor_name: b.doctor_name,
-            appointment_date: b.appointment_date,
-            appointment_time: b.appointment_time,
-            status: b.status,
-          })),
+          active_count: activeMatches.length,
+          other_count: otherMatches.length,
+          active_summary_text: activeSummaryText,
+          active_bookings: activeMatches.map((b, i) => formatBookingItem(b, i + 1)),
+          other_bookings: otherMatches.map((b) => formatBookingItem(b)),
+          bookings: matches.map((b) => formatBookingItem(b)),
           instruction,
         },
         summary:
           matches.length > 0
-            ? `Found ${matches.length} read-only previous booking(s) for ${phone || name}`
-            : `No booking found in MongoDB for ${phone || name}`,
+            ? `Found ${activeMatches.length} active (${matches.length} total) booking(s) for ${bookingIdArg || phone || name}`
+            : `No booking found in MongoDB for ${bookingIdArg || phone || name}`,
         booking: primary,
+        foundBookings: matches,
         bookingsChanged: false,
         cached: cachedWarm,
       };
     }
 
     case 'update_booking': {
-      const id = String(
+      const currentDetails = ctx.getDetails();
+      let id = String(
         args.id ||
           ctx.followupAppointmentId ||
-          ctx.getDetails().matchedBookingId ||
+          currentDetails.matchedBookingId ||
           ''
       ).trim();
+
+      // If id was omitted but caller gave phone/name, auto-resolve ONLY if there is 1 unambiguous active booking
+      if (!id && (currentDetails.phone || currentDetails.name)) {
+        const candidates = (
+          await ctx.repo.findAppointments({
+            phone: currentDetails.phone || undefined,
+            name: currentDetails.name || undefined,
+            includeCancelled: false,
+          })
+        ).filter((b) => isActiveBookingStatus(b.status));
+        if (candidates.length === 1) {
+          id = candidates[0].id;
+        } else if (candidates.length > 1) {
+          return {
+            response: {
+              ok: false,
+              do_not_confirm: true,
+              active_count: candidates.length,
+              active_bookings: candidates.map((b, i) => ({
+                index: i + 1,
+                id: b.id,
+                doctor_name: b.doctor_name,
+                appointment_date: b.appointment_date,
+                readable_date: formatReadableCalendarDate(b.appointment_date),
+                appointment_time: b.appointment_time,
+                status: b.status,
+              })),
+              error: `Multiple active appointments (${candidates.length}) found. Ask the caller which appointment they want to reschedule and pass its exact booking id.`,
+            },
+            summary: `Reschedule needs exact booking id (${candidates.length} active appointments found)`,
+            bookingsChanged: false,
+            cached: false,
+          };
+        }
+      }
+
       const rawNewDate = String(args.new_date || '').trim();
       const newDate = /^\d{4}-\d{2}-\d{2}$/.test(rawNewDate)
         ? rawNewDate
@@ -965,14 +1095,14 @@ export async function executeAgentTool(
     }
 
     case 'cancel_booking': {
-      // Never allow a booking flow to cancel an appointment unless caller explicitly requested cancellation
+      // Never allow a pure new-booking flow to cancel an appointment unless caller explicitly requested cancellation
       if (ctx.mode === 'inbound' && ctx.getDetails().intent === 'booking') {
         const callerExplicitCancel = ctx
           .getTranscript()
           .some(
             (e) =>
               e.speaker === 'caller' &&
-              /\b(?:cancel|cancellation|radd)\b|(?:कैंसल|कॅन्सल|रद्द)/iu.test(
+              /\b(?:cancel|cancellation|radd|hatana|hata\s+do)\b|(?:कैंसल|कॅन्सल|केंसिल|रद्द|हटा)/iu.test(
                 e.text
               )
           );
@@ -990,19 +1120,73 @@ export async function executeAgentTool(
         }
       }
 
-      const id = String(
+      const currentDetails = ctx.getDetails();
+      let id = String(
         args.id ||
           ctx.followupAppointmentId ||
-          ctx.getDetails().matchedBookingId ||
+          currentDetails.matchedBookingId ||
           ''
       ).trim();
+
+      if (!id && (currentDetails.phone || currentDetails.name)) {
+        const candidates = (
+          await ctx.repo.findAppointments({
+            phone: currentDetails.phone || undefined,
+            name: currentDetails.name || undefined,
+            includeCancelled: false,
+          })
+        ).filter((b) => isActiveBookingStatus(b.status));
+        if (candidates.length === 1) {
+          id = candidates[0].id;
+        } else if (candidates.length > 1) {
+          return {
+            response: {
+              ok: false,
+              do_not_confirm: true,
+              active_count: candidates.length,
+              active_bookings: candidates.map((b, i) => ({
+                index: i + 1,
+                id: b.id,
+                doctor_name: b.doctor_name,
+                appointment_date: b.appointment_date,
+                readable_date: formatReadableCalendarDate(b.appointment_date),
+                appointment_time: b.appointment_time,
+                status: b.status,
+              })),
+              error: `Multiple active appointments (${candidates.length}) found. Ask the caller which appointment they want to cancel and pass its exact booking id.`,
+            },
+            summary: `Cancel needs exact booking id (${candidates.length} active appointments found)`,
+            bookingsChanged: false,
+            cached: false,
+          };
+        }
+      }
+
       if (!id) {
         return {
           response: {
             ok: false,
-            error: 'Booking id is required to cancel an appointment.',
+            error: 'Booking id is required to cancel an appointment. Call find_booking first.',
           },
           summary: 'Validation: missing booking id for cancellation',
+          bookingsChanged: false,
+          cached: false,
+        };
+      }
+
+      const existingBeforeCancel = await ctx.repo.getAppointmentById(id);
+      if (existingBeforeCancel && existingBeforeCancel.status === 'cancelled') {
+        const readableDate = formatReadableCalendarDate(existingBeforeCancel.appointment_date);
+        return {
+          response: {
+            ok: true,
+            already_cancelled: true,
+            booking_id: existingBeforeCancel.id,
+            status: existingBeforeCancel.status,
+            instruction: `Booking ${existingBeforeCancel.id} (${existingBeforeCancel.doctor_name || hospitalName}, ${readableDate} at ${existingBeforeCancel.appointment_time}) is already cancelled. Inform the caller politely.`,
+          },
+          summary: `Booking ${existingBeforeCancel.id} was already cancelled`,
+          booking: existingBeforeCancel,
           bookingsChanged: false,
           cached: false,
         };
@@ -1043,11 +1227,24 @@ export async function executeAgentTool(
         })
       );
 
+      const readableDate = formatReadableCalendarDate(cancelled.appointment_date);
       return {
         response: {
           ok: true,
           booking_id: cancelled.id,
           status: cancelled.status,
+          doctor_name: cancelled.doctor_name,
+          appointment_date: cancelled.appointment_date,
+          readable_date: readableDate,
+          appointment_time: cancelled.appointment_time,
+          exact_readback: {
+            patient_name: cancelled.patient_name,
+            doctor_name: cancelled.doctor_name,
+            appointment_date: cancelled.appointment_date,
+            readable_date: readableDate,
+            appointment_time: cancelled.appointment_time,
+          },
+          instruction: `Cancellation SAVED (${cancelled.id}). Confirm once to the caller that their appointment with ${cancelled.doctor_name || hospitalName} on ${readableDate} at ${cancelled.appointment_time} has been cancelled.`,
         },
         summary: `Cancelled booking ${cancelled.id} for ${cancelled.patient_name} (record preserved)`,
         booking: cancelled,

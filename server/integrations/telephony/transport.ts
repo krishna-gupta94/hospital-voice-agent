@@ -1,4 +1,4 @@
-import type { ServerWsEvent } from '../../../shared/types';
+import type { ServerWsEvent } from '../../../shared/types.ts';
 
 /**
  * Transport-agnostic audio & event bridge consumed by VoiceAgentSession.

@@ -1,6 +1,6 @@
 import WebSocket from 'ws';
-import type { ClientWsEvent, ServerWsEvent } from '../../../shared/types';
-import type { AudioTransport } from './transport';
+import type { ClientWsEvent, ServerWsEvent } from '../../../shared/types.ts';
+import type { AudioTransport } from './transport.ts';
 
 export class BrowserWebSocketTransport implements AudioTransport {
   readonly transportType = 'browser-ws' as const;

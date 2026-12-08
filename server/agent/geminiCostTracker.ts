@@ -1,7 +1,7 @@
 import type { UsageMetadata } from '@google/genai';
-import type { CallCostSummary, CallLogRecord } from '../../shared/types';
-import type { GeminiPricingRates } from '../config/env';
-import { formatLocalDateIso } from '../storage/slotUtils';
+import type { CallCostSummary, CallLogRecord } from '../../shared/types.ts';
+import type { GeminiPricingRates } from '../config/env.ts';
+import { formatLocalDateIso } from '../storage/slotUtils.ts';
 
 export interface SessionTokenTotals {
   audio_input_tokens: number;

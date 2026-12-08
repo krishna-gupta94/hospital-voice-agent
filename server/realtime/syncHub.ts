@@ -8,7 +8,7 @@ import type {
   FollowupCallTask,
   HospitalSettings,
   PortalWsEvent,
-} from '../../shared/types';
+} from '../../shared/types.ts';
 
 type DoctorChangeListener = (doctors: DoctorRecord[]) => void;
 type AppointmentChangeListener = (appointments: BookingRecord[]) => void;

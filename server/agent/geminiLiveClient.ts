@@ -1,5 +1,5 @@
 import { GoogleGenAI } from '@google/genai';
-import { loadConfig } from '../config/env';
+import { loadConfig } from '../config/env.ts';
 
 // Module-scope Gemini Live API client (v1beta required for BidiGenerateContent).
 let cachedLiveAi: GoogleGenAI | null = null;

@@ -8,10 +8,8 @@ import type {
 } from '../../shared/types';
 import { CallCollectedState, cleanPersonName } from './collectedState';
 import { ConversationController } from './conversationController';
-import { SessionContextManager } from './contextManager';
 import { extractDetailsFromTurn } from './detailExtractor';
 import { isUnexpectedCancellationReply } from './replyCompleteness';
-import { LiveSessionHandover } from './sessionHandover';
 import { executeAgentTool } from './tools';
 import type { ClinicDataStore } from '../db/clinicRepository';
 
@@ -42,14 +40,6 @@ const TEST_DOCTORS: DoctorRecord[] = [
     updated_at: '2026-12-06T00:00:00Z',
   },
 ];
-
-interface FakeLiveSession {
-  id: string;
-  generation: number;
-  closed: boolean;
-  receivedAudio: string[];
-  close: () => void;
-}
 
 function createFakeRepo(): { repo: ClinicDataStore; bookings: BookingRecord[] } {
   const bookings: BookingRecord[] = [];
@@ -96,138 +86,39 @@ function createFakeRepo(): { repo: ClinicDataStore; bookings: BookingRecord[] } 
   return { repo, bookings };
 }
 
-describe('Regression Fix (CALL-D83791F2): Compaction Handover, Flow Progression & Name Cleanup', () => {
-  it('(a) milestone compaction hands over seamlessly, ignores retiring session async onclose(1000), replays buffered audio, and completes the booking', async () => {
-    const handover = new LiveSessionHandover<FakeLiveSession>();
+describe('Regression Fix (CALL-D83791F2): Flow Progression, Cancellation Guard & Name Cleanup', () => {
+  it('(a) completes the full 7-field booking flow cleanly in a single session without compaction', async () => {
     const collected = new CallCollectedState();
-    const contextMgr = new SessionContextManager({ maxRecentVerbatimTurns: 3 });
     const ctrl = new ConversationController({ onSilenceAction: () => {} });
     const { repo, bookings } = createFakeRepo();
 
-    let callStoppedReason: string | null = null;
-    const stopCall = (reason: string) => {
-      callStoppedReason = reason;
-    };
-
-    const connectFakeSession = async (
-      generation: number,
-      delayMs = 5
-    ): Promise<FakeLiveSession> => {
-      await new Promise((r) => setTimeout(r, delayMs));
-      const sess: FakeLiveSession = {
-        id: `live-gen-${generation}`,
-        generation,
-        closed: false,
-        receivedAudio: [],
-        close() {
-          this.closed = true;
-          // Reproduce exact WebSocket race: async onclose(1000) fires AFTER handover finishes!
-          setTimeout(() => {
-            if (
-              handover.isCompacting() ||
-              (handover.getActiveGeneration() > 0 &&
-                !handover.isActiveGeneration(generation))
-            ) {
-              return;
-            }
-            stopCall('gemini_closed');
-          }, 10);
-        },
-      };
-      return sess;
-    };
-
     try {
-      // 1. Open initial Live session (gen 1)
-      const gen1 = handover.reserveGeneration();
-      const sess1 = await connectFakeSession(gen1, 1);
-      handover.installInitialSession(sess1, gen1);
-
       ctrl.beginInitialGreeting();
       ctrl.shouldForwardModelAudio();
       ctrl.onGeminiTurnComplete(
-        'Hello, thank you for calling Sunrise Health Hospital.'
+        'Namaste, Sunrise Health Hospital me aapka swagat hai. Main aapki kya madad kar sakti hoon?'
       );
       ctrl.onAgentPlaybackDone(ctrl.getCurrentResponseId());
       assert.equal(ctrl.getCurrentField(), 'name');
 
-      // 2. Capture name ("Meenu Gupta hai."), age ("32 saal"), phone ("9876543210")
       const turns: Array<{ text: string; expectedNext: string }> = [
         { text: 'Mera naam Meenu Gupta hai.', expectedNext: 'age' },
         { text: 'Meri umar 32 saal hai.', expectedNext: 'phone' },
         { text: '9876543210', expectedNext: 'service' },
       ];
 
-      let completedCallerTurns = 0;
       for (const t of turns) {
         const preField = ctrl.getCurrentField();
         collected.ingestCallerUtterance(t.text, preField, TEST_DOCTORS);
-        contextMgr.recordTurn('caller', t.text, preField);
-        contextMgr.pruneCapturedFieldTurns(collected.getDetails());
         ctrl.onCallerTranscript(t.text);
         ctrl.syncDetails(collected.getDetails());
-        completedCallerTurns += 1;
-
         assert.equal(ctrl.getCurrentField(), t.expectedNext);
 
-        // Agent replies & finishes playback -> WAITING_FOR_CALLER
         ctrl.shouldForwardModelAudio();
         ctrl.onGeminiTurnComplete(`Dhanyavaad, ab ${t.expectedNext} batayein.`);
         ctrl.onAgentPlaybackDone(ctrl.getCurrentResponseId());
       }
 
-      // 3. Milestone 1 compaction triggers now (name + age + phone captured)
-      const decision = contextMgr.shouldCompactSession(
-        collected.getDetails(),
-        completedCallerTurns
-      );
-      assert.equal(decision.shouldCompact, true);
-      assert.equal(decision.reason, 'milestone_contact_captured');
-
-      const compacted = contextMgr.buildCompactedContextBlock(
-        collected.getDetails(),
-        ctrl.getCurrentField()
-      );
-      assert.equal(
-        compacted.summaryLine,
-        'State[intent=booking|name=Meenu Gupta|age=32|phone=98765 43210] Next=service'
-      );
-
-      // Start compaction handover AND simulate caller audio frames arriving mid-swap
-      const handoverPromise = handover.performHandover({
-        openReplacement: (gen) => connectFakeSession(gen, 20),
-        closeSession: (s) => s.close(),
-        replayAudioFrame: (s, frame) => {
-          s.receivedAudio.push(frame);
-        },
-        isCallClosed: () => callStoppedReason !== null,
-      });
-
-      assert.equal(handover.isCompacting(), true);
-      handover.bufferAudioFrame('pcm-chunk-1');
-      handover.bufferAudioFrame('pcm-chunk-2');
-      handover.bufferAudioFrame('pcm-chunk-3');
-
-      const result = await handoverPromise;
-      assert.equal(result.ok, true);
-      assert.equal(result.generation, 2);
-      assert.equal(result.replayedFrames, 3);
-      assert.equal(sess1.closed, true);
-      assert.deepEqual(result.session?.receivedAudio, [
-        'pcm-chunk-1',
-        'pcm-chunk-2',
-        'pcm-chunk-3',
-      ]);
-
-      // Wait past sess1's async onclose(1000) timer to prove it NEVER ended the call!
-      await new Promise((r) => setTimeout(r, 30));
-      assert.equal(
-        callStoppedReason,
-        null,
-        'Retiring session async onclose(1000) must NEVER stop the live call'
-      );
-
-      // 4. Verify collectedState & currentField remained intact and finish booking!
       assert.equal(ctrl.getCurrentField(), 'service');
       assert.equal(collected.getDetails().name, 'Meenu Gupta');
       assert.equal(collected.getDetails().age, '32');
@@ -280,51 +171,9 @@ describe('Regression Fix (CALL-D83791F2): Compaction Handover, Flow Progression 
       assert.equal(bookings.length, 1);
       assert.equal(bookings[0].patient_name, 'Meenu Gupta');
       assert.equal(bookings[0].age, 32);
-      assert.equal(callStoppedReason, null);
     } finally {
       ctrl.dispose();
     }
-  });
-
-  it('(a2) falls back cleanly to the existing Live session if compaction replacement fails to open', async () => {
-    const handover = new LiveSessionHandover<FakeLiveSession>();
-    const gen1 = handover.reserveGeneration();
-    const existing: FakeLiveSession = {
-      id: 'live-gen-1',
-      generation: gen1,
-      closed: false,
-      receivedAudio: [],
-      close() {
-        this.closed = true;
-      },
-    };
-    handover.installInitialSession(existing, gen1);
-
-    const handoverPromise = handover.performHandover({
-      openReplacement: async () => {
-        await new Promise((r) => setTimeout(r, 10));
-        throw new Error('Transient Live API 503');
-      },
-      closeSession: (s) => s.close(),
-      replayAudioFrame: (s, frame) => {
-        s.receivedAudio.push(frame);
-      },
-      isCallClosed: () => false,
-    });
-
-    handover.bufferAudioFrame('fallback-chunk-1');
-    handover.bufferAudioFrame('fallback-chunk-2');
-
-    const res = await handoverPromise;
-    assert.equal(res.ok, false);
-    assert.equal(res.fallbackKeptExisting, true);
-    assert.equal(res.generation, gen1);
-    assert.equal(handover.getActiveSession(), existing);
-    assert.equal(existing.closed, false);
-    assert.deepEqual(existing.receivedAudio, [
-      'fallback-chunk-1',
-      'fallback-chunk-2',
-    ]);
   });
 
   it('(b) age capture advances flow strictly past greeting to phone and NEVER enters the cancellation branch', async () => {
@@ -333,18 +182,14 @@ describe('Regression Fix (CALL-D83791F2): Compaction Handover, Flow Progression 
     const { repo } = createFakeRepo();
 
     try {
-      // Simulate the exact greeting-recovery edge case from CALL-D83791F2:
-      // beginInitialGreeting() -> beginRecoveryTurn() changed currentTurnKind to 'recovery'!
       ctrl.beginInitialGreeting();
       ctrl.beginRecoveryTurn();
       ctrl.shouldForwardModelAudio();
-      ctrl.onGeminiTurnComplete('Hello, welcome to Sunrise Health Hospital.');
+      ctrl.onGeminiTurnComplete('Namaste, Sunrise Health Hospital me aapka swagat hai.');
       ctrl.onAgentPlaybackDone(ctrl.getCurrentResponseId());
 
-      // Must NOT stay stuck at 'greeting'!
       assert.equal(ctrl.getCurrentField(), 'name');
 
-      // Caller gives name, then age
       collected.ingestCallerUtterance('Mera naam Meenu Gupta hai.', 'name');
       ctrl.syncDetails(collected.getDetails());
       assert.equal(ctrl.getCurrentField(), 'age');
@@ -360,7 +205,6 @@ describe('Regression Fix (CALL-D83791F2): Compaction Handover, Flow Progression 
         'Capturing age must keep booking intent and NEVER switch to cancel'
       );
 
-      // Even if a fresh controller somehow still had greetingCompleted=false, syncDetails MUST advance past greeting!
       const stuckCtrl = new ConversationController({ onSilenceAction: () => {} });
       try {
         stuckCtrl.beginInitialGreeting();
@@ -370,7 +214,6 @@ describe('Regression Fix (CALL-D83791F2): Compaction Handover, Flow Progression 
         stuckCtrl.dispose();
       }
 
-      // Unexpected cancellation reply guard catches wrong-branch replies during booking
       assert.equal(
         isUnexpectedCancellationReply(
           'Booking cancel karne ke liye kripya apna naam batayein.',
@@ -385,7 +228,6 @@ describe('Regression Fix (CALL-D83791F2): Compaction Handover, Flow Progression 
         ),
         true
       );
-      // Opening greeting itself is never flagged
       assert.equal(
         isUnexpectedCancellationReply(
           "Hello, thank you for calling Sunrise. I'm here to help you schedule, reschedule or cancel an appointment.",
@@ -394,7 +236,6 @@ describe('Regression Fix (CALL-D83791F2): Compaction Handover, Flow Progression 
         false
       );
 
-      // Stray cancel_booking tool call during a booking call is blocked
       const cancelRes = await executeAgentTool(
         'cancel_booking',
         { id: 'APT-99' },
@@ -429,7 +270,6 @@ describe('Regression Fix (CALL-D83791F2): Compaction Handover, Flow Progression 
       assert.equal(cancelRes.response.ok, false);
       assert.match(String(cancelRes.response.error), /booking.*not cancelling/i);
 
-      // Explicit caller cancellation intent DOES enter cancel flow cleanly
       const cancelState = new CallCollectedState();
       cancelState.ingestCallerUtterance(
         'Mujhe apni appointment cancel karni hai',
@@ -460,7 +300,6 @@ describe('Regression Fix (CALL-D83791F2): Compaction Handover, Flow Progression 
     assert.equal(cleanPersonName('मीनू गुप्ता है.'), 'मीनू गुप्ता');
     assert.equal(cleanPersonName('मेरा नाम कृष्णा गुप्ता है।'), 'कृष्णा गुप्ता');
 
-    // Verify CallCollectedState stores cleaned name directly
     const state = new CallCollectedState();
     state.ingestCallerUtterance('Meenu Gupta hai.', 'name');
     assert.equal(state.getDetails().name, 'Meenu Gupta');
@@ -469,7 +308,6 @@ describe('Regression Fix (CALL-D83791F2): Compaction Handover, Flow Progression 
     devanagariState.ingestCallerUtterance('मेरा नाम मीनू गुप्ता है।', 'name');
     assert.equal(devanagariState.getDetails().name, 'मीनू गुप्ता');
 
-    // Verify detailExtractor fallback also strips trailing "hai."
     const extracted = extractDetailsFromTurn(
       state.getDetails().name
         ? { ...state.getDetails(), name: '' }

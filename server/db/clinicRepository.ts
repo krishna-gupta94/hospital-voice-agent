@@ -12,26 +12,27 @@ import type {
   FollowupTrigger,
   HospitalSettings,
   TranscriptEntry,
-} from '../../shared/types';
+} from '../../shared/types.ts';
 import {
   AppointmentModel,
   CallLogModel,
   DoctorModel,
   FollowupCallModel,
   HospitalSettingsModel,
-} from './models';
+} from './models.ts';
 import {
   doctorsConflictForSlot,
   formatLocalDateIso,
   normalizeDateKey,
   normalizeSlotTimeKey,
   parseTimeToMinutes,
-} from '../storage/slotUtils';
+} from '../storage/slotUtils.ts';
 import {
   findActiveDoctorByName,
   matchActiveDoctorsForProblem,
-} from '../storage/doctorMatcher';
-import { normalizePhoneDigits } from '../agent/detailExtractor';
+} from '../storage/doctorMatcher.ts';
+import { filterAndSortAppointments } from '../storage/appointmentMatcher.ts';
+import { normalizePhoneDigits } from '../agent/detailExtractor.ts';
 
 const SETTINGS_KEY = 'default';
 
@@ -103,6 +104,7 @@ export interface ClinicDataStore {
   }): Promise<BookingRecord[]>;
   getAppointmentById(id: string): Promise<BookingRecord | null>;
   findAppointments(query: {
+    id?: string;
     phone?: string;
     name?: string;
     includeCancelled?: boolean;
@@ -525,6 +527,7 @@ export class MongoClinicRepository implements ClinicDataStore {
   }
 
   async findAppointments(query: {
+    id?: string;
     phone?: string;
     name?: string;
     includeCancelled?: boolean;
@@ -534,27 +537,8 @@ export class MongoClinicRepository implements ClinicDataStore {
       .lean()
       .exec();
 
-    const phoneQuery = query.phone ? normalizePhoneDigits(query.phone) : '';
-    const nameQuery = query.name ? query.name.trim().toLowerCase() : '';
-
-    return docs
-      .map((d) => stripMongoFields(d))
-      .filter((record) => {
-        if (!query.includeCancelled && record.status === 'cancelled') {
-          return false;
-        }
-        const phoneMatches =
-          phoneQuery.length >= 4 &&
-          normalizePhoneDigits(record.phone).endsWith(phoneQuery.slice(-10));
-        const nameMatches =
-          nameQuery.length >= 2 &&
-          record.patient_name.toLowerCase().includes(nameQuery);
-
-        if (phoneQuery && nameQuery) return phoneMatches || nameMatches;
-        if (phoneQuery) return phoneMatches;
-        if (nameQuery) return nameMatches;
-        return false;
-      });
+    const records = docs.map((d) => stripMongoFields(d));
+    return filterAndSortAppointments(records, query);
   }
 
   async checkSlotConflict(input: {

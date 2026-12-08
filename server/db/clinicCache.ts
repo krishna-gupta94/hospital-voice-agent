@@ -10,7 +10,7 @@ import type {
   FollowupTrigger,
   HospitalSettings,
   TranscriptEntry,
-} from '../../shared/types';
+} from '../../shared/types.ts';
 import {
   computeDashboardCounts,
   type ClinicDataStore,
@@ -18,19 +18,20 @@ import {
   type CreateDoctorInput,
   type UpdateDoctorInput,
   type UpdateHospitalSettingsInput,
-} from './clinicRepository';
+} from './clinicRepository.ts';
 import {
   findActiveDoctorByName,
   matchActiveDoctorsForProblem,
-} from '../storage/doctorMatcher';
+} from '../storage/doctorMatcher.ts';
 import {
   doctorsConflictForSlot,
   formatLocalDateIso,
   normalizeDateKey,
   normalizeSlotTimeKey,
   parseTimeToMinutes,
-} from '../storage/slotUtils';
-import { normalizePhoneDigits } from '../agent/detailExtractor';
+} from '../storage/slotUtils.ts';
+import { filterAndSortAppointments } from '../storage/appointmentMatcher.ts';
+import { normalizePhoneDigits } from '../agent/detailExtractor.ts';
 
 export interface BackgroundWriteFailure {
   bookingId: string;
@@ -438,6 +439,7 @@ export class CachedClinicDataStore implements ClinicDataStore {
   }
 
   async findAppointments(query: {
+    id?: string;
     phone?: string;
     name?: string;
     includeCancelled?: boolean;
@@ -447,27 +449,7 @@ export class CachedClinicDataStore implements ClinicDataStore {
         await this.base.listAppointments()
       );
     }
-    const phoneQuery = query.phone ? normalizePhoneDigits(query.phone) : '';
-    const nameQuery = query.name ? query.name.trim().toLowerCase() : '';
-
-    return [...this.appointmentsCache]
-      .sort((a, b) => b.updated_at.localeCompare(a.updated_at))
-      .filter((record) => {
-        if (!query.includeCancelled && record.status === 'cancelled') {
-          return false;
-        }
-        const phoneMatches =
-          phoneQuery.length >= 4 &&
-          normalizePhoneDigits(record.phone).endsWith(phoneQuery.slice(-10));
-        const nameMatches =
-          nameQuery.length >= 2 &&
-          record.patient_name.toLowerCase().includes(nameQuery);
-
-        if (phoneQuery && nameQuery) return phoneMatches || nameMatches;
-        if (phoneQuery) return phoneMatches;
-        if (nameQuery) return nameMatches;
-        return false;
-      });
+    return filterAndSortAppointments(this.appointmentsCache, query);
   }
 
   async checkSlotConflict(input: {

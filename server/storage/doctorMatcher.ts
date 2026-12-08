@@ -1,5 +1,5 @@
-import type { DoctorRecord } from '../../shared/types';
-import { normalizeDoctorKey } from './slotUtils';
+import type { DoctorRecord } from '../../shared/types.ts';
+import { normalizeDoctorKey } from './slotUtils.ts';
 
 /**
  * Generic Hindi/Hinglish/Devanagari <-> English symptom synonyms so callers

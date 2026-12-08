@@ -1,4 +1,4 @@
-import type { BookingRecord } from '../../../shared/types';
+import type { BookingRecord } from '../../../shared/types.ts';
 
 /**
  * Phase 2 extension hook for syncing local bookings to external destinations

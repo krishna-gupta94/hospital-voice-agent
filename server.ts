@@ -2,30 +2,28 @@ import http from 'node:http';
 import path from 'node:path';
 import express from 'express';
 import { WebSocket, WebSocketServer } from 'ws';
-import { createServer as createViteServer } from 'vite';
-import type { CallMode, PortalWsEvent } from './shared/types';
-import { loadConfig } from './server/config/env';
+import type { CallMode, PortalWsEvent } from './shared/types.ts';
+import { loadConfig } from './server/config/env.ts';
 import {
   connectToMongoDB,
   getMongoStatus,
   isMongoConnected,
-} from './server/db/mongooseConnection';
-import { MongoClinicRepository } from './server/db/clinicRepository';
-import { CachedClinicDataStore } from './server/db/clinicCache';
-import { LocalOnlySyncHook } from './server/integrations/sync/syncHook';
-import { BrowserWebSocketTransport } from './server/integrations/telephony/browserWsTransport';
-import { BrowserTestOutboundBridge } from './server/integrations/telephony/outboundBridge';
-import { RealtimeSyncHub } from './server/realtime/syncHub';
-import { NoShowAutoCallScheduler } from './server/scheduler/noShowScheduler';
-import { VoiceAgentSession } from './server/agent/voiceSession';
-import { computeCallCostSummary } from './server/agent/geminiCostTracker';
-import { resolveGeminiThinkingConfig } from './server/agent/thinkingConfig';
-import { createBookingsRouter } from './server/routes/bookingsRouter';
+} from './server/db/mongooseConnection.ts';
+import { MongoClinicRepository } from './server/db/clinicRepository.ts';
+import { CachedClinicDataStore } from './server/db/clinicCache.ts';
+import { LocalOnlySyncHook } from './server/integrations/sync/syncHook.ts';
+import { BrowserWebSocketTransport } from './server/integrations/telephony/browserWsTransport.ts';
+import { BrowserTestOutboundBridge } from './server/integrations/telephony/outboundBridge.ts';
+import { RealtimeSyncHub } from './server/realtime/syncHub.ts';
+import { NoShowAutoCallScheduler } from './server/scheduler/noShowScheduler.ts';
+import { VoiceAgentSession } from './server/agent/voiceSession.ts';
+import { computeCallCostSummary } from './server/agent/geminiCostTracker.ts';
+import { createBookingsRouter } from './server/routes/bookingsRouter.ts';
 import {
   createPortalAuthRouter,
   PortalAuthService,
-} from './server/routes/portalAuth';
-import { createPortalRouter } from './server/routes/portalRouter';
+} from './server/routes/portalAuth.ts';
+import { createPortalRouter } from './server/routes/portalRouter.ts';
 
 async function bootstrap() {
   const config = loadConfig();
@@ -56,22 +54,33 @@ async function bootstrap() {
     repo.syncSettingsFromExternal(settings)
   );
 
-  const mongoResult = await connectToMongoDB(config.mongodbUri);
-  if (!mongoResult.connected) {
-    console.error(
-      '[ClinicVoice] Start MongoDB (or check MONGODB_URI / Atlas IP whitelist) and click "Retry Connection" or restart the server.'
-    );
-  } else {
+  // Connect to MongoDB asynchronously so HTTP server binds immediately for Cloud Run health checks
+  const initMongo = async () => {
+    const mongoResult = await connectToMongoDB(config.mongodbUri);
+    if (!mongoResult.connected) {
+      console.error(
+        '[ClinicVoice] Start MongoDB (or check MONGODB_URI / Atlas IP whitelist) and click "Retry Connection" or restart the server.'
+      );
+      return;
+    }
     try {
       const t0 = Date.now();
       await repo.prefetch(true);
       console.info(
         `[ClinicVoice] In-memory cache prefetched from MongoDB in ${Date.now() - t0}ms`
       );
+      const [settings, apptCount, doctors] = await Promise.all([
+        repo.getSettings(),
+        repo.countAppointments(),
+        repo.listDoctors({ activeOnly: true }),
+      ]);
+      console.info(
+        `[ClinicVoice] Single-Hospital Mode | Hospital: ${settings.hospital_name || '(not set yet — configure in Admin Portal)'} | Active Doctors: ${doctors.length} | Appointments: ${apptCount}`
+      );
     } catch (err) {
       console.error('[ClinicVoice] Initial cache prefetch failed:', err);
     }
-  }
+  };
 
   // Automatic No-Show Follow-Up Background Scheduler (runs every 30s when MongoDB is online)
   const scheduler = new NoShowAutoCallScheduler({
@@ -238,8 +247,13 @@ async function bootstrap() {
 
   // Frontend serving: Vite middleware in development, static dist/ in production
   if (config.nodeEnv !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        allowedHosts: true,
+        hmr: process.env.DISABLE_HMR !== 'true',
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -251,28 +265,14 @@ async function bootstrap() {
     });
   }
 
-  server.listen(config.port, '0.0.0.0', async () => {
+  server.listen(config.port, '0.0.0.0', () => {
     console.info(
       `[ClinicVoice] Server running on http://localhost:${config.port}`
     );
-    if (isMongoConnected()) {
-      try {
-        const [settings, apptCount, doctors] = await Promise.all([
-          repo.getSettings(),
-          repo.countAppointments(),
-          repo.listDoctors({ activeOnly: true }),
-        ]);
-        console.info(
-          `[ClinicVoice] Single-Hospital Mode | Hospital: ${settings.hospital_name || '(not set yet — configure in Admin Portal)'} | Active Doctors: ${doctors.length} | Appointments: ${apptCount}`
-        );
-      } catch {
-        // Non-fatal startup log
-      }
-    }
-    const thinking = resolveGeminiThinkingConfig(config.geminiThinkingLevel);
     console.info(
-      `[ClinicVoice] Model: ${config.geminiLiveModel} | Thinking: ${thinking.summary} (env GEMINI_THINKING_LEVEL=${config.geminiThinkingLevel}) | Voice: ${config.geminiLiveVoice} | MongoDB: ${isMongoConnected() ? 'CONNECTED' : 'DISCONNECTED'}`
+      `[ClinicVoice] Model: ${config.voiceModel} | Voice: ${config.geminiLiveVoice} | History: FULL (no compaction) | Thinking: NONE | Env: ${config.nodeEnv}`
     );
+    void initMongo();
   });
 }
 

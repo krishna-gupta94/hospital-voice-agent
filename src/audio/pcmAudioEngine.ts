@@ -21,9 +21,11 @@ export interface PcmAudioEngineCallbacks {
   onPlaybackComplete: () => void;
 }
 
-const CALLER_SILENCE_END_MS = 500;
-const POST_PLAYBACK_ECHO_TAIL_MS = 180;
-const PLAYBACK_DRAIN_GRACE_MS = 140;
+const CALLER_SILENCE_END_MS = 1200;
+const POST_PLAYBACK_ECHO_TAIL_MS = 450;
+const PLAYBACK_DRAIN_GRACE_MS = 280;
+const PLAYBACK_BARGE_IN_MIN_RMS = 0.095;
+const PLAYBACK_BARGE_IN_CONSECUTIVE_FRAMES = 4;
 
 function downsampleTo16k(
   input: Float32Array,
@@ -104,9 +106,11 @@ export class PcmAudioEngine {
   private stopped = false;
 
   private turnCompletedPendingDrain = false;
+  private agentTurnStreaming = false;
   private playbackDrainTimer: ReturnType<typeof setTimeout> | null = null;
   private activeOutputRms = 0;
   private echoHoldUntilMs = 0;
+  private playbackSpeechStreak = 0;
 
   private callerSpeaking = false;
   private callerSilenceMs = 0;
@@ -119,8 +123,10 @@ export class PcmAudioEngine {
     this.stopped = false;
     this.vad.reset();
     this.turnCompletedPendingDrain = false;
+    this.agentTurnStreaming = false;
     this.activeOutputRms = 0;
     this.echoHoldUntilMs = 0;
+    this.playbackSpeechStreak = 0;
     this.callerSpeaking = false;
     this.callerSilenceMs = 0;
 
@@ -170,9 +176,13 @@ export class PcmAudioEngine {
 
       const nowMs = performance.now();
       const agentPlaying =
-        this.activeSources.size > 0 || nowMs < this.echoHoldUntilMs;
+        this.activeSources.size > 0 ||
+        this.agentTurnStreaming ||
+        nowMs < this.echoHoldUntilMs;
 
-      const echoRef = agentPlaying ? this.activeOutputRms : 0;
+      // Apply a strong echo floor while the agent is speaking so laptop/phone speaker
+      // feedback NEVER leaks into Gemini Live and aborts agent sentences mid-word.
+      const echoRef = agentPlaying ? Math.max(this.activeOutputRms, 0.14) : 0;
       const metrics = this.vad.analyzeFrame(
         channelData,
         this.inputCtx.sampleRate,
@@ -184,11 +194,21 @@ export class PcmAudioEngine {
       const base64 = float32ToPcm16Base64(pcm16k);
 
       if (agentPlaying) {
-        if (metrics.isLikelyHumanSpeech) {
-          this.callbacks.onMicPcm16k(base64);
+        if (
+          metrics.isLikelyHumanSpeech &&
+          metrics.rms >= PLAYBACK_BARGE_IN_MIN_RMS
+        ) {
+          this.playbackSpeechStreak += 1;
+          if (this.playbackSpeechStreak >= PLAYBACK_BARGE_IN_CONSECUTIVE_FRAMES) {
+            this.callbacks.onMicPcm16k(base64);
+          }
+        } else {
+          this.playbackSpeechStreak = 0;
         }
         return;
       }
+
+      this.playbackSpeechStreak = 0;
 
       if (metrics.isLikelyHumanSpeech) {
         this.callerSilenceMs = 0;
@@ -225,6 +245,7 @@ export class PcmAudioEngine {
 
     const chunkRms = computeRms(floatSamples);
     this.activeOutputRms = this.activeOutputRms * 0.6 + chunkRms * 0.4;
+    this.agentTurnStreaming = true;
     this.turnCompletedPendingDrain = false;
     if (this.playbackDrainTimer !== null) {
       clearTimeout(this.playbackDrainTimer);
@@ -258,8 +279,11 @@ export class PcmAudioEngine {
       if (this.activeSources.size === 0) {
         this.activeOutputRms = 0;
         this.echoHoldUntilMs = performance.now() + POST_PLAYBACK_ECHO_TAIL_MS;
-        this.callbacks.onPlaybackChange(false);
-        this.maybeNotifyPlaybackComplete();
+        if (this.turnCompletedPendingDrain) {
+          this.agentTurnStreaming = false;
+          this.callbacks.onPlaybackChange(false);
+          this.maybeNotifyPlaybackComplete();
+        }
       }
     };
 
@@ -269,6 +293,10 @@ export class PcmAudioEngine {
 
   markTurnComplete(): void {
     this.turnCompletedPendingDrain = true;
+    if (this.activeSources.size === 0) {
+      this.agentTurnStreaming = false;
+      this.callbacks.onPlaybackChange(false);
+    }
     this.maybeNotifyPlaybackComplete();
   }
 
@@ -287,6 +315,7 @@ export class PcmAudioEngine {
           return;
         }
         this.turnCompletedPendingDrain = false;
+        this.agentTurnStreaming = false;
         this.callbacks.onPlaybackComplete();
       }, PLAYBACK_DRAIN_GRACE_MS);
     }
@@ -294,6 +323,8 @@ export class PcmAudioEngine {
 
   interruptPlayback(): void {
     this.turnCompletedPendingDrain = false;
+    this.agentTurnStreaming = false;
+    this.playbackSpeechStreak = 0;
     if (this.playbackDrainTimer !== null) {
       clearTimeout(this.playbackDrainTimer);
       this.playbackDrainTimer = null;

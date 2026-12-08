@@ -1,9 +1,9 @@
-import type { CallMode } from '../../shared/types';
+import type { CallMode } from '../../shared/types.ts';
 import {
   extractMeaningfulWords,
   matchesClearGoodbye,
   matchesInterruptCommand,
-} from './bargeInEvaluator';
+} from './bargeInEvaluator.ts';
 
 export type WatchdogIntakeField =
   | 'greeting'
@@ -30,6 +30,8 @@ export interface CallerUtteranceClassification {
 }
 
 export const DEFAULT_INACTIVITY_TIMEOUT_SECONDS = 30;
+export const DEFAULT_ZERO_HUMAN_INTERACTION_SECONDS = 30;
+export const DEFAULT_NO_ANSWER_HARD_TIMEOUT_SECONDS = 60;
 export const DEFAULT_INACTIVITY_WARNING_GRACE_SECONDS = 18;
 export const DEFAULT_MAX_CALL_DURATION_SECONDS = 600;
 
@@ -78,6 +80,19 @@ const EXTRA_NOISE_TOKENS = new Set([
   'music',
   'singing',
   'humming',
+  'hum',
+  'breathing',
+  'breath',
+  'wind',
+  'fan',
+  'crackle',
+  'shuffling',
+  'footsteps',
+  'chatter',
+  'babble',
+  'mumble',
+  'door',
+  'slam',
 ]);
 
 /**
@@ -87,13 +102,13 @@ const EXTRA_NOISE_TOKENS = new Set([
  */
 const RELATED_FLOW_PATTERNS: RegExp[] = [
   // Booking / reschedule / cancel / inquiry intents (including "parcha" / "parchi" OPD slip)
-  /\b(appointment|appoint|book|booking|schedule|reschedule|cancel|cancellation|slot|slots|visit|checkup|check-up|consultation|consult|opd|emergency|urgent|urgent care|followup|follow-up|karwana|karwani|karna|karni|badalna|badalni|milna|dikhana|dikha|ilaaj|ilaj|treatment|slip|token|parcha|parchi|lagana|lagwana|banwana)\b/i,
+  /\b(appointment|appoint|book|booking|schedule|reschedule|re-schedule|cancel|cancellation|radd|slot|slots|visit|checkup|check-up|consultation|consult|opd|emergency|urgent|urgent care|followup|follow-up|karwana|karwani|karna|karni|badalna|badalni|badal|shift|change|postpone|prepone|milna|dikhana|dikha|ilaaj|ilaj|treatment|slip|token|parcha|parchi|lagana|lagwana|banwana|existing|first|second|third|pehli|doosri|dusri|teesri)\b/i,
   // Doctors, specialties, fees, timings, address, hospital info
   /\b(doctor|doctors|dr|specialist|dentist|dental|physician|ortho|orthopedic|orthopedics|dermatologist|dermatology|skin|cardio|cardiology|heart|pediatric|pediatrician|child|ent|gynae|gynecologist|physio|neuro|eye|ophthalmologist|surgeon|fee|fees|charge|charges|cost|price|kitna|kitni|paisa|paise|rupee|rupees|rs|timing|timings|open|opened|close|closed|hours|address|location|kahan|kaha|kidhar|pata|jagah|clinic|hospital|reception|callback|available|availability|kaun|kon|baithte|baithti|aate|aati|service|services|facility|facilities|test|tests|report|reports|xray|x-ray|lab|blood|ultrasound|scan)\b/i,
   // Symptoms & health concerns
   /\b(pain|dard|ache|fever|bukhar|bukhaar|cough|khansi|cold|jukam|zukam|headache|migraine|stomach|pet|tooth|teeth|daant|dant|cavity|gum|allergy|rash|itching|khujli|bp|pressure|sugar|diabetes|chest|back|kamar|knee|ghutna|joint|jod|neck|gardan|ear|kaan|throat|gala|viral|infection|injury|injured|chot|fracture|swelling|sujan|bleeding|dizzy|chakkar|vomit|ulti|problem|issue|bimari|tabiyat|tbiyat|sick|ill|unwell|health|medicine|dawai|dawa|tablet|prescription|cleaning|scaling|filling|root canal|pair|pao|paon|foot|feet|leg|taang|ankle|takhna|sprain|moch|shoulder|kandha|wrist|bone|haddi)\b/i,
-  // Devanagari equivalents (including पर्चा/पर्ची, दिखाना, लगवाना, चेकअप, इलाज)
-  /(डॉक्टर|डाक्टर|फीस|चार्ज|टाइमिंग|समय|पता|लोकेशन|अपॉइंटमेंट|अपाइंटमेंट|पर्चा|पर्ची|लगाना|लगवाना|बनवाना|दिखाना|दिखवाना|बुक|बुकिंग|कैंसल|रद्द|रीशेड्यूल|स्लॉट|चेकअप|ओपीडी|दर्द|बुखार|खांसी|जुकाम|दांत|दाँत|पैर|चोट|हड्डी|घुटने|मोच|सूजन|इलाज|हॉस्पिटल|अस्पताल|क्लिनिक|कितनी|कितना|कहाँ|कहां|कौन|सेवा|जांच|जाँच|रिपोर्ट|दवाई|तबीयत|समस्या|परेशानी|मरीज)/u,
+  // Devanagari equivalents (including पर्चा/पर्ची, दिखाना, लगवाना, चेकअप, इलाज, रीशेड्यूल/रिशेड्यूल/रीशेडूल, कैंसल/कैंसिल, पहली/दूसरी वाली)
+  /(डॉक्टर|डाक्टर|फीस|चार्ज|टाइमिंग|समय|पता|लोकेशन|अपॉइंटमेंट|अपाइंटमेंट|पर्चा|पर्ची|लगाना|लगवाना|बनवाना|दिखाना|दिखवाना|बुक|बुकिंग|कैंसल|कैंसिल|कॅन्सल|कॅन्सिल|केंसिल|केंसल|रद्द|रीशेड्यूल|रिशेड्यूल|रिसेड्यूल|रीशेडूल|रिशेडूल|बदल|चेंज|शिफ्ट|चेक|देखनी|दिखाइए|एक्टिव|रजिस्टर्ड|स्टेटस|डिटेल|लिस्ट|पहली|दूसरी|तीसरी|स्लॉट|चेकअप|ओपीडी|दर्द|बुखार|खांसी|जुकाम|दांत|दाँत|पैर|चोट|हड्डी|घुटने|मोच|सूजन|इलाज|हॉस्पिटल|अस्पताल|क्लिनिक|कितनी|कितना|कहाँ|कहां|कौन|सेवा|जांच|जाँच|रिपोर्ट|दवाई|तबीयत|समस्या|परेशानी|मरीज)/u,
 ];
 
 /**
@@ -147,8 +162,8 @@ const TIME_ANSWER_PATTERNS: RegExp[] = [
 ];
 
 const CONFIRM_OR_CONTROL_PATTERNS: RegExp[] = [
-  /\b(yes|yeah|yep|yup|correct|right|confirm|confirmed|sure|fine|ok|okay|alright|good|perfect|go ahead|book it|proceed|done|haan|han|ha|ji|bilkul|sahi|theek|thik|kar do|kar dijiye|kardo|kardijiye|no|nope|nahi|nahin|galat|wrong|change|badal|edit|update|wait|ruko|rukiye|repeat|dobara|phir se|samajh|sunai|ek minute|one minute|hold on)\b/i,
-  /(हाँ|हां|जी|सही|ठीक|कन्फर्म|कर दो|कर दीजिए|नहीं|गलत|बदल|रुको|दोबारा|फिर से)/u,
+  /\b(yes|yeah|yep|yup|correct|right|confirm|confirmed|sure|fine|ok|okay|alright|good|perfect|go ahead|book it|proceed|done|haan|han|ha|ji|bilkul|sahi|theek|thik|kar do|kar dijiye|kardo|kardijiye|no|nope|nahi|nahin|galat|wrong|change|badal|edit|update|wait|ruko|rukiye|repeat|dobara|phir se|samajh|sunai|ek minute|one minute|hold on|hello|hindi|english|kya|pardon|aawaz|awaz|bataiye|batayein)\b/i,
+  /(हाँ|हां|जी|सही|ठीक|कन्फर्म|कर दो|कर दीजिए|नहीं|गलत|बदल|रुको|दोबारा|फिर से|हिंदी|हिन्दी|इंग्लिश|हेलो|हैलो|क्या|आवाज|आवाज़|बताइए|बताएं|समझ|सुनाई)/u,
 ];
 
 function stripNonSpeechTags(raw: string): string {
@@ -162,6 +177,17 @@ function getFilteredWords(rawTranscript: string): string[] {
   return extractMeaningfulWords(rawTranscript).filter(
     (word) => !EXTRA_NOISE_TOKENS.has(word.toLowerCase())
   );
+}
+
+/**
+ * Returns true if the raw ASR transcript chunk contains at least one real
+ * non-noise, non-filler spoken word (rejects `[noise]`, `(music)`, `uh`, `hmm`,
+ * breathing/fan/TV tags so ambient noise never triggers caller-activity resets).
+ */
+export function hasNonNoiseSpeechContent(rawTranscript: string): boolean {
+  const cleaned = stripNonSpeechTags(rawTranscript);
+  if (!cleaned) return false;
+  return getFilteredWords(cleaned).length > 0;
 }
 
 /**

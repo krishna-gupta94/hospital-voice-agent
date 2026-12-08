@@ -3,22 +3,24 @@ import type {
   CallEndReason,
   CallMode,
   CollectedDetails,
-} from '../../shared/types';
+} from '../../shared/types.ts';
 import {
   evaluateBufferedSpeechAfterPlayback,
   isRealMeaningfulSpeech,
   matchesClearGoodbye,
-} from './bargeInEvaluator';
+} from './bargeInEvaluator.ts';
 import {
   classifyCallerUtterance,
   DEFAULT_INACTIVITY_TIMEOUT_SECONDS,
   DEFAULT_INACTIVITY_WARNING_GRACE_SECONDS,
   DEFAULT_MAX_CALL_DURATION_SECONDS,
+  DEFAULT_NO_ANSWER_HARD_TIMEOUT_SECONDS,
+  DEFAULT_ZERO_HUMAN_INTERACTION_SECONDS,
   getOffTopicRedirectLine,
   INACTIVITY_CLOSING_LINE,
   INACTIVITY_WARNING_LINE,
   MAX_DURATION_CLOSING_LINE,
-} from './inactivityWatchdog';
+} from './inactivityWatchdog.ts';
 import {
   deduplicateReplySentences,
   detectAskedFieldInAgentText,
@@ -26,20 +28,22 @@ import {
   isConfirmationSummaryRequest,
   isRepeatedGreetingUtterance,
   sanitizeAgentUtterance,
-} from './replyCompleteness';
-import type { LockableField } from './collectedState';
+} from './replyCompleteness.ts';
+import type { LockableField } from './collectedState.ts';
 import {
   CLARIFICATION_LINE,
   mapLockableFieldToIntakeStep,
   validateOutboundSpeech,
-} from './outboundSpeechGuard';
+} from './outboundSpeechGuard.ts';
 
 export interface OutboundGuardContextSnapshot {
   details: CollectedDetails;
   savedBooking?: BookingRecord | null;
+  foundBookings?: readonly BookingRecord[];
   lockedFields: ReadonlySet<LockableField>;
   hospitalCallbackNumber?: string;
   isSlotConflictTurn?: boolean;
+  lastCallerInvalidPhoneDigits?: string;
   now?: Date;
 }
 
@@ -149,12 +153,20 @@ const DEFAULT_TIMERS: TimerAdapter = {
 export const SILENCE_WAIT_MS = 10_000;
 export const CLOSING_WAIT_MS = 5_000;
 export const INACTIVITY_TIMEOUT_MS = DEFAULT_INACTIVITY_TIMEOUT_SECONDS * 1_000;
+export const ZERO_HUMAN_INTERACTION_TIMEOUT_MS =
+  DEFAULT_ZERO_HUMAN_INTERACTION_SECONDS * 1_000;
+export const NO_ANSWER_HARD_TIMEOUT_MS =
+  DEFAULT_NO_ANSWER_HARD_TIMEOUT_SECONDS * 1_000;
 export const INACTIVITY_WARNING_GRACE_MS =
   DEFAULT_INACTIVITY_WARNING_GRACE_SECONDS * 1_000;
 export const RECENT_ACTIVITY_GUARD_MS = 5_000;
 export const MAX_CALL_DURATION_MS = DEFAULT_MAX_CALL_DURATION_SECONDS * 1_000;
 export const PLAYBACK_FALLBACK_MS = 15_000;
 export const WATCHDOG_CLOSING_FALLBACK_MS = 12_000;
+export const CALLER_SPEAKING_SAFETY_MS = 6_000;
+export const SYSTEM_PROMPT_RESPONSE_FALLBACK_MS = 10_000;
+export const AGENT_SPEAKING_NO_AUDIO_SAFETY_MS = 12_000;
+export const PARTIAL_TRANSCRIPT_SETTLE_GRACE_MS = 2_500;
 
 export const INTAKE_FIELD_ORDER: readonly IntakeFieldKey[] = [
   'greeting',
@@ -289,6 +301,7 @@ export class ConversationController {
   private geminiTurnStreaming = false;
   private dropCurrentGeminiTurn = false;
   private intraTurnDedupTriggered = false;
+  private isPostToolTurn = false;
   private currentTurnHadAudio = false;
   private waitingForPlaybackResponseId: number | null = null;
 
@@ -316,13 +329,27 @@ export class ConversationController {
   private pendingCloseAfterPlayback = false;
   private closingTimer: ReturnType<typeof setTimeout> | null = null;
 
-  // Server-side Inactivity Watchdog & Max Call Duration (true-silence-only)
+  // Server-side Inactivity Watchdog & Max Call Duration (true-silence-only + noise-immune hard caps)
   private lastMeaningfulResponseAt = 0;
+  private lastVerifiedHumanInteractionAt = 0;
+  private hasVerifiedHumanInteraction = false;
   private lastCallerActivityAt = 0;
+  private lastNonNoisePartialTranscriptAt = -1;
   private silenceStartedAt = -1;
   private trueSilenceElapsedMs = 0;
+  private preCallerSpeakingTrueSilenceMs = 0;
+  private preCallerSpeakingStartedAt = -1;
+  private preCallerSpeakingWarningSent = false;
   private inactivityWarningSent = false;
   private inactivityTimer: ReturnType<typeof setTimeout> | null = null;
+  private zeroInteractionTimer: ReturnType<typeof setTimeout> | null = null;
+  private noAnswerHardTimer: ReturnType<typeof setTimeout> | null = null;
+  private callerSpeakingSafetyTimer: ReturnType<typeof setTimeout> | null =
+    null;
+  private systemPromptFallbackTimer: ReturnType<typeof setTimeout> | null =
+    null;
+  private partialDeferralUsedForZeroInteraction = false;
+  private partialDeferralUsedForHardTimeout = false;
   private maxDurationTimer: ReturnType<typeof setTimeout> | null = null;
   private watchdogClosingFallbackTimer: ReturnType<typeof setTimeout> | null =
     null;
@@ -337,6 +364,7 @@ export class ConversationController {
   // Mid-flow silence & playback fallback timers
   private silenceTimer: ReturnType<typeof setTimeout> | null = null;
   private playbackFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+  private agentSpeakingNoAudioTimer: ReturnType<typeof setTimeout> | null = null;
   private silenceStage: 0 | 1 | 2 = 0;
   private disposed = false;
 
@@ -345,6 +373,8 @@ export class ConversationController {
   private readonly silenceWaitMs: number;
   private readonly closingWaitMs: number;
   private readonly inactivityTimeoutMs: number;
+  private readonly zeroHumanInteractionTimeoutMs: number;
+  private readonly noAnswerHardTimeoutMs: number;
   private readonly inactivityWarningGraceMs: number;
   private readonly recentActivityGuardMs: number;
   private readonly maxCallDurationMs: number;
@@ -357,6 +387,8 @@ export class ConversationController {
       silenceWaitMs?: number;
       closingWaitMs?: number;
       inactivityTimeoutMs?: number;
+      zeroHumanInteractionTimeoutMs?: number;
+      noAnswerHardTimeoutMs?: number;
       inactivityWarningGraceMs?: number;
       recentActivityGuardMs?: number;
       maxCallDurationMs?: number;
@@ -371,12 +403,27 @@ export class ConversationController {
       options?.inactivityTimeoutMs ?? INACTIVITY_TIMEOUT_MS;
     this.inactivityWarningGraceMs =
       options?.inactivityWarningGraceMs ?? INACTIVITY_WARNING_GRACE_MS;
+    this.zeroHumanInteractionTimeoutMs =
+      options?.zeroHumanInteractionTimeoutMs ??
+      (options?.inactivityWarningGraceMs !== undefined ||
+      this.inactivityTimeoutMs <= 0
+        ? 0
+        : this.inactivityTimeoutMs);
+    this.noAnswerHardTimeoutMs =
+      options?.noAnswerHardTimeoutMs ??
+      (this.inactivityTimeoutMs > 0
+        ? Math.max(
+            NO_ANSWER_HARD_TIMEOUT_MS,
+            this.inactivityTimeoutMs + this.inactivityWarningGraceMs + 10_000
+          )
+        : 0);
     this.recentActivityGuardMs =
       options?.recentActivityGuardMs ?? RECENT_ACTIVITY_GUARD_MS;
     this.maxCallDurationMs =
       options?.maxCallDurationMs ?? MAX_CALL_DURATION_MS;
     this.mode = options?.mode ?? 'inbound';
     this.lastMeaningfulResponseAt = this.now();
+    this.lastVerifiedHumanInteractionAt = this.now();
     this.lastCallerActivityAt = this.now();
   }
 
@@ -418,6 +465,10 @@ export class ConversationController {
 
   getLastCallerActivityAt(): number {
     return this.lastCallerActivityAt;
+  }
+
+  hasVerifiedHumanInteractionOccurred(): boolean {
+    return this.hasVerifiedHumanInteraction;
   }
 
   isInactivityWarningSent(): boolean {
@@ -516,6 +567,7 @@ export class ConversationController {
     this.allowModelOutput = true;
     this.currentTurnKind = 'recovery';
     this.setState('AGENT_SPEAKING');
+    this.armAgentSpeakingNoAudioTimer();
   }
 
   /**
@@ -553,15 +605,71 @@ export class ConversationController {
     this.geminiTurnStreaming = false;
     this.dropCurrentGeminiTurn = false;
     this.intraTurnDedupTriggered = false;
+    this.isPostToolTurn = true;
     this.currentTurnHadAudio = false;
     this.allowModelOutput = true;
     this.currentTurnKind = 'reply';
+    this.setState('AGENT_SPEAKING');
+    this.armAgentSpeakingNoAudioTimer();
+  }
+
+  /**
+   * Cleanly exits a suppressed or silent AGENT_SPEAKING turn back to WAITING_FOR_CALLER
+   * so the session can NEVER deadlock after guard suppression or recovery exhaustion.
+   */
+  abortSuppressedTurnToWaiting(): void {
+    if (this.disposed || this.watchdogClosingReason !== null) return;
+    this.clearAgentSpeakingNoAudioTimer();
+    this.clearPlaybackFallbackTimer();
+    this.clearSystemPromptFallbackTimer();
+    this.geminiTurnStreaming = false;
+    this.dropCurrentGeminiTurn = false;
+    this.intraTurnDedupTriggered = false;
+    this.isPostToolTurn = false;
+    this.currentTurnHadAudio = false;
+    this.waitingForPlaybackResponseId = null;
+    this.allowModelOutput = true;
+    this.currentTurnKind = 'reply';
+    this.silenceStartedAt = this.now();
+    this.setState('WAITING_FOR_CALLER');
+    if (!this.inactivityWarningSent) {
+      this.armSilenceTimer();
+    }
+    this.armInactivityTimer();
+  }
+
+  /**
+   * Releases a silent AGENT_SPEAKING state (where no audio is playing out of speakers)
+   * when the caller speaks ("हेलो-हेलो", "क्या हुआ?"), allowing their speech to be
+   * processed immediately instead of being trapped behind an orphaned AGENT_SPEAKING lock.
+   */
+  releaseSilentAgentSpeakingForCaller(): void {
+    if (this.disposed || this.watchdogClosingReason !== null) return;
+    if (this.state !== 'AGENT_SPEAKING') return;
+    this.clearAgentSpeakingNoAudioTimer();
+    this.clearPlaybackFallbackTimer();
+    this.clearSystemPromptFallbackTimer();
+    this.geminiTurnStreaming = false;
+    this.dropCurrentGeminiTurn = false;
+    this.intraTurnDedupTriggered = false;
+    this.isPostToolTurn = false;
+    this.currentTurnHadAudio = false;
+    this.waitingForPlaybackResponseId = null;
+    this.allowModelOutput = true;
+    this.currentTurnKind = 'reply';
+    this.setState('WAITING_FOR_CALLER');
   }
 
   private setState(next: ConversationState): void {
     if (this.state === next) return;
     if (next === 'AGENT_SPEAKING' || next === 'CALLER_SPEAKING' || next === 'CLOSING') {
       this.clearInactivityTimer();
+    }
+    if (next !== 'CALLER_SPEAKING') {
+      this.clearCallerSpeakingSafetyTimer();
+    }
+    if (next !== 'AGENT_SPEAKING') {
+      this.clearAgentSpeakingNoAudioTimer();
     }
     this.state = next;
     this.callbacks.onStateChange?.(next);
@@ -578,6 +686,10 @@ export class ConversationController {
     this.pendingWatchdogTimeoutReason = null;
     this.inactivityWarningSent = false;
     this.trueSilenceElapsedMs = 0;
+    this.hasVerifiedHumanInteraction = false;
+    this.lastNonNoisePartialTranscriptAt = -1;
+    this.partialDeferralUsedForZeroInteraction = false;
+    this.partialDeferralUsedForHardTimeout = false;
     this.currentField = 'greeting';
     this.askedCountByField.set('greeting', 1);
     this.currentTurnKind = 'greeting';
@@ -586,6 +698,7 @@ export class ConversationController {
     this.intraTurnDedupTriggered = false;
     this.currentTurnHadAudio = false;
     this.lastMeaningfulResponseAt = this.now();
+    this.lastVerifiedHumanInteractionAt = this.now();
     this.lastCallerActivityAt = this.now();
     this.responseId += 1;
     this.setState('AGENT_SPEAKING');
@@ -622,16 +735,22 @@ export class ConversationController {
     this.pendingCloseAfterPlayback = true;
     this.clearSilenceTimer();
     this.clearInactivityTimer();
+    this.clearZeroInteractionTimer();
+    this.clearNoAnswerHardTimer();
+    this.clearCallerSpeakingSafetyTimer();
+    this.clearSystemPromptFallbackTimer();
   }
 
   /**
-   * Resets the inactivity watchdog on ANY genuine caller activity:
-   * - incoming voice audio frames (PCM RMS / browser VAD)
-   * - partial or final non-noise transcripts
-   * - any collected-state update
+   * Notes caller voice/partial-transcript/state activity and pauses short silence
+   * prompts while the caller is speaking.
    *
-   * Pauses silence/inactivity timers while the caller is speaking and cancels
-   * any pending inactivity warning/timeout so an answering caller is NEVER cut off.
+   * IMPORTANT noise-immunity guarantees:
+   * - Unverified `audio_vad` or `partial_transcript` NEVER mark verified human
+   *   interaction, NEVER cancel the 30s zero-human-interaction timer, and NEVER
+   *   reset the 60s hard no-answer timer.
+   * - Enters `CALLER_SPEAKING` with a bounded `CALLER_SPEAKING_SAFETY_MS` escape
+   *   timer so ambient noise can NEVER trap the call in `CALLER_SPEAKING`.
    */
   onCallerActivity(source: CallerActivitySource): void {
     if (
@@ -645,20 +764,42 @@ export class ConversationController {
 
     const nowMs = this.now();
     this.lastCallerActivityAt = nowMs;
+    if (source === 'partial_transcript') {
+      this.lastNonNoisePartialTranscriptAt = nowMs;
+    }
+
+    if (source === 'state_update') {
+      this.lastMeaningfulResponseAt = nowMs;
+      this.lastVerifiedHumanInteractionAt = nowMs;
+      this.hasVerifiedHumanInteraction = true;
+      this.trueSilenceElapsedMs = 0;
+      this.inactivityWarningSent = false;
+      this.clearZeroInteractionTimer();
+      this.clearNoAnswerHardTimer();
+      if (this.pendingWatchdogTimeoutReason === 'inactivity_timeout') {
+        this.pendingWatchdogTimeoutReason = null;
+      }
+      if (this.state === 'WAITING_FOR_CALLER') {
+        this.silenceStartedAt = nowMs;
+        this.armSilenceTimer();
+        this.armInactivityTimer();
+        this.armNoAnswerHardTimer();
+      }
+      return;
+    }
+
+    if (this.state === 'WAITING_FOR_CALLER') {
+      this.preCallerSpeakingTrueSilenceMs = this.trueSilenceElapsedMs;
+      this.preCallerSpeakingStartedAt =
+        this.silenceStartedAt >= 0 ? this.silenceStartedAt : nowMs;
+      this.preCallerSpeakingWarningSent = this.inactivityWarningSent;
+    }
+
     this.lastMeaningfulResponseAt = nowMs;
     this.trueSilenceElapsedMs = 0;
     this.inactivityWarningSent = false;
     if (this.pendingWatchdogTimeoutReason === 'inactivity_timeout') {
       this.pendingWatchdogTimeoutReason = null;
-    }
-
-    if (source === 'state_update') {
-      if (this.state === 'WAITING_FOR_CALLER') {
-        this.silenceStartedAt = nowMs;
-        this.armSilenceTimer();
-        this.armInactivityTimer();
-      }
-      return;
     }
 
     if (this.state === 'AGENT_SPEAKING') {
@@ -669,6 +810,7 @@ export class ConversationController {
 
     this.clearSilenceTimer();
     this.clearInactivityTimer();
+    this.clearSystemPromptFallbackTimer();
     this.callerSpokeSinceLastAgent = true;
     this.hasCallerTranscriptOrSpeech = true;
     this.nonBridgingResponseEmittedSinceCallerTurn = false;
@@ -677,6 +819,7 @@ export class ConversationController {
     this.currentTurnKind = 'reply';
     this.silenceStage = 0;
     this.setState('CALLER_SPEAKING');
+    this.armCallerSpeakingSafetyTimer();
   }
 
   /**
@@ -751,6 +894,7 @@ export class ConversationController {
         redirectLine,
         callerText: classification.cleanedText,
       });
+      this.armSystemPromptFallbackTimer();
       return {
         action: 'off_topic_redirect',
         field,
@@ -773,17 +917,25 @@ export class ConversationController {
 
   /**
    * Explicitly records a verified meaningful caller response, resetting
-   * `lastMeaningfulResponseAt`, `lastCallerActivityAt`, true silence elapsed,
-   * warning state, and silence timers.
+   * `lastMeaningfulResponseAt`, `lastVerifiedHumanInteractionAt`, true silence
+   * elapsed, warning state, and all inactivity timers.
    */
   private recordMeaningfulCallerTurn(label: string): void {
     const nowMs = this.now();
     this.clearSilenceTimer();
     this.clearInactivityTimer();
+    this.clearZeroInteractionTimer();
+    this.clearNoAnswerHardTimer();
+    this.clearCallerSpeakingSafetyTimer();
+    this.clearSystemPromptFallbackTimer();
+    this.hasVerifiedHumanInteraction = true;
     this.lastMeaningfulResponseAt = nowMs;
+    this.lastVerifiedHumanInteractionAt = nowMs;
     this.lastCallerActivityAt = nowMs;
     this.trueSilenceElapsedMs = 0;
     this.inactivityWarningSent = false;
+    this.partialDeferralUsedForZeroInteraction = false;
+    this.partialDeferralUsedForHardTimeout = false;
     if (this.pendingWatchdogTimeoutReason === 'inactivity_timeout') {
       this.pendingWatchdogTimeoutReason = null;
     }
@@ -813,8 +965,8 @@ export class ConversationController {
   }
 
   /**
-   * Called when caller speech finishes. Keeps model output unlocked for Gemini's
-   * reply and transitions back to WAITING_FOR_CALLER with fresh true-silence timers
+   * Called when verified caller speech finishes. Keeps model output unlocked for
+   * Gemini's reply and transitions back to WAITING_FOR_CALLER with fresh timers
    * so the call can never deadlock if Gemini fails to emit audio.
    */
   onCallerSpeechEnded(): void {
@@ -822,6 +974,7 @@ export class ConversationController {
     if (this.state === 'AGENT_SPEAKING' || this.state === 'CLOSING') return;
 
     if (this.state === 'CALLER_SPEAKING') {
+      this.clearCallerSpeakingSafetyTimer();
       this.allowModelOutput = true;
       this.currentTurnKind = 'reply';
       this.silenceStartedAt = this.now();
@@ -830,6 +983,38 @@ export class ConversationController {
       this.armSilenceTimer();
       this.armInactivityTimer();
     }
+  }
+
+  /**
+   * Called when a VAD burst or draft settles with NO meaningful human speech
+   * (empty draft, `[noise]`/`(music)` tags, repeated off-topic, or safety escape).
+   * Exits `CALLER_SPEAKING` cleanly back to `WAITING_FOR_CALLER`, keeps
+   * `allowModelOutput = false`, and resumes silence/inactivity timers without
+   * letting background noise extend the call indefinitely.
+   */
+  onNonMeaningfulSpeechEnded(restorePreNoiseSilence = true): void {
+    if (this.disposed || this.watchdogClosingReason !== null) return;
+    if (this.state !== 'CALLER_SPEAKING') return;
+
+    this.clearCallerSpeakingSafetyTimer();
+    const nowMs = this.now();
+    this.allowModelOutput = false;
+    if (restorePreNoiseSilence) {
+      const elapsedDuringNoise =
+        this.preCallerSpeakingStartedAt >= 0
+          ? Math.max(0, nowMs - this.preCallerSpeakingStartedAt)
+          : 0;
+      this.trueSilenceElapsedMs =
+        this.preCallerSpeakingTrueSilenceMs + elapsedDuringNoise;
+      this.inactivityWarningSent = this.preCallerSpeakingWarningSent;
+      this.lastMeaningfulResponseAt = this.lastVerifiedHumanInteractionAt;
+    }
+    this.silenceStartedAt = nowMs;
+    this.setState('WAITING_FOR_CALLER');
+    if (!this.inactivityWarningSent) {
+      this.armSilenceTimer();
+    }
+    this.armInactivityTimer();
   }
 
   /**
@@ -898,16 +1083,23 @@ export class ConversationController {
       (detailsProgressed || toolName !== 'update_collected_details')
     ) {
       const nowMs = this.now();
+      this.hasVerifiedHumanInteraction = true;
       this.lastMeaningfulResponseAt = nowMs;
+      this.lastVerifiedHumanInteractionAt = nowMs;
       this.lastCallerActivityAt = nowMs;
       this.trueSilenceElapsedMs = 0;
       this.inactivityWarningSent = false;
+      this.partialDeferralUsedForZeroInteraction = false;
+      this.partialDeferralUsedForHardTimeout = false;
+      this.clearZeroInteractionTimer();
+      this.clearNoAnswerHardTimer();
       this.callbacks.onWatchdogLog?.(
         `watchdog: reset (meaningful response — ${toolName})`
       );
       if (this.state === 'WAITING_FOR_CALLER') {
         this.silenceStartedAt = nowMs;
         this.armInactivityTimer();
+        this.armNoAnswerHardTimer();
       }
     }
 
@@ -945,6 +1137,7 @@ export class ConversationController {
       this.clearSilenceTimer();
       this.clearClosingTimer();
       this.clearPlaybackFallbackTimer();
+      this.clearSystemPromptFallbackTimer();
 
       if (this.currentTurnKind !== 'greeting') {
         this.responseId += 1;
@@ -957,6 +1150,7 @@ export class ConversationController {
     }
 
     this.currentTurnHadAudio = true;
+    this.clearAgentSpeakingNoAudioTimer();
     return { allowed: true, responseId: this.responseId };
   }
 
@@ -990,6 +1184,7 @@ export class ConversationController {
       this.intraTurnDedupTriggered = false;
       this.clearSilenceTimer();
       this.clearClosingTimer();
+      this.clearSystemPromptFallbackTimer();
       if (this.currentTurnKind !== 'greeting') {
         this.responseId += 1;
       }
@@ -1072,6 +1267,7 @@ export class ConversationController {
           text: sanitizedCandidate,
           details: this.guardContext.details,
           savedBooking: this.guardContext.savedBooking ?? null,
+          foundBookings: this.guardContext.foundBookings,
           currentStep: this.currentField,
           stepQuestionsEmitted: this.stepQuestionsEmitted,
           lockedFields: this.guardContext.lockedFields,
@@ -1079,6 +1275,8 @@ export class ConversationController {
           pendingChangeField: this.pendingChangeField,
           hospitalCallbackNumber: this.guardContext.hospitalCallbackNumber,
           isSlotConflictTurn: this.guardContext.isSlotConflictTurn,
+          lastCallerInvalidPhoneDigits: this.guardContext.lastCallerInvalidPhoneDigits,
+          isStreaming: true,
           now: this.guardContext.now,
         });
         if (!verdict.allowed) {
@@ -1126,8 +1324,11 @@ export class ConversationController {
     // 4. Consecutive Reply Cross-Turn Deduplication Guard:
     //    Even after caller input, never speak the exact same sentence or
     //    empathy+question block from the immediately preceding agent reply.
+    //    Skip during post-tool turns (e.g., find_booking returning 0 matches and asking
+    //    for the registered mobile number, or slot-conflict follow-ups).
     if (
       this.currentTurnKind !== 'recovery' &&
+      !this.isPostToolTurn &&
       this.callerSpokeSinceLastAgent &&
       this.lastAgentUtterance &&
       hasCrossTurnDuplicateSentence(this.lastAgentUtterance, sanitizedCandidate)
@@ -1158,7 +1359,9 @@ export class ConversationController {
     this.geminiTurnStreaming = false;
     this.dropCurrentGeminiTurn = false;
     this.intraTurnDedupTriggered = false;
+    this.isPostToolTurn = false;
     this.currentTurnHadAudio = false;
+    this.clearAgentSpeakingNoAudioTimer();
 
     // If only the repeated 2nd/3rd tail inside this turn was clipped (intraDedup),
     // the clean first sentence already played — finalize normally instead of dropping!
@@ -1227,6 +1430,9 @@ export class ConversationController {
           this.onAgentPlaybackDone(completedId);
         }
       }, PLAYBACK_FALLBACK_MS);
+    } else if (this.state === 'AGENT_SPEAKING') {
+      // Empty silent turnComplete with neither text nor audio must NEVER leave AGENT_SPEAKING stuck
+      this.abortSuppressedTurnToWaiting();
     }
 
     return { wasSuppressed: false, isBridging: false, responseId: completedId };
@@ -1250,6 +1456,8 @@ export class ConversationController {
 
     this.waitingForPlaybackResponseId = null;
     this.clearPlaybackFallbackTimer();
+    this.clearAgentSpeakingNoAudioTimer();
+    this.clearSystemPromptFallbackTimer();
 
     // 1. Watchdog polite closing line just finished playing -> end call IMMEDIATELY!
     if (this.watchdogClosingReason !== null) {
@@ -1280,9 +1488,10 @@ export class ConversationController {
     // Anchor watchdog clock at the moment the initial greeting finishes playing
     if (
       this.lastCompletedTurnKind === 'greeting' &&
-      !this.hasCallerTranscriptOrSpeech
+      !this.hasVerifiedHumanInteraction
     ) {
       this.lastMeaningfulResponseAt = this.now();
+      this.lastVerifiedHumanInteractionAt = this.now();
     }
 
     // 3. Evaluate caller speech buffered while agent was speaking (Bug 3)
@@ -1384,6 +1593,21 @@ export class ConversationController {
       this.armSilenceTimer();
     }
     this.armInactivityTimer();
+    // Arm 30s accidental-dial / zero-human-interaction cutoff right after greeting completes
+    if (
+      this.lastCompletedTurnKind === 'greeting' &&
+      !this.hasVerifiedHumanInteraction
+    ) {
+      this.armZeroInteractionTimer();
+    }
+    // Arm fresh 60s (1-minute) hard no-answer cutoff whenever the agent finishes a new question/greeting
+    if (
+      this.lastCompletedTurnKind === 'greeting' ||
+      this.lastCompletedTurnKind === 'reply' ||
+      this.lastCompletedTurnKind === 'recovery'
+    ) {
+      this.armNoAnswerHardTimer();
+    }
     return { action: 'wait_for_caller' };
   }
 
@@ -1458,6 +1682,7 @@ export class ConversationController {
           field: activeField,
           askedCount: nextCount,
         });
+        this.armSystemPromptFallbackTimer();
         return;
       }
 
@@ -1574,10 +1799,175 @@ export class ConversationController {
         field: this.currentField,
         warningLine: INACTIVITY_WARNING_LINE,
       });
+      this.armSystemPromptFallbackTimer();
       return;
     }
 
     this.beginWatchdogClosing(reason);
+  }
+
+  /**
+   * Arms an independent wall-clock 30s cutoff after greeting completes when ZERO
+   * verified human interaction has occurred (accidental dial / silent demo call).
+   * Immune to background noise, raw VAD spikes, and non-speech ASR tags.
+   */
+  private armZeroInteractionTimer(): void {
+    this.clearZeroInteractionTimer();
+    if (
+      this.disposed ||
+      this.zeroHumanInteractionTimeoutMs <= 0 ||
+      this.hasVerifiedHumanInteraction ||
+      this.pendingCloseAfterPlayback ||
+      this.watchdogClosingReason !== null
+    ) {
+      return;
+    }
+
+    this.partialDeferralUsedForZeroInteraction = false;
+    this.zeroInteractionTimer = this.timers.setTimeout(() => {
+      this.zeroInteractionTimer = null;
+      this.handleZeroInteractionExpiration();
+    }, this.zeroHumanInteractionTimeoutMs);
+  }
+
+  private handleZeroInteractionExpiration(): void {
+    if (
+      this.disposed ||
+      this.hasVerifiedHumanInteraction ||
+      this.watchdogClosingReason !== null ||
+      this.pendingCloseAfterPlayback ||
+      this.state === 'CLOSING'
+    ) {
+      return;
+    }
+
+    // If a real human literally just started uttering non-noise words at t=29.5s,
+    // allow ONE brief settle window so their transcript can land before closing.
+    const sincePartialMs =
+      this.lastNonNoisePartialTranscriptAt >= 0
+        ? this.now() - this.lastNonNoisePartialTranscriptAt
+        : Number.POSITIVE_INFINITY;
+    if (
+      !this.partialDeferralUsedForZeroInteraction &&
+      sincePartialMs < PARTIAL_TRANSCRIPT_SETTLE_GRACE_MS
+    ) {
+      this.partialDeferralUsedForZeroInteraction = true;
+      this.zeroInteractionTimer = this.timers.setTimeout(() => {
+        this.zeroInteractionTimer = null;
+        this.handleZeroInteractionExpiration();
+      }, PARTIAL_TRANSCRIPT_SETTLE_GRACE_MS);
+      return;
+    }
+
+    if (this.state === 'AGENT_SPEAKING') {
+      this.pendingWatchdogTimeoutReason = 'inactivity_timeout';
+      return;
+    }
+
+    this.callbacks.onWatchdogLog?.(
+      `watchdog: TIMEOUT — no human interaction for ${Math.round(this.zeroHumanInteractionTimeoutMs / 1000)}s — closing call`
+    );
+    this.beginWatchdogClosing('inactivity_timeout');
+  }
+
+  /**
+   * Arms an independent wall-clock 60s (1-minute) hard ceiling after each agent
+   * question. NEVER reset by background noise, raw VAD, or off-topic chatter —
+   * guarantees auto-hangup if the caller does not meaningfully answer within 1 minute.
+   */
+  private armNoAnswerHardTimer(): void {
+    this.clearNoAnswerHardTimer();
+    if (
+      this.disposed ||
+      this.noAnswerHardTimeoutMs <= 0 ||
+      this.pendingCloseAfterPlayback ||
+      this.watchdogClosingReason !== null
+    ) {
+      return;
+    }
+
+    this.partialDeferralUsedForHardTimeout = false;
+    this.noAnswerHardTimer = this.timers.setTimeout(() => {
+      this.noAnswerHardTimer = null;
+      this.handleNoAnswerHardExpiration();
+    }, this.noAnswerHardTimeoutMs);
+  }
+
+  private handleNoAnswerHardExpiration(): void {
+    if (
+      this.disposed ||
+      this.watchdogClosingReason !== null ||
+      this.pendingCloseAfterPlayback ||
+      this.state === 'CLOSING'
+    ) {
+      return;
+    }
+
+    const sincePartialMs =
+      this.lastNonNoisePartialTranscriptAt >= 0
+        ? this.now() - this.lastNonNoisePartialTranscriptAt
+        : Number.POSITIVE_INFINITY;
+    if (
+      !this.partialDeferralUsedForHardTimeout &&
+      sincePartialMs < PARTIAL_TRANSCRIPT_SETTLE_GRACE_MS
+    ) {
+      this.partialDeferralUsedForHardTimeout = true;
+      this.noAnswerHardTimer = this.timers.setTimeout(() => {
+        this.noAnswerHardTimer = null;
+        this.handleNoAnswerHardExpiration();
+      }, PARTIAL_TRANSCRIPT_SETTLE_GRACE_MS);
+      return;
+    }
+
+    if (this.state === 'AGENT_SPEAKING') {
+      this.pendingWatchdogTimeoutReason = 'inactivity_timeout';
+      return;
+    }
+
+    this.callbacks.onWatchdogLog?.(
+      `watchdog: TIMEOUT — no meaningful answer for ${Math.round(this.noAnswerHardTimeoutMs / 1000)}s — closing call`
+    );
+    this.beginWatchdogClosing('inactivity_timeout');
+  }
+
+  /**
+   * Safety escape timer so an unverified VAD burst or partial noise chunk can
+   * NEVER leave the state machine permanently stuck in `CALLER_SPEAKING`.
+   */
+  private armCallerSpeakingSafetyTimer(): void {
+    this.clearCallerSpeakingSafetyTimer();
+    if (this.disposed || this.state !== 'CALLER_SPEAKING') return;
+
+    this.callerSpeakingSafetyTimer = this.timers.setTimeout(() => {
+      this.callerSpeakingSafetyTimer = null;
+      if (!this.disposed && this.state === 'CALLER_SPEAKING') {
+        this.onNonMeaningfulSpeechEnded(false);
+      }
+    }, CALLER_SPEAKING_SAFETY_MS);
+  }
+
+  /**
+   * Safety fallback if Gemini fails to produce audio/turnComplete for a system
+   * reminder, inactivity warning, or off-topic redirect — guarantees timers resume.
+   */
+  private armSystemPromptFallbackTimer(): void {
+    this.clearSystemPromptFallbackTimer();
+    if (this.disposed || this.watchdogClosingReason !== null) return;
+
+    this.systemPromptFallbackTimer = this.timers.setTimeout(() => {
+      this.systemPromptFallbackTimer = null;
+      if (
+        this.disposed ||
+        this.watchdogClosingReason !== null ||
+        this.state === 'CALLER_SPEAKING' ||
+        this.state === 'CLOSING'
+      ) {
+        return;
+      }
+      this.lastCompletedTurnKind = this.currentTurnKind;
+      this.allowModelOutput = false;
+      this.onAgentPlaybackDone(this.responseId);
+    }, SYSTEM_PROMPT_RESPONSE_FALLBACK_MS);
   }
 
   private beginWatchdogClosing(
@@ -1587,6 +1977,10 @@ export class ConversationController {
 
     this.clearSilenceTimer();
     this.clearInactivityTimer();
+    this.clearZeroInteractionTimer();
+    this.clearNoAnswerHardTimer();
+    this.clearCallerSpeakingSafetyTimer();
+    this.clearSystemPromptFallbackTimer();
     this.clearClosingTimer();
     this.clearMaxDurationTimer();
     this.pendingWatchdogTimeoutReason = null;
@@ -1672,13 +2066,71 @@ export class ConversationController {
     }
   }
 
+  private clearZeroInteractionTimer(): void {
+    if (this.zeroInteractionTimer !== null) {
+      this.timers.clearTimeout(this.zeroInteractionTimer);
+      this.zeroInteractionTimer = null;
+    }
+  }
+
+  private clearNoAnswerHardTimer(): void {
+    if (this.noAnswerHardTimer !== null) {
+      this.timers.clearTimeout(this.noAnswerHardTimer);
+      this.noAnswerHardTimer = null;
+    }
+  }
+
+  private clearCallerSpeakingSafetyTimer(): void {
+    if (this.callerSpeakingSafetyTimer !== null) {
+      this.timers.clearTimeout(this.callerSpeakingSafetyTimer);
+      this.callerSpeakingSafetyTimer = null;
+    }
+  }
+
+  private clearSystemPromptFallbackTimer(): void {
+    if (this.systemPromptFallbackTimer !== null) {
+      this.timers.clearTimeout(this.systemPromptFallbackTimer);
+      this.systemPromptFallbackTimer = null;
+    }
+  }
+
+  private armAgentSpeakingNoAudioTimer(): void {
+    this.clearAgentSpeakingNoAudioTimer();
+    if (this.disposed || this.watchdogClosingReason !== null) return;
+
+    this.agentSpeakingNoAudioTimer = this.timers.setTimeout(() => {
+      this.agentSpeakingNoAudioTimer = null;
+      if (
+        !this.disposed &&
+        this.watchdogClosingReason === null &&
+        this.state === 'AGENT_SPEAKING' &&
+        !this.currentTurnHadAudio &&
+        this.waitingForPlaybackResponseId === null
+      ) {
+        this.abortSuppressedTurnToWaiting();
+      }
+    }, AGENT_SPEAKING_NO_AUDIO_SAFETY_MS);
+  }
+
+  private clearAgentSpeakingNoAudioTimer(): void {
+    if (this.agentSpeakingNoAudioTimer !== null) {
+      this.timers.clearTimeout(this.agentSpeakingNoAudioTimer);
+      this.agentSpeakingNoAudioTimer = null;
+    }
+  }
+
   private clearAllTimers(): void {
     this.clearSilenceTimer();
     this.clearClosingTimer();
     this.clearInactivityTimer();
+    this.clearZeroInteractionTimer();
+    this.clearNoAnswerHardTimer();
+    this.clearCallerSpeakingSafetyTimer();
+    this.clearSystemPromptFallbackTimer();
     this.clearMaxDurationTimer();
     this.clearWatchdogClosingFallbackTimer();
     this.clearPlaybackFallbackTimer();
+    this.clearAgentSpeakingNoAudioTimer();
   }
 
   getDebugSnapshot() {

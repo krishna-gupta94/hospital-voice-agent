@@ -2,7 +2,7 @@ import {
   INITIAL_COLLECTED_DETAILS,
   type CollectedDetails,
   type DoctorRecord,
-} from '../../shared/types';
+} from '../../shared/types.ts';
 import {
   formatPhoneDisplay,
   formatReadableCalendarDate,
@@ -12,8 +12,8 @@ import {
   mergeCollectedDetails,
   normalizePhoneDigits,
   parseAge,
-} from './detailExtractor';
-import type { IntakeFieldKey } from './conversationController';
+} from './detailExtractor.ts';
+import type { IntakeFieldKey } from './conversationController.ts';
 
 export type LockableField =
   | 'name'
@@ -280,6 +280,23 @@ const SPOKEN_DIGIT_WORDS: Record<string, string> = {
   nine: '9',
   nau: '9',
   no: '9',
+  // Devanagari spoken phone digits
+  'शून्य': '0',
+  'जीरो': '0',
+  'ज़ीरो': '0',
+  'सून्य': '0',
+  'एक': '1',
+  'दो': '2',
+  'तीन': '3',
+  'चार': '4',
+  'पांच': '5',
+  'पाँच': '5',
+  'छह': '6',
+  'छः': '6',
+  'छे': '6',
+  'सात': '7',
+  'आठ': '8',
+  'नौ': '9',
 };
 
 const SPOKEN_AGE_WORDS: Record<string, number> = {
@@ -609,10 +626,10 @@ export function extractSpokenPhoneDigits(raw: string): string {
     return directDigits;
   }
 
-  // Walk token-by-token combining raw digit runs and spoken digit words
+  // Walk token-by-token combining raw digit runs and spoken Latin/Devanagari digit words
   const tokens = scrubbed
     .toLowerCase()
-    .replace(/[^\da-z\s]/g, ' ')
+    .replace(/[^\p{L}\p{M}\d\s]/gu, ' ')
     .split(/\s+/)
     .filter(Boolean);
 
@@ -620,11 +637,11 @@ export function extractSpokenPhoneDigits(raw: string): string {
   let repeatNext = 1;
 
   for (const tok of tokens) {
-    if (tok === 'double') {
+    if (tok === 'double' || tok === 'डबल') {
       repeatNext = 2;
       continue;
     }
-    if (tok === 'triple') {
+    if (tok === 'triple' || tok === 'ट्रिपल') {
       repeatNext = 3;
       continue;
     }
@@ -970,6 +987,7 @@ export class CallCollectedState {
   private details: CollectedDetails;
   private readonly lockedFields = new Set<LockableField>();
   private pendingPhoneFragment = '';
+  private lastCallerInvalidPhoneDigits = '';
   private reconfirmationRequired = false;
   private pendingFieldChange: PendingFieldChange | null = null;
 
@@ -1021,6 +1039,10 @@ export class CallCollectedState {
 
   getPendingFieldChange(): PendingFieldChange | null {
     return this.pendingFieldChange ? { ...this.pendingFieldChange } : null;
+  }
+
+  getLastCallerInvalidPhoneDigits(): string {
+    return this.lastCallerInvalidPhoneDigits;
   }
 
   /**
@@ -1166,6 +1188,7 @@ export class CallCollectedState {
     if (this.details.phone && isValidPhone(this.details.phone)) {
       this.lockedFields.add('phone');
       this.pendingPhoneFragment = '';
+      this.lastCallerInvalidPhoneDigits = '';
     }
     if (this.details.service) this.lockedFields.add('service');
     if (this.details.doctor_name && options?.lockDoctor) {
@@ -1219,20 +1242,53 @@ export class CallCollectedState {
         text
       );
 
-    // 1. Intent (Latin + Devanagari including "पर्चा लगाना")
+    // 1. Intent (Latin + Devanagari including "पर्चा लगाना", reschedule, cancel, and checking existing appointments)
     //    Cancellation intent requires EXPLICIT cancellation phrasing — never triggered by booking details!
-    if (this.details.intent === 'unknown') {
+    const hasExplicitCancelCue =
+      /\b(?:cancel|cancellation|radd|hatana|hata\s+do)\b|(?:कैंसल|कैंसिल|कॅन्सल|कॅन्सिल|केंसिल|केंसल|कैंसेल|रद्द|हटा(?:नी|ना|दो|दीजिए))/iu.test(
+        text
+      );
+    const hasStrongRescheduleCue =
+      /\b(?:reschedule|re-schedule|postpone|prepone|shift\s+(?:my\s+|the\s+)?(?:appointment|booking|slot)|change\s+(?:my\s+|the\s+)?(?:existing\s+)?(?:appointment|booking)|(?:appointment|booking)\s+(?:badal|change|shift))\b|(?:रीशेड्यूल|रिशेड्यूल|रिसेड्यूल|रीशेडूल|रिशेडूल|रीशिड्यूल|रिशीड्यूल|री-शेड्यूल|पोस्टपोन|प्रीपोन|(?:अपॉइंटमेंट|अपाइंटमेंट|बुकिंग)\s+(?:बदल|चेंज|शिफ्ट|आगे\s+बढ़|आगे\s+खिसक)|(?:बदलना|बदलनी|चेंज\s+करन[ाी]|शिफ्ट\s+करन[ाी]).{0,24}(?:अपॉइंटमेंट|अपाइंटमेंट|बुकिंग))/iu.test(
+        text
+      );
+    const hasGeneralRescheduleCue =
+      hasStrongRescheduleCue ||
+      /\b(?:badal|badalna|badalni|shift|change\s+(?:my\s+)?(?:appointment|time|date))\b|(?:बदलना|बदलनी|बदल\s+दीजिए|चेंज\s+करन[ाी]|शिफ्ट\s+करन[ाी]|(?:टाइम|समय|तारीख|स्लॉट)\s+(?:बदल|चेंज|शिफ्ट))/iu.test(
+        text
+      );
+    const hasCheckExistingCue =
+      /\b(?:kitni\s+appointment|kaun\s*si\s+appointment|meri\s+(?:saari\s+|sari\s+)?appointments?|existing\s+appointments?|active\s+appointments?|my\s+appointments?|my\s+bookings?|check\s+(?:my\s+)?(?:appointment|booking)|view\s+(?:my\s+)?(?:appointment|booking))\b|(?:कितनी\s+(?:अपॉइंटमेंट|अपाइंटमेंट|बुकिंग)|मेर[ाी]\s+(?:सारी\s+|कौन\s*सी\s+|एक्टिव\s+|पुरानी\s+)?(?:अपॉइंटमेंट|अपाइंटमेंट|बुकिंग)|कौन[\s-]*कौन\s*सी\s+(?:अपॉइंटमेंट|अपाइंटमेंट)|एक्टिव\s+(?:अपॉइंटमेंट|अपाइंटमेंट|बुकिंग)|चल\s+रही\s+(?:अपॉइंटमेंट|अपाइंटमेंट|बुकिंग)|(?:अपॉइंटमेंट|अपाइंटमेंट|बुकिंग)\s+(?:चेक|देख|दिखा|स्टेटस|डिटेल|लिस्ट|बताओ|बताइए))/iu.test(
+        text
+      );
+    const hasExplicitNewBookingCue =
+      /\b(?:new\s+appointment|naya\s+appointment|nayi\s+appointment|book\s+(?:a\s+)?new|ek\s+aur\s+appointment|another\s+appointment)\b|(?:नया\s+अपॉइंटमेंट|नई\s+अपॉइंटमेंट|नया\s+पर्चा|एक\s+और\s+अपॉइंटमेंट)/iu.test(
+        text
+      );
+    const hasAnyNewBookingIntakeProgress = Boolean(
+      this.details.age ||
+        this.details.service ||
+        this.details.doctor_name ||
+        this.details.date ||
+        this.details.time
+    );
+
+    if (hasExplicitCancelCue) {
+      this.details.intent = 'cancel';
+    } else if (
+      hasStrongRescheduleCue ||
+      (hasGeneralRescheduleCue &&
+        (this.details.intent === 'unknown' ||
+          this.details.intent === 'inquiry' ||
+          (this.details.intent === 'booking' && !hasAnyNewBookingIntakeProgress)))
+    ) {
+      this.details.intent = 'reschedule';
+    } else if (hasExplicitNewBookingCue) {
+      this.details.intent = 'booking';
+    } else if (hasCheckExistingCue && !hasAnyNewBookingIntakeProgress) {
+      this.details.intent = 'inquiry';
+    } else if (this.details.intent === 'unknown') {
       if (
-        /\b(?:reschedule|badal|badalna|shift|change\s+(?:my\s+)?appointment)\b|(?:रीशेड्यूल|बदलना)/iu.test(
-          text
-        )
-      ) {
-        this.details.intent = 'reschedule';
-      } else if (
-        /\b(?:cancel|cancellation|radd)\b|(?:कैंसल|कॅन्सल|रद्द)/iu.test(text)
-      ) {
-        this.details.intent = 'cancel';
-      } else if (
         /\b(?:book|booking|appointment|slot|milna|dikha|ilaaj|ilaj|parcha|parchi)\b|(?:पर्चा|पर्ची|लगाना|लगवाना|अपॉइंटमेंट|अपाइंटमेंट|बुक|दिखाना|इलाज)/iu.test(
           text
         )
@@ -1322,6 +1378,7 @@ export class CallCollectedState {
         this.details.phone = formatted;
         lockIfAllowed('phone');
         this.pendingPhoneFragment = '';
+        this.lastCallerInvalidPhoneDigits = '';
         newlyCaptured.push('phone');
         if (changedAfterLock && shouldLock) {
           volunteeredChanges.push({
@@ -1334,20 +1391,30 @@ export class CallCollectedState {
         shouldLock &&
         currentField === 'phone' &&
         chunkDigits.length >= 2 &&
-        chunkDigits.length < 10
+        chunkDigits.length !== 10
       ) {
-        const combined = normalizePhoneDigits(
-          `${this.pendingPhoneFragment}${chunkDigits}`
-        );
-        if (combined.length === 10) {
-          this.details.phone = formatPhoneDisplay(combined);
-          this.lockedFields.add('phone');
-          this.pendingPhoneFragment = '';
-          newlyCaptured.push('phone');
-        } else if (combined.length < 10) {
-          this.pendingPhoneFragment = combined;
+        if (chunkDigits.length >= 6 && chunkDigits.length <= 12) {
+          this.lastCallerInvalidPhoneDigits = chunkDigits;
+        }
+        if (chunkDigits.length < 10) {
+          const combined = normalizePhoneDigits(
+            `${this.pendingPhoneFragment}${chunkDigits}`
+          );
+          if (combined.length === 10) {
+            this.details.phone = formatPhoneDisplay(combined);
+            this.lockedFields.add('phone');
+            this.pendingPhoneFragment = '';
+            this.lastCallerInvalidPhoneDigits = '';
+            newlyCaptured.push('phone');
+          } else if (combined.length < 10) {
+            this.pendingPhoneFragment = combined;
+          } else {
+            // Exceeded 10 digits across chunks (e.g. caller gave 9 digits earlier and is now
+            // starting fresh with the first half of their 10-digit number): start a fresh fragment
+            // with `chunkDigits` instead of dropping it!
+            this.pendingPhoneFragment = chunkDigits;
+          }
         } else {
-          // Exceeded 10 digits across chunks — reset fragment so caller re-confirms exact 10 digits
           this.pendingPhoneFragment = '';
         }
       }
@@ -1377,16 +1444,21 @@ export class CallCollectedState {
       }
     }
 
-    // 6. Service / Problem (NEVER mistake phone/summary confirmations like "Haan, bilkul sahi hai" for a health concern!)
+    // 6. Service / Problem (NEVER mistake confirmations or line check-ins like "हेलो हेलो क्या हुआ?" for a health concern!)
     const isConfirmationOrAck =
       /^(?:(?:ji|haan|han|ha|yes|yeah|yep|ok|okay|bilkul|ekdum|sahi|correct|right|theek|thik|accha|achha|confirm|kar\s+dijiye|kar\s+do|hai|hain|saari|sari|details|sabhi|जी|हाँ|हां|बिल्कुल|सही|ठीक|है|हैं|कन्फर्म)[,.\s!?।]*)+$/iu.test(
+        text
+      );
+    const isLineCheckOrMetaQuestion =
+      /\b(?:hello|helo|hlo|hallo|are\s+you\s+there|can\s+you\s+hear|what\s+happened|call\s+cut|dropped|disconnected|repeat\s+please|speak\s+in\s+hindi)\b|(?:हेलो|हैलो|हलो|क्या\s+हुआ|कॉल\s+कट|आवाज\s+आ\s+रही|आवाज़\s+आ\s+रही|सुन\s+रहे|सुन\s+पा\s+रहे|रुक\s+क्यों|अटक\s+गए|बोल\s+नहीं\s+रहे|दोबारा\s+बोलिए|फिर\s+से\s+बताइए|हिंदी\s+में\s+बताइए)/iu.test(
         text
       );
     const hasSymptomCue = SYMPTOM_OR_SERVICE_CUE.test(text);
     const isLikelyServiceAnswer =
       !isConfirmationOrAck &&
       (hasSymptomCue ||
-        (currentField === 'service' &&
+        (!isLineCheckOrMetaQuestion &&
+          currentField === 'service' &&
           text.split(/\s+/).length >= 2 &&
           !isValidPhone(extractSpokenPhoneDigits(text))));
 

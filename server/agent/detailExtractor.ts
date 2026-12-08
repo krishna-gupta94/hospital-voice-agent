@@ -1,11 +1,28 @@
-import type { CollectedDetails } from '../../shared/types';
+import type { CollectedDetails } from '../../shared/types.ts';
+
+const DEVANAGARI_DIGIT_MAP: Record<string, string> = {
+  '०': '0',
+  '१': '1',
+  '२': '2',
+  '३': '3',
+  '४': '4',
+  '५': '5',
+  '६': '6',
+  '७': '7',
+  '८': '8',
+  '९': '9',
+};
 
 /**
- * Strips non-digit characters and removes common Indian leading country/trunk
- * prefixes (+91 or leading 0) when more than 10 digits are present.
+ * Converts Devanagari digits, strips non-digit characters, and removes common
+ * Indian leading country/trunk prefixes (+91 or leading 0) when >10 digits.
  */
 export function normalizePhoneDigits(raw: string): string {
-  const digits = String(raw || '').replace(/\D/g, '');
+  const ascii = String(raw || '').replace(
+    /[०-९]/g,
+    (ch) => DEVANAGARI_DIGIT_MAP[ch] ?? ch
+  );
+  const digits = ascii.replace(/\D/g, '');
   if (digits.length === 12 && digits.startsWith('91')) {
     return digits.slice(2);
   }

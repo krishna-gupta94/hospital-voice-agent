@@ -1,4 +1,4 @@
-import type { FollowupCallTask } from '../../../shared/types';
+import type { FollowupCallTask } from '../../../shared/types.ts';
 
 export interface OutboundCallDispatchResult {
   mode: 'phase1_browser_test' | 'phase2_telephony';

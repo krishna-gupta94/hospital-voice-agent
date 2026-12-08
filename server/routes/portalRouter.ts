@@ -1,15 +1,15 @@
 import { Router } from 'express';
-import type { BookingStatus } from '../../shared/types';
+import type { BookingStatus } from '../../shared/types.ts';
 import type {
   ClinicDataStore,
   UpdateHospitalSettingsInput,
-} from '../db/clinicRepository';
-import { requireMongoMiddleware } from '../db/mongooseConnection';
-import type { OutboundCallBridge } from '../integrations/telephony/outboundBridge';
-import type { RealtimeSyncHub } from '../realtime/syncHub';
-import { computeCallCostSummary } from '../agent/geminiCostTracker';
-import { formatLocalDateIso } from '../storage/slotUtils';
-import type { PortalAuthService } from './portalAuth';
+} from '../db/clinicRepository.ts';
+import { requireMongoMiddleware } from '../db/mongooseConnection.ts';
+import type { OutboundCallBridge } from '../integrations/telephony/outboundBridge.ts';
+import type { RealtimeSyncHub } from '../realtime/syncHub.ts';
+import { computeCallCostSummary } from '../agent/geminiCostTracker.ts';
+import { formatLocalDateIso } from '../storage/slotUtils.ts';
+import type { PortalAuthService } from './portalAuth.ts';
 
 const ALLOWED_PORTAL_STATUSES: ReadonlySet<BookingStatus> = new Set([
   'booked',

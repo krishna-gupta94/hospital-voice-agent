@@ -1,14 +1,14 @@
-import type { BookingRecord, CollectedDetails } from '../../shared/types';
-import type { IntakeFieldKey } from './conversationController';
-import type { LockableField } from './collectedState';
-import { resolveDateFromSpeech } from './collectedState';
-import { normalizePhoneDigits } from './detailExtractor';
+import type { BookingRecord, CollectedDetails } from '../../shared/types.ts';
+import type { IntakeFieldKey } from './conversationController.ts';
+import type { LockableField } from './collectedState.ts';
+import { resolveDateFromSpeech } from './collectedState.ts';
+import { normalizePhoneDigits } from './detailExtractor.ts';
 import {
   detectAskedFieldInAgentText,
   isConfirmationSummaryRequest,
   sanitizeAgentUtterance,
-} from './replyCompleteness';
-import type { ToolExecutionResult } from './tools';
+} from './replyCompleteness.ts';
+import type { ToolExecutionResult } from './tools.ts';
 
 export const CLARIFICATION_LINE =
   'Sorry, sunai nahi diya — ek baar phir batayenge?';
@@ -58,6 +58,8 @@ export interface OutboundSpeechGuardInput {
   text: string;
   details: CollectedDetails;
   savedBooking?: BookingRecord | null;
+  /** Existing bookings returned by `find_booking` in this call (allowed for readback). */
+  foundBookings?: readonly BookingRecord[];
   currentStep: IntakeFieldKey;
   stepQuestionsEmitted: ReadonlySet<IntakeFieldKey>;
   lockedFields: ReadonlySet<LockableField>;
@@ -65,6 +67,10 @@ export interface OutboundSpeechGuardInput {
   pendingChangeField?: LockableField | null;
   hospitalCallbackNumber?: string;
   isSlotConflictTurn?: boolean;
+  /** True while validating incremental streaming outputTranscription chunks (before turnComplete). */
+  isStreaming?: boolean;
+  /** Raw 6-12 digit invalid phone sequence the caller just spoke (e.g. accidental 9 digits). */
+  lastCallerInvalidPhoneDigits?: string;
   now?: Date;
 }
 
@@ -235,6 +241,22 @@ const READBACK_CONTEXT_CUE =
   /\b(?:aapka|aapki|aapke|your|confirm|book(?:ed|ing)?|reschedul(?:e|ed)|slot|appointment|tareekh|tarikh|date|time|samay|details|sahi\s+hai|correct)\b|(?:आपका|आपकी|कन्फर्म|बुकिंग|अपॉइंटमेंट|तारीख|समय|सही\s+है)/iu;
 
 /**
+ * Matches explicit availability / unavailability / slot-offer statements
+ * (e.g. "Dr. Vikram Patel 8 December shaam 7:00 baje available nahi hain",
+ * "Kal subah 10 baje aur 11 baje available hai, kaunsa time theek rahega?")
+ * so schedule explanations and conflict notices are NEVER killed as invented readbacks.
+ */
+const AVAILABILITY_OR_CONFLICT_STATEMENT_CUE =
+  /\b(?:available\s+nahi|nahi\s+available|not\s+available|unavailable|already\s+booked|booked\s+hai|slot\s+nahi|slots?\s+available|available\s+(?:hai|hain)|free\s+(?:hai|hain)|mil\s+(?:jayenge|sakte|jaayenge)|baithte\s+hain|baithti\s+hain|doosra\s+(?:samay|time|slot|din|tareekh)|koi\s+aur\s+(?:samay|time|slot|din|tareekh)|kaunsa\s+(?:time|slot))\b|(?:अवेलेबल\s+नहीं|उपलब्ध\s+नहीं|स्लॉट\s+अवेलेबल\s+नहीं|बुक\s+है|अवेलेबल\s+है|उपलब्ध\s+हैं|मिल\s+जाएंगे|बैठते\s+हैं|दूसरा\s+(?:समय|स्लॉट|दिन)|कोई\s+और\s+(?:समय|स्लॉट|तारीख))/iu;
+
+/**
+ * Matches explicit phone-length validation messages (e.g. caller accidentally spoke
+ * 9 digits and agent says "आपने 9 डिजिट का नंबर बताया है, कृपया 10 डिजिट का मोबाइल नंबर फिर से बताइए").
+ */
+const PHONE_DIGIT_COUNT_VALIDATION_CUE =
+  /(?:\b(?:7|8|9|11|12)\s*(?:digit|digits|ank|number)\b|(?:सात|आठ|नौ|ग्यारह|बारह|7|8|9|11|12)\s*(?:डिजिट|अंक|अंकों)|(?:कम|ज़्यादा|ज्यादा|पूरा\s+नहीं|अधूरा|सही\s+नहीं|गलत)\s*(?:डिजिट|अंक|नंबर)?|(?:sirf|keval|only)\s*(?:7|8|9|11|12)|(?:सिर्फ|केवल)\s*(?:सात|आठ|नौ|7|8|9)|(?:10|दस)\s*(?:digit|digits|डिजिट|अंक|अंकों)\s*(?:का\s*)?(?:नहीं|होना\s+चाहिए|चाहिए|पूरा))/iu;
+
+/**
  * Counts how many distinct booking fields are echoed inside an agent utterance
  * (used to detect a full multi-field confirmation recap when only a single-field
  * re-confirmation is permitted).
@@ -302,14 +324,52 @@ export function validateOutboundSpeech(
     ? normalizeTimeCanonical(expectedTimeRaw)
     : '';
 
+  const isExistingBookingFlow =
+    input.details.intent === 'reschedule' ||
+    input.details.intent === 'cancel' ||
+    input.details.intent === 'inquiry' ||
+    input.details.intent === 'followup';
+
+  const foundList = input.foundBookings ?? [];
+  const allowedPhones = new Set<string>();
+  const allowedDates = new Set<string>();
+  const allowedTimes = new Set<string>();
+
+  if (expectedPhone) allowedPhones.add(expectedPhone);
+  if (expectedDate) allowedDates.add(expectedDate);
+  if (expectedTime) allowedTimes.add(expectedTime);
+
+  // Only allow reading back dates/times/phones from `foundBookings` when checking,
+  // rescheduling, or cancelling existing appointments (NEVER bleed old bookings into a NEW booking!)
+  if (isExistingBookingFlow) {
+    for (const b of foundList) {
+      const bp = normalizePhoneDigits(b.phone || '');
+      if (bp) allowedPhones.add(bp);
+      if (b.appointment_date?.trim()) allowedDates.add(b.appointment_date.trim());
+      if (b.appointment_time?.trim()) {
+        allowedTimes.add(normalizeTimeCanonical(b.appointment_time.trim()));
+      }
+    }
+  }
+
   // ── RULE 2: NO INVENTED / MISMATCHED READBACK (Phone, Date, Time) ──
   // 2a. Phone digit sequences
+  const isPhoneValidationReply =
+    input.currentStep === 'phone' && PHONE_DIGIT_COUNT_VALIDATION_CUE.test(text);
+  const callerInvalidPhone = (input.lastCallerInvalidPhoneDigits || '').replace(
+    /\D/g,
+    ''
+  );
+  if (isPhoneValidationReply && callerInvalidPhone.length >= 6) {
+    allowedPhones.add(callerInvalidPhone);
+  }
+
   const spokenPhoneSeqs = extractPhoneDigitSequences(
     text,
     input.hospitalCallbackNumber
   );
   if (spokenPhoneSeqs.length > 0) {
-    if (!expectedPhone) {
+    if (allowedPhones.size === 0) {
       const replacement = input.stepQuestionsEmitted.has('phone')
         ? CLARIFICATION_LINE
         : PLAIN_STEP_QUESTION.phone;
@@ -321,24 +381,53 @@ export function validateOutboundSpeech(
         detail: `Spoke digits [${spokenPhoneSeqs.join(', ')}] while collectedState.phone is empty`,
       };
     }
-    const mismatch = spokenPhoneSeqs.find(
-      (seq) => normalizePhoneDigits(seq) !== expectedPhone
-    );
+
+    const asciiTrimmed = toAsciiDigits(text).trim();
+    const endsWithDigitToken = /\d\s*[.,\-]*$/.test(asciiTrimmed);
+    const mismatch = spokenPhoneSeqs.find((seq, idx) => {
+      const normSeq = normalizePhoneDigits(seq);
+      if (allowedPhones.has(normSeq) || allowedPhones.has(seq)) {
+        return false;
+      }
+      // While streaming incremental chunks (e.g. "आपका मोबाइल नंबर 941046" on the way
+      // to "9410460640"), NEVER kill a valid leading prefix of a captured 10-digit number!
+      const isTrailingStreamingPrefix =
+        Boolean(input.isStreaming) &&
+        idx === spokenPhoneSeqs.length - 1 &&
+        endsWithDigitToken &&
+        seq.length < 10;
+      if (isTrailingStreamingPrefix) {
+        const strippedSeq = seq.replace(/^(?:91|0)/, '');
+        for (const allowed of allowedPhones) {
+          if (
+            allowed.startsWith(seq) ||
+            (strippedSeq.length >= 4 && allowed.startsWith(strippedSeq))
+          ) {
+            return false;
+          }
+        }
+      }
+      return true;
+    });
     if (mismatch) {
       return {
         allowed: false,
         reason: 'mismatched_phone_readback',
         askedStep,
-        detail: `Spoke phone "${mismatch}" instead of captured "${expectedPhone}"`,
+        detail: `Spoke phone "${mismatch}" instead of captured "${expectedPhone || Array.from(allowedPhones).join('/')}"`,
       };
     }
   }
 
-  // 2b. Date readback validation (skip during explicit slot-conflict alternatives)
-  if (!input.isSlotConflictTurn) {
+  const isAvailabilityOrConflictExplanation =
+    Boolean(input.isSlotConflictTurn) ||
+    AVAILABILITY_OR_CONFLICT_STATEMENT_CUE.test(text);
+
+  // 2b. Date readback validation (skip during slot-conflict or availability explanations)
+  if (!isAvailabilityOrConflictExplanation) {
     const mentionedDate = resolveDateFromSpeech(text, now);
     if (mentionedDate && READBACK_CONTEXT_CUE.test(text)) {
-      if (!expectedDate) {
+      if (allowedDates.size === 0) {
         const replacement = input.stepQuestionsEmitted.has(input.currentStep)
           ? CLARIFICATION_LINE
           : PLAIN_STEP_QUESTION[input.currentStep];
@@ -350,22 +439,22 @@ export function validateOutboundSpeech(
           detail: `Spoke date "${mentionedDate}" while collectedState.date is empty`,
         };
       }
-      if (mentionedDate !== expectedDate) {
+      if (!allowedDates.has(mentionedDate)) {
         return {
           allowed: false,
           reason: 'mismatched_date_readback',
           askedStep,
-          detail: `Spoke date "${mentionedDate}" instead of captured "${expectedDate}"`,
+          detail: `Spoke date "${mentionedDate}" instead of captured "${expectedDate || Array.from(allowedDates).join('/')}"`,
         };
       }
     }
   }
 
   // 2c. Time readback validation (schedule ranges like "10:00 AM - 6:00 PM" are already stripped)
-  if (!input.isSlotConflictTurn) {
+  if (!isAvailabilityOrConflictExplanation) {
     const mentionedTimes = extractMentionedAppointmentTimes(text);
     if (mentionedTimes.length > 0 && READBACK_CONTEXT_CUE.test(text)) {
-      if (!expectedTime) {
+      if (allowedTimes.size === 0) {
         const replacement = input.stepQuestionsEmitted.has(input.currentStep)
           ? CLARIFICATION_LINE
           : PLAIN_STEP_QUESTION[input.currentStep];
@@ -377,21 +466,37 @@ export function validateOutboundSpeech(
           detail: `Spoke time [${mentionedTimes.join(', ')}] while collectedState.time is empty`,
         };
       }
-      const mismatchTime = mentionedTimes.find((t) => t !== expectedTime);
+      const mismatchTime = mentionedTimes.find((t) => !allowedTimes.has(t));
       if (mismatchTime) {
         return {
           allowed: false,
           reason: 'mismatched_time_readback',
           askedStep,
-          detail: `Spoke time "${mismatchTime}" instead of captured "${expectedTime}"`,
+          detail: `Spoke time "${mismatchTime}" instead of captured "${expectedTime || Array.from(allowedTimes).join('/')}"`,
         };
       }
     }
   }
 
+  // Existing-appointment flows (reschedule, cancel, check/inquiry, no-show followup) do NOT
+  // follow the 8-step NEW booking intake order (name -> age -> phone -> service -> doctor -> date -> time -> confirm).
+  // Allow asking phone/name directly, listing all found appointments, and asking new date/time freely!
+  if (isExistingBookingFlow) {
+    return { allowed: true, askedStep };
+  }
+
+  // During a slot conflict / unavailable-slot resolution turn, the agent MUST be allowed
+  // to ask the caller for an alternative date or time even if date/time were previously locked.
+  const isResolvingSlotConflictDateOrTime =
+    Boolean(input.isSlotConflictTurn) &&
+    (askedStep === 'date' || askedStep === 'time');
+
   const pendingStep = mapLockableFieldToIntakeStep(input.pendingChangeField);
 
   // ── RULE 3: CONFIRMATION ONCE, THEN LOCKED + SINGLE-FIELD CHANGE FLOW ──
+  if (isResolvingSlotConflictDateOrTime) {
+    return { allowed: true, askedStep };
+  }
   if (input.pendingChangeField && pendingStep) {
     // During a caller-volunteered single-field change, NEVER ask a different locked field
     // and NEVER recite a full multi-field confirmation recap (re-confirm ONLY that one field!).
@@ -475,10 +580,13 @@ export function validateOutboundSpeech(
   }
 
   // ── RULE 1: EACH QUESTION EXACTLY ONCE (Step Lock) ──
+  // Allow an explicit digit-count validation reply on the phone step (e.g. caller spoke
+  // 9 digits and agent politely asks for the full 10-digit number).
   if (
     askedStep &&
     askedStep !== 'greeting' &&
     askedStep !== pendingStep &&
+    !(askedStep === 'phone' && isPhoneValidationReply) &&
     input.stepQuestionsEmitted.has(askedStep)
   ) {
     return {

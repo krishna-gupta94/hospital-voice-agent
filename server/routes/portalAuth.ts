@@ -1,11 +1,11 @@
 import crypto from 'node:crypto';
 import { Router, type NextFunction, type Request, type Response } from 'express';
-import { loadConfig } from '../config/env';
-import { PortalAuthModel } from '../db/models';
+import { loadConfig } from '../config/env.ts';
+import { PortalAuthModel } from '../db/models.ts';
 import {
   isMongoConnected,
   requireMongoMiddleware,
-} from '../db/mongooseConnection';
+} from '../db/mongooseConnection.ts';
 
 const AUTH_DOC_KEY = 'portal_admin_passcode';
 const TOKEN_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours

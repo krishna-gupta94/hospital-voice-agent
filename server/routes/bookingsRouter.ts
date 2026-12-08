@@ -1,13 +1,13 @@
 import { Router } from 'express';
-import type { BookingStatus } from '../../shared/types';
-import type { AppConfig } from '../config/env';
-import type { ClinicDataStore } from '../db/clinicRepository';
+import type { BookingStatus } from '../../shared/types.ts';
+import type { AppConfig } from '../config/env.ts';
+import type { ClinicDataStore } from '../db/clinicRepository.ts';
 import {
   connectToMongoDB,
   getMongoError,
   isMongoConnected,
   requireMongoMiddleware,
-} from '../db/mongooseConnection';
+} from '../db/mongooseConnection.ts';
 
 const VALID_STATUSES: ReadonlySet<string> = new Set<BookingStatus>([
   'booked',

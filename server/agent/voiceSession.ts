@@ -1,15 +1,10 @@
 import crypto from 'node:crypto';
-import {
-  ActivityHandling,
-  EndSensitivity,
-  InteractionStatus,
-  Modality,
-  StartSensitivity,
-  type LiveServerMessage,
-  type Session,
+import type {
+  LiveConnectParameters,
+  LiveServerMessage,
+  Session,
 } from '@google/genai';
 import {
-  INITIAL_COLLECTED_DETAILS,
   type ActiveCallSnapshot,
   type BookingRecord,
   type CallEndReason,
@@ -19,40 +14,38 @@ import {
   type FollowupCallTask,
   type HospitalSettings,
   type TranscriptEntry,
-} from '../../shared/types';
-import type { AppConfig } from '../config/env';
-import type { ClinicDataStore } from '../db/clinicRepository';
-import { CachedClinicDataStore } from '../db/clinicCache';
-import type { BookingSyncHook } from '../integrations/sync/syncHook';
-import type { AudioTransport } from '../integrations/telephony/transport';
-import type { RealtimeSyncHub } from '../realtime/syncHub';
-import { getLiveAiClient } from './geminiLiveClient';
+} from '../../shared/types.ts';
+import type { AppConfig } from '../config/env.ts';
+import type { ClinicDataStore } from '../db/clinicRepository.ts';
+import type { BookingSyncHook } from '../integrations/sync/syncHook.ts';
+import type { AudioTransport } from '../integrations/telephony/transport.ts';
+import type { RealtimeSyncHub } from '../realtime/syncHub.ts';
+import { getLiveAiClient } from './geminiLiveClient.ts';
 import {
   buildFollowupSystemInstruction,
+  buildHospitalGreeting,
   buildSystemInstruction,
   getSpokenHospitalName,
-} from './systemPrompt';
-import { buildAgentFunctionDeclarations, executeAgentTool } from './tools';
+} from './systemPrompt.ts';
+import { buildAgentFunctionDeclarations, executeAgentTool } from './tools.ts';
 import {
   ConversationController,
+  NO_ANSWER_HARD_TIMEOUT_MS,
   type IntakeFieldKey,
   type OffTopicRedirectAction,
   type SilenceAction,
   type WatchdogTimeoutAction,
-} from './conversationController';
-import { classifyCallerUtterance } from './inactivityWatchdog';
+} from './conversationController.ts';
+import { hasNonNoiseSpeechContent } from './inactivityWatchdog.ts';
 import {
   computeCallCostSummary,
   SessionUsageTracker,
-} from './geminiCostTracker';
+} from './geminiCostTracker.ts';
+import { SessionLatencyTracker } from './latencyTracker.ts';
 import {
-  resolveGeminiThinkingConfig,
-  type ResolvedGeminiThinkingConfig,
-} from './thinkingConfig';
-import { SessionLatencyTracker } from './latencyTracker';
-import { CallCollectedState } from './collectedState';
-import { SessionContextManager } from './contextManager';
-import { LiveSessionHandover } from './sessionHandover';
+  buildConfirmationSummary,
+  CallCollectedState,
+} from './collectedState.ts';
 import {
   deduplicateReplySentences,
   evaluateReplyCompleteness,
@@ -60,60 +53,86 @@ import {
   isRepeatedGreetingUtterance,
   isUnexpectedCancellationReply,
   sanitizeAgentUtterance,
-} from './replyCompleteness';
+} from './replyCompleteness.ts';
 import {
   CLARIFICATION_LINE,
   PLAIN_STEP_QUESTION,
   SILENCE_BRIDGE_DELAY_MS,
   SILENCE_BRIDGE_LINE,
-  SessionToolCache,
   validateOutboundSpeech,
-} from './outboundSpeechGuard';
+} from './outboundSpeechGuard.ts';
+import {
+  AGENT_POST_PLAYBACK_ECHO_GUARD_MS,
+  buildLiveConnectConfig,
+  type CallerLanguagePreference,
+  CallerPauseTracker,
+  computePcm16Base64Rms,
+  DEFAULT_VOICE_MODEL,
+  DEFAULT_VOICE_NAME,
+  detectCallerLanguage,
+  FullConversationHistory,
+  HINDI_PATIENT_SILENCE_DURATION_MS,
+  isCallerRepeatOrLanguageRequest,
+  isHindiOpeningGreetingRepeat,
+  isIncompleteHindiAgentReply,
+  joinTranscriptionChunk,
+  VOICE_AUDIO_RMS_THRESHOLD,
+} from './voiceSessionConfig.ts';
+
+export { computePcm16Base64Rms, VOICE_AUDIO_RMS_THRESHOLD };
+
+export type LiveConnectFn = (params: LiveConnectParameters) => Promise<Session>;
+
+export interface VoiceAgentSessionOptions {
+  transport: AudioTransport;
+  repo: ClinicDataStore;
+  syncHook: BookingSyncHook;
+  syncHub: RealtimeSyncHub;
+  config: AppConfig;
+  settings: HospitalSettings;
+  mode?: CallMode;
+  followupTask?: FollowupCallTask | null;
+  followupAppointment?: BookingRecord | null;
+  /** Optional injectable Live connect function for deterministic tests. */
+  liveConnectFn?: LiveConnectFn;
+}
+
+const CALLER_UTTERANCE_SETTLE_MS = 900;
+const MAX_RECOVERY_ATTEMPTS_PER_TURN = 2;
+const VOICE_AUDIO_NOTIFY_THROTTLE_MS = 250;
+const TURN_STALL_NUDGE_MS = 9_500;
+const POST_BRIDGE_STALL_NUDGE_MS = 4_500;
+const MAX_RESUMPTION_RECONNECTS = 3;
+const PENDING_RECOVERY_FLUSH_MS = 1_200;
+const INTERRUPTED_RECOVERY_GRACE_MS = 260;
+const MODEL_REPLY_START_ECHO_GUARD_MS = 1_400;
 
 const FIELD_DESCRIPTIONS: Record<IntakeFieldKey, string> = {
   greeting: 'how you can assist them today',
   name: "the patient's full name",
   age: "the patient's age",
-  phone: 'their 10-digit phone number',
-  service: 'which service or health concern they need an appointment for',
+  phone: 'their 10-digit mobile number',
+  service: 'which health concern or service they need an appointment for',
   doctor: 'which matched doctor they want to book with',
   date: 'their preferred appointment date',
   time: 'their preferred appointment time',
   confirm: 'whether the full appointment summary is correct',
 };
 
-const CALLER_UTTERANCE_SETTLE_MS = 250;
-const TOOL_BRIDGING_LINE_DELAY_MS = SILENCE_BRIDGE_DELAY_MS;
-const CALLER_BRIDGING_LINE_DELAY_MS = SILENCE_BRIDGE_DELAY_MS;
-const TURN_STALL_NUDGE_MS = 10_000;
-const POST_BRIDGE_STALL_NUDGE_MS = 4_500;
-const MAX_RECOVERY_ATTEMPTS_PER_TURN = 2;
-const LIVE_COMPRESSION_TRIGGER_TOKENS = '2600';
-const LIVE_COMPRESSION_TARGET_TOKENS = '1300';
-const MAX_BUFFERED_AUDIO_DURING_COMPACTION = 60;
-export const VOICE_AUDIO_RMS_THRESHOLD = 0.018;
-const VOICE_AUDIO_NOTIFY_THROTTLE_MS = 250;
-const VOICE_AUDIO_IDLE_MS = 2000;
-
 /**
- * Computes normalized RMS energy [0..1] for a base64-encoded 16-bit signed
- * little-endian PCM chunk. Used to detect genuine caller voice activity on
- * incoming audio frames so the inactivity watchdog always resets while the
- * caller is speaking, even before ASR transcription arrives.
+ * Fresh voice session layer built for `gemini-3.8-live`.
+ *
+ * Design principles:
+ * - Single Live API session from start to finish with FULL conversation history
+ *   (zero compaction, zero history trimming, zero prompt compression, zero thinkingConfig).
+ * - Native `sessionResumption` handle tracking so 15+ min calls seamlessly survive
+ *   Live API connection lifetime limits without losing context or repeating the greeting.
+ * - Patient Hindi VAD (`END_SENSITIVITY_LOW`, 1150ms silence duration) + noise-safe
+ *   sustained-speech barge-in so breathing pauses never cut off the caller and
+ *   background noise never pauses agent playback.
+ * - Fresh live tool execution on every lookup (zero stale tool-result caching).
+ * - All untouched server-side state machine & safety guards wired end-to-end.
  */
-export function computePcm16Base64Rms(base64Pcm16: string): number {
-  if (!base64Pcm16) return 0;
-  const buf = Buffer.from(base64Pcm16, 'base64');
-  const sampleCount = Math.floor(buf.length / 2);
-  if (sampleCount === 0) return 0;
-  let sumSq = 0;
-  for (let i = 0; i < sampleCount; i++) {
-    const sample = buf.readInt16LE(i * 2) / 32768;
-    sumSq += sample * sample;
-  }
-  return Math.sqrt(sumSq / sampleCount);
-}
-
 export class VoiceAgentSession {
   readonly sessionId = `CALL-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
 
@@ -122,2309 +141,1776 @@ export class VoiceAgentSession {
   private readonly syncHook: BookingSyncHook;
   private readonly syncHub: RealtimeSyncHub;
   private readonly config: AppConfig;
-  private readonly settings: HospitalSettings;
   private readonly mode: CallMode;
   private readonly followupTask: FollowupCallTask | null;
   private readonly followupAppointment: BookingRecord | null;
+  private readonly liveConnectFn: LiveConnectFn | null;
+
   private readonly controller: ConversationController;
   private readonly startedAt = new Date().toISOString();
   private readonly startedAtMs = Date.now();
   private readonly usageTracker = new SessionUsageTracker();
   private readonly latency: SessionLatencyTracker;
-  private readonly thinkingSetting: ResolvedGeminiThinkingConfig;
-
-  private readonly sessionHandover = new LiveSessionHandover<Session>({
-    maxBufferedFrames: MAX_BUFFERED_AUDIO_DURING_COMPACTION,
-  });
-  private activeDoctors: DoctorRecord[] = [];
-  private transcript: TranscriptEntry[] = [];
   private readonly collectedState: CallCollectedState;
-  private readonly contextManager = new SessionContextManager({
-    maxRecentVerbatimTurns: 3,
-    periodicCompactInterval: 5,
-  });
+  private readonly fullHistory = new FullConversationHistory();
+  private readonly pauseTracker = new CallerPauseTracker();
 
-  private compressionEnabled = true;
-  private hasReceivedAnyModelAudio = false;
-  private completedCallerTurns = 0;
+  private settings: HospitalSettings;
+  private activeDoctors: DoctorRecord[] = [];
+  private liveSession: Session | null = null;
+  private liveSessionCount = 0;
+  private resumptionHandle: string | null = null;
+  private resumptionReconnectCount = 0;
+  private isResuming = false;
+
+  private transcript: TranscriptEntry[] = [];
+  private savedBooking: BookingRecord | null = null;
+  private foundBookings: BookingRecord[] = [];
+  private isSlotConflictTurn = false;
+  private slotConflictActive = false;
+  private callerLanguage: CallerLanguagePreference = 'hinglish';
+  private allowRepeatExplainThisTurn = false;
+  private matchedBookingId: string | null = null;
 
   private activeCallerDraftId: string | null = null;
   private activeCallerDraft = '';
   private evaluatedCallerDraftLength = 0;
   private callerDraftSettleTimer: ReturnType<typeof setTimeout> | null = null;
+  private bufferedCallerSpeechDuringPlayback = '';
+
   private activeAgentDraftId: string | null = null;
   private activeAgentDraft = '';
-
-  // Mid-sentence recovery & anti-stall state (Problems 1, 3, & 5)
-  private pendingToolCallInFlight = false;
-  private awaitingPostToolAudio = false;
-  private turnInterruptedByServer = false;
-  private turnReceivedAudio = false;
-  private recoveryAttemptsForTurn = 0;
-  private pendingRequiredDoctors: Array<{ doctor_name: string; specializations: string }> = [];
-  private doctorListFollowupSent = false;
-  private lastCallerUtteranceText = '';
-  private turnStallTimer: ReturnType<typeof setTimeout> | null = null;
-  private stallNudgeSentForTurn = false;
-  private callerBridgingTimer: ReturnType<typeof setTimeout> | null = null;
-  private bridgingSentForTurn = false;
-  private lastVoiceAudioNotifyAtMs = 0;
-  private voiceAudioIdleTimer: ReturnType<typeof setTimeout> | null = null;
-  private callerSpokeAudioInTurn = false;
-  private repeatedGreetingSuppressedInTurn = false;
-  private readonly toolCache = new SessionToolCache();
-  private savedBookingRecord: BookingRecord | null = null;
-  private pendingGuardSuppression: {
+  private currentTurnHadAudio = false;
+  private agentAudioActuallyPlaying = false;
+  private currentTurnInterruptedByServer = false;
+  private suppressCurrentTurnUntilComplete = false;
+  private suppressTailOnlyUntilComplete = false;
+  private pendingRecoveryTrigger: {
     reason: string;
     replacement?: string;
-    detail?: string;
   } | null = null;
-  private lastBookingToolFailure: {
-    toolName: string;
-    conflict: boolean;
-    reason: string;
-  } | null = null;
+  private pendingRecoveryFlushTimer: ReturnType<typeof setTimeout> | null = null;
+  private interruptedRecoveryTimer: ReturnType<typeof setTimeout> | null = null;
+  private verifiedBargeInActiveThisTurn = false;
+  private agentEchoGuardUntilMs = 0;
+  private awaitingModelReplyGuardUntilMs = 0;
+  private recoveryAttemptsThisTurn = 0;
+  private stallNudgesThisTurn = 0;
 
-  // Buffered caller speech captured while AGENT_SPEAKING (evaluated ONLY after playback completes)
-  private bufferedCallerDuringPlayback = '';
-  // Buffered caller speech during 5-second CLOSING window
-  private closingCallerDraft = '';
-  private followupResolved = false;
-  private publishedToHub = false;
-  private closed = false;
+  private pendingToolCallInFlight = false;
+  private awaitingPostToolAudio = false;
+  private bridgingTimer: ReturnType<typeof setTimeout> | null = null;
+  private turnStallTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastAudioActivityNotifyAt = 0;
 
-  constructor(options: {
-    transport: AudioTransport;
-    repo: ClinicDataStore;
-    syncHook: BookingSyncHook;
-    syncHub: RealtimeSyncHub;
-    config: AppConfig;
-    settings: HospitalSettings;
-    mode?: CallMode;
-    followupTask?: FollowupCallTask | null;
-    followupAppointment?: BookingRecord | null;
-  }) {
+  private unsubscribeDoctors: (() => void) | null = null;
+  private unsubscribeSettings: (() => void) | null = null;
+  private stopped = false;
+  private callLogPersisted = false;
+
+  constructor(options: VoiceAgentSessionOptions) {
     this.transport = options.transport;
     this.repo = options.repo;
     this.syncHook = options.syncHook;
     this.syncHub = options.syncHub;
     this.config = options.config;
-    this.latency = new SessionLatencyTracker(this.sessionId);
-    this.thinkingSetting = resolveGeminiThinkingConfig(
-      options.config.geminiThinkingLevel
-    );
     this.settings = options.settings;
     this.mode = options.mode ?? 'inbound';
     this.followupTask = options.followupTask ?? null;
     this.followupAppointment = options.followupAppointment ?? null;
+    this.liveConnectFn = options.liveConnectFn ?? null;
+
+    this.latency = new SessionLatencyTracker(this.sessionId, (line) =>
+      console.info(line)
+    );
+
+    this.collectedState = new CallCollectedState(
+      this.mode === 'followup' && this.followupTask
+        ? {
+            intent: 'followup',
+            name: this.followupTask.patient_name,
+            phone: this.followupTask.patient_phone,
+            service: this.followupTask.service_or_problem,
+            doctor_name: this.followupTask.doctor_name,
+            date: this.followupTask.appointment_date,
+            time: this.followupTask.appointment_time,
+          }
+        : undefined
+    );
 
     if (this.mode === 'followup' && this.followupTask) {
-      this.collectedState = new CallCollectedState({
-        ...INITIAL_COLLECTED_DETAILS,
-        intent: 'followup',
-        name: this.followupTask.patient_name,
-        age:
-          this.followupAppointment && this.followupAppointment.age !== null
-            ? String(this.followupAppointment.age)
-            : '',
-        phone: this.followupTask.patient_phone,
-        service: this.followupTask.service_or_problem,
-        doctor_name: this.followupTask.doctor_name || '',
-        date: this.followupTask.appointment_date,
-        time: this.followupTask.appointment_time,
-        matchedBookingId: this.followupTask.appointment_id,
-      });
-    } else {
-      this.collectedState = new CallCollectedState();
+      this.matchedBookingId = this.followupTask.appointment_id;
     }
 
     this.controller = new ConversationController(
       {
-        onStateChange: () => {
-          this.publishLiveSnapshot();
-        },
-        onSilenceAction: (action) => {
-          this.handleSilenceAction(action);
-        },
-        onWatchdogLog: (msg) => {
-          console.info(`[VoiceSession ${this.sessionId}] ${msg}`);
-        },
-        onOffTopicRedirect: (action) => {
-          this.handleOffTopicRedirect(action);
-        },
-        onWatchdogTimeout: (action) => {
-          this.handleWatchdogTimeout(action);
-        },
-        onAutoEndCall: (reason, endReasonCode) => {
-          const isGoodbye = endReasonCode === 'closing_clear_goodbye';
-          if (isGoodbye) {
-            const goodbyeText = (
-              this.closingCallerDraft || this.bufferedCallerDuringPlayback
-            ).trim();
-            this.closingCallerDraft = '';
-            this.bufferedCallerDuringPlayback = '';
-            if (goodbyeText) {
-              this.pushFinalCallerTranscript(goodbyeText);
-            }
+        onStateChange: (nextState) => {
+          if (nextState === 'AGENT_SPEAKING') {
+            this.pauseTracker.resetBargeIn();
           } else {
-            this.closingCallerDraft = '';
-            this.bufferedCallerDuringPlayback = '';
+            this.agentAudioActuallyPlaying = false;
           }
-
-          console.info(
-            `[VoiceSession ${this.sessionId}] Auto-ending call (end_reason=${endReasonCode}): ${reason}`
-          );
-          if (
-            endReasonCode === 'closing_clear_goodbye' ||
-            endReasonCode === 'closing_silence_timeout' ||
-            endReasonCode === 'inactivity_timeout' ||
-            endReasonCode === 'max_duration'
-          ) {
-            this.transport.sendEvent({
-              type: 'auto_hangup',
-              reason: endReasonCode,
-              message: reason,
-            });
-          }
-          this.stop(reason, endReasonCode);
+        },
+        onSilenceAction: (action) => this.handleSilenceAction(action),
+        onWatchdogTimeout: (action) => this.handleWatchdogTimeout(action),
+        onOffTopicRedirect: (action) => this.handleOffTopicRedirect(action),
+        onWatchdogLog: (msg) =>
+          console.info(`[VoiceSession ${this.sessionId}] ${msg}`),
+        onAutoEndCall: (reason, endReasonCode) => {
+          void this.handleAutoEndCall(reason, endReasonCode);
         },
       },
       {
-        inactivityTimeoutMs: this.config.inactivityTimeoutSeconds * 1_000,
-        maxCallDurationMs: this.config.maxCallDurationSeconds * 1_000,
+        inactivityTimeoutMs: this.config.inactivityTimeoutSeconds * 1000,
+        zeroHumanInteractionTimeoutMs: this.config.inactivityTimeoutSeconds * 1000,
+        noAnswerHardTimeoutMs: NO_ANSWER_HARD_TIMEOUT_MS,
+        maxCallDurationMs: this.config.maxCallDurationSeconds * 1000,
         mode: this.mode,
       }
     );
-  }
 
-  private get geminiSession(): Session | null {
-    return this.sessionHandover.getActiveSession();
-  }
-
-  private get details(): CollectedDetails {
-    return this.collectedState.getDetails();
-  }
-
-  /**
-   * Synchronizes the outbound speech guard context with the controller so
-   * mid-stream checks always validate against the exact live collectedState & savedBooking.
-   */
-  private syncControllerGuardContext(): void {
-    this.controller.syncGuardContext({
-      details: this.collectedState.getDetails(),
-      savedBooking: this.savedBookingRecord,
-      lockedFields: this.collectedState.getLockedFieldSet(),
-      hospitalCallbackNumber: this.settings.human_callback_number,
-      isSlotConflictTurn: Boolean(this.lastBookingToolFailure?.conflict),
-    });
-  }
-
-  /**
-   * Rule 1 (Each Question Once): returns the plain step question ONLY if that
-   * step's question has never been emitted in this call; otherwise returns the
-   * short clarification line so the full question is NEVER repeated.
-   */
-  private getStepOrClarificationLine(field: IntakeFieldKey): string {
-    return this.controller.hasStepQuestionBeenEmitted(field)
-      ? CLARIFICATION_LINE
-      : PLAIN_STEP_QUESTION[field];
-  }
-
-  /**
-   * Syncs confirmation lock & single-field caller-volunteered change state
-   * between CallCollectedState and ConversationController.
-   */
-  private syncConfirmationLockState(): void {
-    const pendingChange = this.collectedState.getPendingFieldChange();
-    if (pendingChange) {
-      this.controller.unlockForSingleFieldChange(pendingChange.field);
-    } else if (
-      this.details.confirmed &&
-      !this.collectedState.isReconfirmationRequired()
-    ) {
-      this.controller.lockConfirmation();
-    }
     this.syncControllerGuardContext();
   }
 
-  /**
-   * Pushes the single-source-of-truth collected state to the caller panel,
-   * live admin portal, and ConversationController (strict forward-only locking).
-   */
-  private syncStateToClients(syncController = true): void {
-    const current = this.collectedState.getDetails();
-    this.contextManager.pruneCapturedFieldTurns(current);
-    if (syncController) {
-      this.controller.syncDetails(current);
-    }
-    this.syncConfirmationLockState();
-    if (!this.controller.isWatchdogClosing()) {
-      this.controller.onCallerActivity('state_update');
-    }
-    this.transport.sendEvent({
-      type: 'details',
-      details: current,
-    });
-    this.publishLiveSnapshot(true);
+  getModelName(): string {
+    return (
+      this.config.voiceModel ||
+      this.config.geminiLiveModel ||
+      DEFAULT_VOICE_MODEL
+    ).trim();
   }
 
-  private buildCallSnapshot(): ActiveCallSnapshot {
-    return {
-      sessionId: this.sessionId,
-      hospitalName: getSpokenHospitalName(this.settings),
-      mode: this.mode,
-      followupId: this.followupTask?.id ?? null,
-      startedAt: this.startedAt,
-      details: this.details,
-      transcript: this.getFullTranscriptSnapshot(),
-    };
+  getVoiceName(): string {
+    return (this.config.geminiLiveVoice || DEFAULT_VOICE_NAME).trim();
   }
 
-  private publishLiveSnapshot(detailsChanged = false): void {
-    if (this.closed || !this.publishedToHub) return;
-    const snapshot = this.buildCallSnapshot();
-    if (detailsChanged) {
-      this.syncHub.notifyCallDetailsUpdated(snapshot);
-    } else {
-      this.syncHub.notifyCallUpdated(snapshot);
-    }
+  getFullHistory(): readonly ReturnType<FullConversationHistory['getAll']>[number][] {
+    return this.fullHistory.getAll();
+  }
+
+  getLiveSessionOpenCount(): number {
+    return this.liveSessionCount;
+  }
+
+  getCollectedDetails(): CollectedDetails {
+    return this.collectedState.getDetails();
+  }
+
+  getSavedBooking(): BookingRecord | null {
+    return this.savedBooking;
+  }
+
+  getLatencyHistory() {
+    return this.latency.getHistory();
+  }
+
+  getUsageSummary() {
+    return this.usageTracker.finalize(this.config.geminiPricing);
   }
 
   async start(): Promise<void> {
-    this.transport.onAudioPcm16k((base64Pcm16k) => {
-      if (this.closed) return;
+    if (this.stopped) return;
 
-      // Reset inactivity watchdog on real voice energy in incoming PCM16 frames
-      const ctrlState = this.controller.getState();
-      if (
-        ctrlState !== 'AGENT_SPEAKING' &&
-        ctrlState !== 'CLOSING' &&
-        !this.controller.isWatchdogClosing()
-      ) {
-        const rms = computePcm16Base64Rms(base64Pcm16k);
-        if (rms >= VOICE_AUDIO_RMS_THRESHOLD) {
-          this.callerSpokeAudioInTurn = true;
-          const nowMs = Date.now();
-          if (nowMs - this.lastVoiceAudioNotifyAtMs >= VOICE_AUDIO_NOTIFY_THROTTLE_MS) {
-            this.lastVoiceAudioNotifyAtMs = nowMs;
-            this.clearCallerBridgingTimer();
-            this.clearTurnStallWatchdog();
-            this.controller.onCallerActivity('audio_vad');
+    const model = this.getModelName();
+    const voice = this.getVoiceName();
+
+    if (
+      !this.liveConnectFn &&
+      (!this.config.geminiApiKey ||
+        this.config.geminiApiKey === 'MY_GEMINI_API_KEY')
+    ) {
+      this.transport.sendEvent({
+        type: 'error',
+        message:
+          'GEMINI_API_KEY is missing. Set a valid Gemini API key before starting a voice call.',
+      });
+      await this.stop('Missing GEMINI_API_KEY', 'error');
+      return;
+    }
+
+    try {
+      // Load fresh hospital settings and active doctors from DB at every call start
+      const [freshSettings, doctors] = await Promise.all([
+        this.repo.getSettings(),
+        this.repo.listDoctors({ activeOnly: true }),
+      ]);
+      this.settings = freshSettings;
+      this.activeDoctors = doctors;
+    } catch (err) {
+      console.error(
+        `[VoiceSession ${this.sessionId}] Failed loading settings/doctors:`,
+        err
+      );
+    }
+
+    const hospitalName = getSpokenHospitalName(this.settings);
+
+    console.info(
+      `[VoiceSession ${this.sessionId}] Session start | model=${model} | voice=${voice} | hospital="${hospitalName}" | mode=${this.mode} | history=FULL (no compaction) | thinking=NONE | vad=LOW/${HINDI_PATIENT_SILENCE_DURATION_MS}ms | sessionResumption=ON`
+    );
+
+    this.unsubscribeDoctors = this.syncHub.onDoctorsChanged((docs) => {
+      this.activeDoctors = docs.filter((d) => d.active);
+    });
+    this.unsubscribeSettings = this.syncHub.onSettingsChanged((nextSettings) => {
+      this.settings = nextSettings;
+      this.syncControllerGuardContext();
+    });
+
+    this.bindTransportEvents();
+    this.syncControllerGuardContext();
+
+    this.syncHub.notifyCallStarted(this.buildActiveCallSnapshot());
+
+    try {
+      await this.openLiveSession(false);
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Failed to connect to Gemini Live';
+      console.error(
+        `[VoiceSession ${this.sessionId}] Live connect error (${model}):`,
+        err
+      );
+      this.transport.sendEvent({
+        type: 'error',
+        message: `Could not connect to ${model}: ${msg}`,
+      });
+      await this.stop(`Live connect failed: ${msg}`, 'error');
+      return;
+    }
+
+    this.transport.sendEvent({
+      type: 'ready',
+      sessionId: this.sessionId,
+      model,
+      voice,
+      hospitalName,
+      mode: this.mode,
+      followupId: this.followupTask?.id ?? null,
+    });
+    this.transport.sendEvent({
+      type: 'details',
+      details: this.collectedState.getDetails(),
+    });
+
+    // Speak the opening greeting strictly ONCE at call start
+    this.controller.beginInitialGreeting();
+    this.triggerOpeningGreeting();
+  }
+
+  private async openLiveSession(isResume: boolean): Promise<void> {
+    const model = this.getModelName();
+    const voice = this.getVoiceName();
+
+    const systemInstruction =
+      this.mode === 'followup' && this.followupTask
+        ? buildFollowupSystemInstruction(
+            this.settings,
+            this.activeDoctors,
+            this.followupTask,
+            this.followupAppointment
+          )
+        : buildSystemInstruction(this.settings, this.activeDoctors);
+
+    // Standard blocking tool declarations — no nonBlocking flag needed without thinkingConfig
+    const functionDeclarations = buildAgentFunctionDeclarations(
+      this.settings,
+      this.mode
+    );
+
+    const connectConfig = buildLiveConnectConfig({
+      voiceName: voice,
+      systemInstruction,
+      functionDeclarations,
+      resumptionHandle: isResume ? this.resumptionHandle : null,
+    });
+
+    const connectFn: LiveConnectFn = this.liveConnectFn
+      ? this.liveConnectFn
+      : (params) => getLiveAiClient(this.config.geminiApiKey).live.connect(params);
+
+    const sessionNumber = this.liveSessionCount + 1;
+    let setupResolve: (() => void) | null = null;
+    const setupReadyPromise = new Promise<void>((resolve) => {
+      setupResolve = resolve;
+    });
+
+    const session = await connectFn({
+      model,
+      config: connectConfig,
+      callbacks: {
+        onopen: () => {
+          console.info(
+            `[VoiceSession ${this.sessionId}] Gemini Live connected (model=${model}, session=#${sessionNumber}${isResume ? ', resumed=true' : ''})`
+          );
+        },
+        onmessage: (message: LiveServerMessage) => {
+          if (message.setupComplete && setupResolve) {
+            setupResolve();
+            setupResolve = null;
           }
-          this.armVoiceAudioIdleTimer();
-        }
-      }
+          this.handleGeminiMessage(message);
+        },
+        onerror: (event) => {
+          console.error(
+            `[VoiceSession ${this.sessionId}] Gemini Live error:`,
+            event?.message ?? event
+          );
+        },
+        onclose: (event) => {
+          const code = event?.code ?? 0;
+          const reason = event?.reason ?? '';
+          console.info(
+            `[VoiceSession ${this.sessionId}] Gemini Live closed (code=${code}${reason ? `, reason=${reason}` : ''})`
+          );
+          void this.handleLiveSessionClosed(session, code, reason);
+        },
+      },
+    });
 
-      // Buffer mic audio briefly while a milestone context compaction reconnect completes
-      if (this.sessionHandover.isCompacting() || !this.geminiSession) {
-        if (this.sessionHandover.isCompacting()) {
-          this.sessionHandover.bufferAudioFrame(base64Pcm16k);
-        }
-        return;
-      }
+    this.liveSession = session;
+    this.liveSessionCount = sessionNumber;
 
+    // Wait briefly for setupComplete if emitted asynchronously (max 3s)
+    await Promise.race([
+      setupReadyPromise,
+      new Promise<void>((resolve) => setTimeout(resolve, 3_000)),
+    ]);
+  }
+
+  private async handleLiveSessionClosed(
+    closedSession: Session,
+    code: number,
+    reason: string
+  ): Promise<void> {
+    if (this.stopped) return;
+    if (this.liveSession && this.liveSession !== closedSession) {
+      // Stale session closing after a resumption reconnect — ignore safely.
+      return;
+    }
+
+    // If we have a valid sessionResumption handle and the call is still active,
+    // transparently resume with FULL history (zero compaction/summarization).
+    if (
+      this.resumptionHandle &&
+      !this.isResuming &&
+      this.resumptionReconnectCount < MAX_RESUMPTION_RECONNECTS
+    ) {
+      this.isResuming = true;
+      this.resumptionReconnectCount += 1;
+      console.info(
+        `[VoiceSession ${this.sessionId}] Resuming Live session via sessionResumption handle (attempt ${this.resumptionReconnectCount}/${MAX_RESUMPTION_RECONNECTS}, full history preserved)`
+      );
       try {
-        this.geminiSession.sendRealtimeInput({
-          audio: {
-            data: base64Pcm16k,
-            mimeType: 'audio/pcm;rate=16000',
-          },
-        });
+        await this.openLiveSession(true);
+        this.isResuming = false;
+        return;
       } catch (err) {
+        this.isResuming = false;
         console.error(
-          `[VoiceSession ${this.sessionId}] Failed forwarding mic audio:`,
+          `[VoiceSession ${this.sessionId}] Session resumption failed:`,
           err
         );
       }
+    }
+
+    await this.stop(
+      `Gemini Live session closed (code=${code}${reason ? `: ${reason}` : ''})`,
+      'gemini_closed'
+    );
+  }
+
+  private triggerOpeningGreeting(): void {
+    const greeting =
+      this.mode === 'followup' && this.followupTask
+        ? `Namaste ${this.followupTask.patient_name} ji, main ${getSpokenHospitalName(this.settings)} se bol rahi hoon. Aapki ${this.followupTask.doctor_name} ke saath ${this.followupTask.appointment_date} ko ${this.followupTask.appointment_time} ki appointment miss ho gayi thi — ummeed hai sab theek hai. Kya main jaan sakti hoon aap kyun nahi aa paaye, aur kya aap ise reschedule karwana chahenge?`
+        : buildHospitalGreeting(this.settings);
+
+    this.sendClientContent(
+      `The phone call has just connected. Greet the caller ONCE right now in a warm, natural voice using this exact greeting: "${greeting}"`,
+      true
+    );
+  }
+
+  private bindTransportEvents(): void {
+    this.transport.onAudioPcm16k((base64Pcm16) => {
+      if (this.stopped || !this.liveSession) return;
+
+      const nowMs = Date.now();
+      const rms = computePcm16Base64Rms(base64Pcm16);
+      // Gate caller mic ONLY when agent audio is genuinely playing out of speakers,
+      // a DB tool call is actively running, an interrupted turn is being drained, or
+      // inside a brief echo/reply-start window — NEVER mute caller mic during a silent
+      // AGENT_SPEAKING state so "हेलो-हेलो" / "क्या हुआ?" ALWAYS reaches Gemini!
+      const agentSpeaking =
+        this.agentAudioActuallyPlaying ||
+        this.pendingToolCallInFlight ||
+        this.suppressCurrentTurnUntilComplete ||
+        nowMs < this.agentEchoGuardUntilMs ||
+        nowMs < this.awaitingModelReplyGuardUntilMs;
+      const frame = this.pauseTracker.evaluateFrame(rms, nowMs, agentSpeaking);
+
+      // Noise-safe barge-in: ONLY interrupt agent playback on genuine sustained human speech
+      // (threshold 0.072 RMS >= 220ms keeps speaker echo from cutting off agent sentences)
+      if (frame.shouldBargeIn) {
+        console.info(
+          `[VoiceSession ${this.sessionId}] Verified caller speech barge-in detected (rms=${rms.toFixed(3)})`
+        );
+        this.verifiedBargeInActiveThisTurn = true;
+        this.agentAudioActuallyPlaying = false;
+        this.clearBridgingTimer();
+        this.clearTurnStallTimer();
+        this.clearInterruptedRecoveryTimer();
+        this.transport.sendEvent({ type: 'interrupted' });
+        this.controller.onAgentPlaybackDone(
+          this.controller.getCurrentResponseId(),
+          this.bufferedCallerSpeechDuringPlayback
+        );
+        this.bufferedCallerSpeechDuringPlayback = '';
+        this.controller.onCallerActivity('audio_vad');
+      }
+
+      // For browser WebSocket transport, AdaptiveSpeechVad in pcmAudioEngine.ts already
+      // filters fan/AC/traffic/room noise and emits onCallerSpeechStart/End only for human
+      // voiceband speech. Never let raw 0.018 RMS ambient noise reset timers or trap CALLER_SPEAKING.
+      if (this.transport.transportType !== 'browser-ws') {
+        if (frame.speechActive && !agentSpeaking) {
+          if (nowMs - this.lastAudioActivityNotifyAt >= VOICE_AUDIO_NOTIFY_THROTTLE_MS) {
+            this.lastAudioActivityNotifyAt = nowMs;
+            this.controller.onCallerActivity('audio_vad');
+          }
+        } else if (
+          frame.shouldFinalizeCallerTurn &&
+          !agentSpeaking &&
+          this.controller.getState() === 'CALLER_SPEAKING'
+        ) {
+          this.scheduleCallerDraftSettle(CALLER_UTTERANCE_SETTLE_MS);
+        }
+      }
+
+      if (frame.shouldForwardAudioToModel) {
+        try {
+          this.liveSession.sendRealtimeInput({
+            audio: {
+              data: base64Pcm16,
+              mimeType: 'audio/pcm;rate=16000',
+            },
+          });
+        } catch (err) {
+          console.error(
+            `[VoiceSession ${this.sessionId}] sendRealtimeInput error:`,
+            err
+          );
+        }
+      }
     });
 
-    // Browser speech-start VAD immediately resets watchdog & pauses silence timers
     this.transport.onCallerSpeechStart(() => {
-      if (this.closed) return;
-      this.callerSpokeAudioInTurn = true;
-      this.clearCallerBridgingTimer();
-      this.clearTurnStallWatchdog();
-      this.clearVoiceAudioIdleTimer();
-      this.controller.onCallerActivity('audio_vad');
+      if (this.stopped) return;
+      const nowMs = Date.now();
+      if (
+        this.controller.getState() === 'AGENT_SPEAKING' &&
+        !this.agentAudioActuallyPlaying &&
+        !this.pendingToolCallInFlight &&
+        !this.suppressCurrentTurnUntilComplete &&
+        nowMs >= this.agentEchoGuardUntilMs &&
+        nowMs >= this.awaitingModelReplyGuardUntilMs
+      ) {
+        this.awaitingPostToolAudio = false;
+        this.clearTurnStallTimer();
+        this.controller.releaseSilentAgentSpeakingForCaller();
+      }
+      if (this.controller.getState() !== 'AGENT_SPEAKING') {
+        this.controller.onCallerActivity('audio_vad');
+      }
     });
 
     this.transport.onCallerSpeechEnd(() => {
-      if (this.closed) return;
-      this.clearVoiceAudioIdleTimer();
-      this.latency.markCallerTurnEnded(this.controller.getCurrentField());
-      const hadMeaningful = this.evaluatePendingCallerDraft();
-      this.controller.onCallerSpeechEnded();
-      if (
-        (hadMeaningful || this.callerSpokeAudioInTurn) &&
-        !this.pendingToolCallInFlight &&
-        this.controller.getState() !== 'AGENT_SPEAKING' &&
-        this.controller.getState() !== 'CLOSING'
-      ) {
-        this.bridgingSentForTurn = false;
-        this.stallNudgeSentForTurn = false;
-        this.armCallerBridgingTimer();
-        this.armTurnStallWatchdog();
+      if (this.stopped) return;
+      if (this.controller.getState() === 'CALLER_SPEAKING') {
+        // Respect patient Hindi pause window before marking caller turn complete
+        this.scheduleCallerDraftSettle(CALLER_UTTERANCE_SETTLE_MS);
       }
     });
 
     this.transport.onAgentPlaybackDone(() => {
-      if (this.closed) return;
-      const buffered = this.bufferedCallerDuringPlayback;
-      this.bufferedCallerDuringPlayback = '';
+      if (this.stopped) return;
+      this.agentAudioActuallyPlaying = false;
+      this.agentEchoGuardUntilMs = Date.now() + AGENT_POST_PLAYBACK_ECHO_GUARD_MS;
+      const buffered = this.bufferedCallerSpeechDuringPlayback.trim();
+      this.bufferedCallerSpeechDuringPlayback = '';
 
-      const responseId = this.controller.getCurrentResponseId();
-      const outcome = this.controller.onAgentPlaybackDone(responseId, buffered);
+      const outcome = this.controller.onAgentPlaybackDone(
+        this.controller.getCurrentResponseId(),
+        buffered
+      );
 
-      if (outcome.action === 'handle_buffered_speech') {
-        console.info(
-          `[VoiceSession ${this.sessionId}] Post-playback buffered caller speech: "${outcome.bufferedText}"`
-        );
-        this.pushFinalCallerTranscript(outcome.bufferedText);
-
-        if (!this.closed && this.geminiSession) {
-          this.latency.markCallerTurnEnded(
-            `${this.controller.getCurrentField()}_buffered`
-          );
-          this.stallNudgeSentForTurn = false;
-          this.armTurnStallWatchdog();
-          try {
-            const stateSummary = this.contextManager.buildCompactStateSummary(
-              this.details,
-              this.controller.getCurrentField()
-            );
-            this.geminiSession.sendClientContent({
-              turns: [
-                {
-                  role: 'user',
-                  parts: [
-                    {
-                      text: `[Buffered] ${stateSummary}. Caller: "${outcome.bufferedText}". Reply in 1-2 short complete sentences without re-asking captured fields.`,
-                    },
-                  ],
-                },
-              ],
-              turnComplete: true,
-            });
-          } catch (err) {
-            console.error(
-              `[VoiceSession ${this.sessionId}] Failed forwarding buffered caller speech:`,
-              err
-            );
-          }
-        }
-      } else if (outcome.action === 'enter_closing') {
-        this.closingCallerDraft = '';
-        this.clearTurnStallWatchdog();
-        console.info(
-          `[VoiceSession ${this.sessionId}] Entering 5s CLOSING window after completed work`
-        );
-        this.publishLiveSnapshot();
-      } else if (outcome.action === 'wait_for_caller') {
-        void this.maybeCompactLiveContext();
+      if (outcome.action === 'handle_buffered_speech' && outcome.bufferedText) {
+        this.processSettledCallerUtterance(outcome.bufferedText);
+      } else if (outcome.action === 'end_call_immediately') {
+        void this.handleAutoEndCall(outcome.reason, outcome.endReasonCode);
       }
     });
 
     this.transport.onEndCall(() => {
-      this.stop('Caller ended the call', 'caller_ended');
+      void this.stop('Caller ended the call', 'caller_ended');
     });
 
     this.transport.onClose((reason) => {
-      this.stop(`Transport closed (${reason})`, 'transport_closed');
+      void this.stop(reason || 'Transport closed', 'transport_closed');
     });
+  }
 
-    let liveAi;
-    try {
-      liveAi = getLiveAiClient(this.config.geminiApiKey);
-    } catch (error) {
-      const message =
-        error instanceof Error ? error.message : 'Gemini API key error';
-      console.error(`[VoiceSession ${this.sessionId}] Setup error:`, message);
-      this.transport.sendEvent({ type: 'error', message });
-      this.stop('Missing Gemini API key', 'error');
-      return;
+  private handleGeminiMessage(message: LiveServerMessage): void {
+    if (this.stopped) return;
+
+    // 1. Track real token usage & ₹ cost via untouched SessionUsageTracker
+    if (message.usageMetadata) {
+      this.usageTracker.recordUsageMetadata(message.usageMetadata);
+      const promptTotal =
+        (message.usageMetadata.promptTokenCount ?? 0) ||
+        (message.usageMetadata.promptTokensDetails ?? []).reduce(
+          (acc, d) => acc + (d.tokenCount ?? 0),
+          0
+        );
+      if (promptTotal > 0) {
+        this.latency.recordContextTokens(promptTotal);
+      }
     }
 
-    const model = this.config.geminiLiveModel;
-    const voice = this.config.geminiLiveVoice;
-    const hospitalName = getSpokenHospitalName(this.settings);
-
-    try {
-      // Prefetch settings, active doctors, and booked slots into RAM before audio starts (<50ms tools)
-      if (this.repo instanceof CachedClinicDataStore) {
-        await this.repo.prefetch();
+    // 2. Track native sessionResumption handle for seamless 15+ min calls (full history!)
+    if (message.sessionResumptionUpdate) {
+      const { newHandle, resumable } = message.sessionResumptionUpdate;
+      if (newHandle && resumable !== false) {
+        this.resumptionHandle = newHandle;
       }
-      this.activeDoctors = await this.repo.listDoctors({ activeOnly: true });
+    }
 
-      if (this.mode === 'followup' && this.followupTask) {
-        await this.repo.updateFollowupStatus(this.followupTask.id, 'calling');
-        void Promise.all([
-          this.repo.listAppointments(),
-          this.repo.listFollowups(),
-        ])
-          .then(([allAppts, allFollowups]) => {
-            this.syncHub.notifyAppointmentsChanged(allAppts);
-            this.syncHub.notifyFollowupsChanged(allFollowups);
-          })
-          .catch((err) => {
-            console.error(
-              `[VoiceSession ${this.sessionId}] Follow-up status broadcast error:`,
-              err
-            );
-          });
-      }
-
+    // 3. Proactive GoAway handling: prepare seamless resumption using the saved handle
+    if (message.goAway) {
       console.info(
-        `[VoiceSession ${this.sessionId}] Session start | model=${model} | thinking=${this.thinkingSetting.summary} (GEMINI_THINKING_LEVEL=${this.config.geminiThinkingLevel}) | voice=${voice} | hospital="${hospitalName}" | mode=${this.mode} | compression=2.6k->1.3k+milestone | vad=HIGH/500ms | inactivityTimeout=${this.config.inactivityTimeoutSeconds}s | maxDuration=${this.config.maxCallDurationSeconds}s`
+        `[VoiceSession ${this.sessionId}] Received GoAway (timeLeft=${message.goAway.timeLeft ?? 'unknown'}), will resume seamlessly via sessionResumption handle`
       );
-
-      const isFollowup = this.mode === 'followup' && this.followupTask !== null;
-      const buildInstructionForConnection = (isCompactionResume: boolean): string =>
-        isFollowup
-          ? buildFollowupSystemInstruction(
-              this.settings,
-              this.activeDoctors,
-              this.followupTask!,
-              this.followupAppointment,
-              new Date(),
-              { isCompactionResume }
-            )
-          : buildSystemInstruction(this.settings, this.activeDoctors, new Date(), {
-              isCompactionResume,
-            });
-
-      const connectLiveSession = async (
-        useCompression: boolean,
-        generation: number,
-        extraSummary?: string
-      ): Promise<Session> => {
-        const isCompactionResume = Boolean(extraSummary);
-        const baseInstruction = buildInstructionForConnection(isCompactionResume);
-        const finalInstruction = extraSummary
-          ? `${baseInstruction}\n\nMid-Call Context (greeting ALREADY spoken — NEVER repeat the greeting; resume with a short continuation line and ask ONLY the Next missing field; NEVER copy old bookings or switch to cancel unless explicitly asked):\n${extraSummary}`
-          : baseInstruction;
-
-        return liveAi.live.connect({
-          model,
-          config: {
-            responseModalities: [Modality.AUDIO],
-            ...(this.thinkingSetting.thinkingConfig
-              ? { thinkingConfig: this.thinkingSetting.thinkingConfig }
-              : {}),
-            ...(useCompression
-              ? {
-                  contextWindowCompression: {
-                    triggerTokens: LIVE_COMPRESSION_TRIGGER_TOKENS,
-                    slidingWindow: {
-                      targetTokens: LIVE_COMPRESSION_TARGET_TOKENS,
-                    },
-                  },
-                }
-              : {}),
-            speechConfig: {
-              voiceConfig: {
-                prebuiltVoiceConfig: {
-                  voiceName: voice,
-                },
-              },
-            },
-            // Never cut off agent mid-sentence on background noise (NO_INTERRUPTION + LOW start),
-            // while detecting end-of-speech rapidly (HIGH end + 500ms silence + 80ms padding)
-            realtimeInputConfig: {
-              activityHandling: ActivityHandling.NO_INTERRUPTION,
-              automaticActivityDetection: {
-                startOfSpeechSensitivity: StartSensitivity.START_SENSITIVITY_LOW,
-                endOfSpeechSensitivity: EndSensitivity.END_SENSITIVITY_HIGH,
-                prefixPaddingMs: 80,
-                silenceDurationMs: 500,
-              },
-            },
-            inputAudioTranscription: {},
-            outputAudioTranscription: {},
-            systemInstruction: finalInstruction,
-            tools: [
-              {
-                functionDeclarations: buildAgentFunctionDeclarations(
-                  this.settings,
-                  this.mode,
-                  { nonBlocking: this.thinkingSetting.requiresNonBlockingTools }
-                ),
-              },
-            ],
-          },
-          callbacks: {
-            onopen: () => {
-              console.info(
-                `[VoiceSession ${this.sessionId}] Gemini Live session open (gen=${generation}, model=${model}, thinking=${this.thinkingSetting.level}, compression=${useCompression ? 'on' : 'fallback_refresh'}, hospital="${hospitalName}", mode=${this.mode})`
-              );
-            },
-            onmessage: (message: LiveServerMessage) => {
-              if (
-                this.sessionHandover.getActiveGeneration() > 0 &&
-                !this.sessionHandover.isActiveGeneration(generation)
-              ) {
-                return;
-              }
-              void this.handleGeminiMessage(message);
-            },
-            onerror: (event: ErrorEvent) => {
-              if (
-                this.sessionHandover.isCompacting() ||
-                (this.sessionHandover.getActiveGeneration() > 0 &&
-                  !this.sessionHandover.isActiveGeneration(generation))
-              ) {
-                return;
-              }
-              const detail =
-                event?.message ||
-                'Gemini Live connection encountered an error.';
-              console.error(
-                `[VoiceSession ${this.sessionId}] Gemini Live error (gen=${generation}):`,
-                detail
-              );
-              if (
-                useCompression &&
-                !this.hasReceivedAnyModelAudio &&
-                /compression|sliding|context|invalid/i.test(detail)
-              ) {
-                return;
-              }
-              this.transport.sendEvent({
-                type: 'error',
-                message: `Gemini Live error: ${detail}`,
-              });
-            },
-            onclose: (event: CloseEvent) => {
-              // Ignore close events from retired/superseded sessions (e.g. async close after
-              // milestone compaction handover) or while a compaction swap is in flight!
-              if (
-                this.sessionHandover.isCompacting() ||
-                (this.sessionHandover.getActiveGeneration() > 0 &&
-                  !this.sessionHandover.isActiveGeneration(generation))
-              ) {
-                console.info(
-                  `[VoiceSession ${this.sessionId}] Retired Gemini Live session closed cleanly (gen=${generation}, activeGen=${this.sessionHandover.getActiveGeneration()})`
-                );
-                return;
-              }
-
-              const code = event?.code ?? 1000;
-              const reason = event?.reason || 'Connection closed';
-              console.info(
-                `[VoiceSession ${this.sessionId}] Gemini Live closed (gen=${generation}, code=${code}, reason=${reason})`
-              );
-
-              // Automatic fallback if model rejects contextWindowCompression on connect
-              if (
-                !this.closed &&
-                useCompression &&
-                !this.hasReceivedAnyModelAudio &&
-                (code === 1007 || /compression|sliding|context/i.test(reason))
-              ) {
-                console.warn(
-                  `[VoiceSession ${this.sessionId}] contextWindowCompression rejected (${code}); reconnecting without sliding compression`
-                );
-                this.compressionEnabled = false;
-                void this.reconnectWithoutCompression(
-                  connectLiveSession,
-                  kickoffPrompt
-                );
-                return;
-              }
-
-              if (!this.closed && code !== 1000) {
-                this.transport.sendEvent({
-                  type: 'error',
-                  message: `Gemini Live connection dropped (code ${code}${reason ? `: ${reason}` : ''}). Please click Start Call to reconnect.`,
-                });
-              }
-              this.stop(`Gemini session closed (${code})`, 'gemini_closed');
-            },
-          },
-        });
-      };
-
-      const kickoffPrompt = isFollowup
-        ? `Follow-up call connected for ${this.followupTask!.patient_name}. Say the opening greeting once, then listen.`
-        : `Call connected for ${hospitalName}. Say the opening greeting once, then listen.`;
-
-      this.connectLiveSessionFn = connectLiveSession;
-      const initialGen = this.sessionHandover.reserveGeneration();
-      const initialSession = await connectLiveSession(true, initialGen);
-      this.sessionHandover.installInitialSession(initialSession, initialGen);
-
-      this.transport.sendEvent({
-        type: 'ready',
-        sessionId: this.sessionId,
-        model,
-        voice,
-        thinkingLevel: this.thinkingSetting.level,
-        hospitalName,
-        mode: this.mode,
-        followupId: this.followupTask?.id ?? null,
-      });
-      this.transport.sendEvent({
-        type: 'details',
-        details: this.details,
-      });
-
-      this.publishedToHub = true;
-      this.syncHub.notifyCallStarted(this.buildCallSnapshot());
-
-      // Enter AGENT_SPEAKING for the one-time opening greeting
-      this.syncControllerGuardContext();
-      this.controller.beginInitialGreeting();
-      this.latency.markCallerTurnEnded('greeting');
-      this.geminiSession?.sendClientContent({
-        turns: [
-          {
-            role: 'user',
-            parts: [{ text: kickoffPrompt }],
-          },
-        ],
-        turnComplete: true,
-      });
-    } catch (error) {
-      const message =
-        error instanceof Error
-          ? error.message
-          : 'Failed to connect to Gemini Live API';
-      console.error(
-        `[VoiceSession ${this.sessionId}] Connect failed:`,
-        error
-      );
-      this.transport.sendEvent({
-        type: 'error',
-        message: `Could not connect to Gemini Live API: ${message}`,
-      });
-      this.stop('Gemini connect error', 'error');
     }
-  }
 
-  private connectLiveSessionFn:
-    | ((
-        useCompression: boolean,
-        generation: number,
-        extraSummary?: string
-      ) => Promise<Session>)
-    | null = null;
+    const sc = message.serverContent;
 
-  private async reconnectWithoutCompression(
-    connectFn: (
-      useCompression: boolean,
-      generation: number,
-      extraSummary?: string
-    ) => Promise<Session>,
-    kickoffPrompt: string
-  ): Promise<void> {
-    if (this.closed) return;
-    const result = await this.sessionHandover.performHandover({
-      openReplacement: (gen) => connectFn(false, gen),
-      closeSession: (sess) => sess.close(),
-      replayAudioFrame: (sess, frame) => {
-        sess.sendRealtimeInput({
-          audio: { data: frame, mimeType: 'audio/pcm;rate=16000' },
-        });
-      },
-      isCallClosed: () => this.closed,
-    });
-
-    if (result.ok && result.session) {
-      this.latency.markCallerTurnEnded('greeting');
-      result.session.sendClientContent({
-        turns: [{ role: 'user', parts: [{ text: kickoffPrompt }] }],
-        turnComplete: true,
-      });
-    } else if (!this.closed) {
-      console.error(
-        `[VoiceSession ${this.sessionId}] Compression fallback reconnect failed:`,
-        result.error
-      );
-      this.stop('Gemini compression fallback failed', 'error');
+    // 4a. Caller input transcription (ASR) — ingest BEFORE eager flush so same-packet
+    //     final caller words are captured prior to Gemini output validation.
+    if (sc?.inputTranscription?.text) {
+      this.handleInputTranscriptionChunk(sc.inputTranscription.text);
     }
-  }
 
-  /**
-   * Deterministic mid-call context compaction:
-   * Drops accumulated raw transcript turns from the Live API window once
-   * milestone fields are captured in `collectedState`, resuming cleanly with
-   * ONLY the compact `collectedState` summary + last <=3 un-pruned turns.
-   *
-   * Uses generational handover so the retired session's async `onclose(1000)`
-   * can NEVER end the live call, and if the replacement fails to connect the
-   * call seamlessly continues on the existing Live session.
-   */
-  private async maybeCompactLiveContext(): Promise<void> {
+    // 4b. Eagerly flush any pending caller draft BEFORE processing Gemini tool calls,
+    //     outputTranscription, or modelTurn audio so collectedState & currentField NEVER
+    //     lag behind fast gemini-3.8-live replies (fixes mid-sentence out_of_order_step cutoffs!).
+    const hasIncomingModelAudio = (sc?.modelTurn?.parts ?? []).some(
+      (part) =>
+        Boolean(part.inlineData?.data && part.inlineData.mimeType?.startsWith('audio/'))
+    );
+    const modelOutputStarting = Boolean(
+      message.toolCall?.functionCalls?.length ||
+        sc?.outputTranscription?.text ||
+        hasIncomingModelAudio
+    );
+    if (modelOutputStarting && this.activeCallerDraft.trim()) {
+      if (this.callerDraftSettleTimer) {
+        clearTimeout(this.callerDraftSettleTimer);
+        this.callerDraftSettleTimer = null;
+      }
+      this.flushCallerDraft();
+    }
+
+    // If caller explicitly asked to repeat or translate ("मुझे जरा हिंदी में बताइए", "क्या?", "हेलो"),
+    // allow Gemini to re-state the previous answer cleanly without cross_turn_repeat_guard cutting it off!
     if (
-      this.closed ||
-      !this.connectLiveSessionFn ||
-      this.sessionHandover.isCompacting() ||
-      this.pendingToolCallInFlight ||
-      this.controller.isWatchdogClosing() ||
-      this.controller.getState() !== 'WAITING_FOR_CALLER'
+      modelOutputStarting &&
+      this.allowRepeatExplainThisTurn &&
+      !this.suppressCurrentTurnUntilComplete
     ) {
+      this.allowRepeatExplainThisTurn = false;
+      this.controller.beginRecoveryTurn();
+    }
+
+    // 4c. Live tool calls — execute fresh against DB every single time (NO stale cache!)
+    if (message.toolCall?.functionCalls?.length) {
+      void this.handleToolCalls(message.toolCall.functionCalls);
+    }
+
+    if (!sc) return;
+
+    // 6. Server-side interruption notice
+    if (sc.interrupted) {
+      if (this.suppressCurrentTurnUntilComplete) {
+        this.flushPendingGuardRecovery();
+        return;
+      }
+      this.currentTurnInterruptedByServer = true;
+      if (this.verifiedBargeInActiveThisTurn) {
+        // Genuine caller barge-in: stop playback cleanly and let the caller speak
+        this.agentAudioActuallyPlaying = false;
+        this.transport.sendEvent({ type: 'interrupted' });
+        this.activeAgentDraft = '';
+        this.activeAgentDraftId = null;
+        this.currentTurnHadAudio = false;
+        this.currentTurnInterruptedByServer = false;
+        this.verifiedBargeInActiveThisTurn = false;
+        return;
+      }
+      // Stray server interruption without verified caller barge-in:
+      // Gemini Live often emits `interrupted: true` WITHOUT `turnComplete: true`.
+      // Arm a short grace timer so any mid-sentence cutoff ("आपकी उम्र", "आपका 10 डिजिट")
+      // automatically recovers and completes the sentence cleanly!
+      if (!sc.turnComplete) {
+        this.armInterruptedRecoveryTimer();
+      }
+    }
+
+    // If this turn was suppressed by an outbound guard, drop all remaining audio/text
+    // chunks cleanly until its turnComplete arrives, then launch recovery on a clean boundary.
+    if (this.suppressCurrentTurnUntilComplete) {
+      if (sc.turnComplete) {
+        this.flushPendingGuardRecovery();
+      }
       return;
     }
 
-    const decision = this.contextManager.shouldCompactSession(
-      this.details,
-      this.completedCallerTurns
-    );
-    if (!decision.shouldCompact) return;
+    // If only the repeated 2nd/3rd sentence tail was clipped by intra_turn_repeat_guard,
+    // drop remaining tail chunks WITHOUT interrupting playback of the clean 1st sentence!
+    if (this.suppressTailOnlyUntilComplete) {
+      if (sc.turnComplete) {
+        this.suppressTailOnlyUntilComplete = false;
+        this.handleGeminiTurnComplete();
+      }
+      return;
+    }
 
-    const connectFn = this.connectLiveSessionFn;
-    const compacted = this.contextManager.buildCompactedContextBlock(
-      this.details,
-      this.controller.getCurrentField()
-    );
+    // 7. Agent output transcription (guarded mid-stream by ConversationController & OutboundSpeechGuard)
+    if (sc.outputTranscription?.text) {
+      this.handleOutputTranscriptionChunk(sc.outputTranscription.text);
+      if (this.suppressCurrentTurnUntilComplete) {
+        if (sc.turnComplete) {
+          this.flushPendingGuardRecovery();
+        }
+        return;
+      }
+      if (this.suppressTailOnlyUntilComplete) {
+        if (sc.turnComplete) {
+          this.suppressTailOnlyUntilComplete = false;
+          this.handleGeminiTurnComplete();
+        }
+        return;
+      }
+    }
 
-    const handover = await this.sessionHandover.performHandover({
-      openReplacement: (gen) =>
-        connectFn(this.compressionEnabled, gen, compacted.promptBlock),
-      closeSession: (sess) => sess.close(),
-      replayAudioFrame: (sess, frame) => {
-        sess.sendRealtimeInput({
-          audio: {
-            data: frame,
-            mimeType: 'audio/pcm;rate=16000',
-          },
-        });
-      },
-      isCallClosed: () => this.closed,
-    });
+    // 8. Agent 24kHz PCM audio output
+    const parts = sc.modelTurn?.parts ?? [];
+    for (const part of parts) {
+      const inline = part.inlineData;
+      if (inline?.data && inline.mimeType?.startsWith('audio/')) {
+        const gate = this.controller.shouldForwardModelAudio();
+        if (!gate.allowed) continue;
 
-    if (handover.ok) {
-      this.contextManager.markCompacted(
-        this.completedCallerTurns,
-        decision.reason
-      );
-      console.info(
-        `[VoiceSession ${this.sessionId}] Context compacted (${decision.reason}, gen=${handover.generation}, turn=${this.completedCallerTurns}, field=${this.controller.getCurrentField()}, droppedTurns=${compacted.droppedTurnCount}, keptRecent=${compacted.recentTurns.length}, summaryTokens~${compacted.estimatedTokens}, replayedAudioFrames=${handover.replayedFrames})`
-      );
-    } else if (handover.fallbackKeptExisting) {
-      console.warn(
-        `[VoiceSession ${this.sessionId}] Context compaction fallback — replacement session failed, continuing seamlessly on existing gen=${handover.generation} (replayedAudioFrames=${handover.replayedFrames}):`,
-        handover.error instanceof Error ? handover.error.message : handover.error
-      );
+        if (!this.currentTurnHadAudio) {
+          this.currentTurnHadAudio = true;
+          this.awaitingPostToolAudio = false;
+          this.stallNudgesThisTurn = 0;
+          this.clearBridgingTimer();
+          this.clearTurnStallTimer();
+          this.clearInterruptedRecoveryTimer();
+          this.latency.markFirstModelAudio();
+        }
+        this.agentAudioActuallyPlaying = true;
+        this.transport.sendAudioPcm24k(inline.data);
+      }
+    }
+
+    // 9. Turn complete — completeness check, deduplication, latency flush, recovery if cut off
+    if (sc.turnComplete) {
+      this.handleGeminiTurnComplete();
     }
   }
 
-  private scheduleCallerDraftEvaluation(): void {
-    this.clearCallerDraftSettleTimer();
+  private handleInputTranscriptionChunk(chunk: string): void {
+    if (!chunk || !chunk.trim()) return;
+
+    // If agent audio is genuinely playing (or tool/suppression in progress), buffer caller speech
+    // until playback finishes. If controller is silently in AGENT_SPEAKING with NO audio playing,
+    // immediately release it on genuine caller speech ("हेलो-हेलो", "क्या हुआ?") so the call never freezes!
+    if (this.controller.getState() === 'AGENT_SPEAKING') {
+      if (
+        this.agentAudioActuallyPlaying ||
+        this.pendingToolCallInFlight ||
+        this.suppressCurrentTurnUntilComplete
+      ) {
+        this.bufferedCallerSpeechDuringPlayback = joinTranscriptionChunk(
+          this.bufferedCallerSpeechDuringPlayback,
+          chunk
+        );
+        if (hasNonNoiseSpeechContent(this.bufferedCallerSpeechDuringPlayback)) {
+          this.controller.onCallerActivity('partial_transcript');
+        }
+        return;
+      }
+
+      if (!hasNonNoiseSpeechContent(chunk)) {
+        return;
+      }
+      this.awaitingPostToolAudio = false;
+      this.clearBridgingTimer();
+      this.clearTurnStallTimer();
+      this.clearInterruptedRecoveryTimer();
+      this.controller.releaseSilentAgentSpeakingForCaller();
+    }
+
+    // Note: do NOT clear interruptedRecoveryTimer on raw ASR chunks — stray echo/noise
+    // chunks would otherwise cancel recovery and leave the agent silent mid-sentence!
+    // Timer is cleared inside processSettledCallerUtterance ONLY for verified meaningful speech.
+
+    if (!this.activeCallerDraftId) {
+      this.activeCallerDraftId = `caller-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      this.activeCallerDraft = joinTranscriptionChunk('', chunk);
+      this.evaluatedCallerDraftLength = 0;
+    } else {
+      this.activeCallerDraft = joinTranscriptionChunk(this.activeCallerDraft, chunk);
+    }
+
+    // Only notify caller activity when the accumulated draft actually contains real
+    // spoken words — NEVER on `[noise]`, `(music)`, `(breathing)`, `uh`, or `hmm`!
+    if (hasNonNoiseSpeechContent(this.activeCallerDraft)) {
+      this.controller.onCallerActivity('partial_transcript');
+    }
+
+    this.transport.sendEvent({
+      type: 'transcript',
+      entry: {
+        id: this.activeCallerDraftId,
+        speaker: 'caller',
+        text: this.activeCallerDraft.trim(),
+        timestamp: new Date().toISOString(),
+      },
+    });
+
+    this.scheduleCallerDraftSettle(CALLER_UTTERANCE_SETTLE_MS);
+  }
+
+  private scheduleCallerDraftSettle(delayMs: number): void {
+    if (this.callerDraftSettleTimer) {
+      clearTimeout(this.callerDraftSettleTimer);
+    }
     this.callerDraftSettleTimer = setTimeout(() => {
       this.callerDraftSettleTimer = null;
-      this.evaluatePendingCallerDraft();
-    }, CALLER_UTTERANCE_SETTLE_MS);
-  }
-
-  private clearCallerDraftSettleTimer(): void {
-    if (this.callerDraftSettleTimer !== null) {
-      clearTimeout(this.callerDraftSettleTimer);
-      this.callerDraftSettleTimer = null;
-    }
-  }
-
-  private clearTurnStallWatchdog(): void {
-    if (this.turnStallTimer !== null) {
-      clearTimeout(this.turnStallTimer);
-      this.turnStallTimer = null;
-    }
-  }
-
-  private clearCallerBridgingTimer(): void {
-    if (this.callerBridgingTimer !== null) {
-      clearTimeout(this.callerBridgingTimer);
-      this.callerBridgingTimer = null;
-    }
-  }
-
-  private clearVoiceAudioIdleTimer(): void {
-    if (this.voiceAudioIdleTimer !== null) {
-      clearTimeout(this.voiceAudioIdleTimer);
-      this.voiceAudioIdleTimer = null;
-    }
-  }
-
-  private armVoiceAudioIdleTimer(): void {
-    this.clearVoiceAudioIdleTimer();
-    this.voiceAudioIdleTimer = setTimeout(() => {
-      this.voiceAudioIdleTimer = null;
-      if (
-        !this.closed &&
-        this.controller.getState() === 'CALLER_SPEAKING'
-      ) {
-        this.evaluatePendingCallerDraft();
-        this.controller.onCallerSpeechEnded();
-        if (!this.pendingToolCallInFlight) {
-          this.armCallerBridgingTimer();
-          this.armTurnStallWatchdog();
-        }
-      }
-    }, VOICE_AUDIO_IDLE_MS);
-  }
-
-  /**
-   * Fires at most ONE short polite bridging line ("Ek second, check kar rahi hoon…")
-   * if response generation takes longer than ~6.5s so the caller never sits in long dead silence
-   * and never receives a repeated step question or duplicate bridging line.
-   */
-  private armCallerBridgingTimer(delayMs = CALLER_BRIDGING_LINE_DELAY_MS): void {
-    this.clearCallerBridgingTimer();
-    if (
-      this.closed ||
-      !this.geminiSession ||
-      this.bridgingSentForTurn ||
-      this.pendingToolCallInFlight ||
-      this.controller.isWatchdogClosing() ||
-      this.controller.getState() === 'CLOSING' ||
-      this.controller.getState() === 'AGENT_SPEAKING'
-    ) {
-      return;
-    }
-
-    this.callerBridgingTimer = setTimeout(() => {
-      this.callerBridgingTimer = null;
-      if (
-        this.closed ||
-        !this.geminiSession ||
-        this.bridgingSentForTurn ||
-        this.pendingToolCallInFlight ||
-        this.controller.isGeminiTurnStreaming() ||
-        this.controller.isWatchdogClosing() ||
-        this.controller.getState() === 'CLOSING' ||
-        this.controller.getState() === 'AGENT_SPEAKING'
-      ) {
-        return;
-      }
-
-      if (!this.controller.allowBridgingOutput()) {
-        return;
-      }
-      this.bridgingSentForTurn = true;
-      this.latency.markBridgingLineSpoken();
-      console.info(
-        `[VoiceSession ${this.sessionId}] Caller reply exceeded ${delayMs}ms — speaking bridging line once`
-      );
-      try {
-        this.geminiSession.sendClientContent({
-          turns: [
-            {
-              role: 'user',
-              parts: [
-                {
-                  text: `[SYSTEM BRIEF BRIDGING LINE] Say ONLY this exact short bridging line once (NEVER repeat any step question): "${SILENCE_BRIDGE_LINE}"`,
-                },
-              ],
-            },
-          ],
-          turnComplete: true,
-        });
-      } catch {
-        // Non-fatal if session is already responding
-      }
+      this.flushCallerDraft();
     }, delayMs);
   }
 
-  /**
-   * Anti-silence watchdog: if Gemini emits neither audio nor a tool call
-   * within 2.2s after the caller finishes speaking, nudge Gemini on the
-   * exact current step (or gently re-ask if caller audio had no transcript)
-   * so the caller NEVER sits in dead silence and NEVER skips a field.
-   */
-  private armTurnStallWatchdog(delayMs = TURN_STALL_NUDGE_MS): void {
-    this.clearTurnStallWatchdog();
-    if (
-      this.closed ||
-      !this.geminiSession ||
-      this.controller.isWatchdogClosing() ||
-      this.controller.getState() === 'CLOSING' ||
-      this.stallNudgeSentForTurn
-    ) {
-      return;
-    }
-
-    this.turnStallTimer = setTimeout(() => {
-      this.turnStallTimer = null;
-      if (
-        this.closed ||
-        !this.geminiSession ||
-        this.pendingToolCallInFlight ||
-        this.controller.isGeminiTurnStreaming() ||
-        this.controller.isWatchdogClosing() ||
-        this.controller.getState() === 'CLOSING'
-      ) {
-        return;
-      }
-
-      this.stallNudgeSentForTurn = true;
-      this.clearCallerBridgingTimer();
-      const currentField = this.controller.getCurrentField();
-      const stateSummary = this.contextManager.buildCompactStateSummary(
-        this.details,
-        currentField
-      );
-      const fieldDesc =
-        this.mode === 'followup'
-          ? 'whether everything is alright and if they want to reschedule'
-          : FIELD_DESCRIPTIONS[currentField];
-
-      const hasCallerWords = Boolean(this.lastCallerUtteranceText.trim());
-      console.info(
-        `[VoiceSession ${this.sessionId}] Turn stalled >${delayMs}ms (field=${currentField}, hasCallerWords=${hasCallerWords}) — sending concise nudge`
-      );
-      this.controller.beginRecoveryTurn();
-      const unheardLine = this.getStepOrClarificationLine(currentField);
-      const pendingChangePrompt =
-        this.collectedState.buildSingleFieldReconfirmPrompt();
-      const nudgeText = pendingChangePrompt
-        ? `[Single-Field-Change] Say ONLY this short single-field confirmation: "${pendingChangePrompt}"`
-        : hasCallerWords
-          ? `[Nudge] ${stateSummary}. Caller: "${this.lastCallerUtteranceText}". Reply concisely for "${currentField}" (${fieldDesc}) without re-asking captured fields or repeating an already-asked question.`
-          : `[Unheard] ${stateSummary}. "${currentField}" is empty — do not skip. Say ONLY: "${unheardLine}"`;
-      try {
-        this.geminiSession.sendClientContent({
-          turns: [
-            {
-              role: 'user',
-              parts: [
-                {
-                  text: nudgeText,
-                },
-              ],
-            },
-          ],
-          turnComplete: true,
-        });
-      } catch (err) {
-        console.error(
-          `[VoiceSession ${this.sessionId}] Failed sending turn stall nudge:`,
-          err
-        );
-      }
-    }, delayMs);
-  }
-
-  /**
-   * Evaluates the accumulated caller transcript draft once it settles (or right
-   * before Gemini begins speaking/calling a tool).
-   * - Updates CallCollectedState IMMEDIATELY (single source of truth -> zero panel lag).
-   * - Syncs ConversationController strictly forward so locked fields are NEVER re-asked.
-   */
-  private evaluatePendingCallerDraft(): boolean {
-    this.clearCallerDraftSettleTimer();
-    if (this.closed || this.controller.isWatchdogClosing()) return false;
-
+  private flushCallerDraft(): void {
     const draft = this.activeCallerDraft.trim();
-    if (!draft || draft.length === this.evaluatedCallerDraftLength) return false;
+    if (!draft) {
+      if (this.controller.getState() === 'CALLER_SPEAKING') {
+        this.controller.onNonMeaningfulSpeechEnded(true);
+      }
+      return;
+    }
+    if (draft.length <= this.evaluatedCallerDraftLength) return;
 
     this.evaluatedCallerDraftLength = draft.length;
-    this.lastCallerUtteranceText = draft;
-    this.stallNudgeSentForTurn = false;
-    this.lastBookingToolFailure = null;
+    const entryId =
+      this.activeCallerDraftId ||
+      `caller-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const nowIso = new Date().toISOString();
 
-    // 1. Ingest into single-source-of-truth BEFORE advancing currentField so classification sees the field being answered
+    const finalEntry: TranscriptEntry = {
+      id: entryId,
+      speaker: 'caller',
+      text: draft,
+      timestamp: nowIso,
+    };
+    this.transcript.push(finalEntry);
+    this.fullHistory.record('caller', draft, this.controller.getCurrentField(), nowIso);
+    this.transport.sendEvent({ type: 'transcript', entry: finalEntry });
+
+    this.activeCallerDraftId = null;
+    this.activeCallerDraft = '';
+    this.evaluatedCallerDraftLength = 0;
+
+    this.processSettledCallerUtterance(draft);
+  }
+
+  private processSettledCallerUtterance(utterance: string): void {
     const preField = this.controller.getCurrentField();
-    const { changed, newlyCaptured } = this.collectedState.ingestCallerUtterance(
-      draft,
+    this.callerLanguage = detectCallerLanguage(utterance, this.callerLanguage);
+    const isRepeatOrTranslate = isCallerRepeatOrLanguageRequest(utterance);
+
+    // Handle 5-second post-completion CLOSING state first
+    if (this.controller.getState() === 'CLOSING') {
+      const closingOutcome = this.controller.onClosingCallerTranscript(utterance);
+      if (closingOutcome === 'ignored' || closingOutcome === 'end_call_immediately') {
+        return;
+      }
+    }
+
+    // Instant state capture (Devanagari + trailing-"hai" cleanup, forward-only locks,
+    // and caller-volunteered single-field change detection)
+    const capture = this.collectedState.ingestCallerUtterance(
+      utterance,
       preField,
       this.activeDoctors
     );
 
-    // 2. Push clean values to panel immediately (0ms lag!)
-    if (changed) {
-      this.syncStateToClients(false);
+    const pendingChange = this.collectedState.getPendingFieldChange();
+    if (pendingChange && this.controller.isConfirmationLocked()) {
+      this.controller.unlockForSingleFieldChange(pendingChange.field);
     }
 
-    // 3. Classify caller utterance for inactivity watchdog & output gating
-    let isMeaningful = false;
-    if (newlyCaptured.length > 0) {
-      // Valid booking field captured -> guaranteed meaningful response, NEVER off-topic!
-      this.controller.onCallerSpeechDetected();
-      isMeaningful = true;
-    } else {
-      const outcome = this.controller.onCallerTranscript(draft);
-      isMeaningful = outcome.action === 'meaningful';
+    // If caller confirmed at confirm step (or confirmed single-field change), lock confirmation
+    if (
+      (preField === 'confirm' || this.controller.getPendingChangeField() !== null) &&
+      this.collectedState.getDetails().confirmed &&
+      !this.slotConflictActive
+    ) {
+      this.collectedState.markConfirmedByCaller();
+      if (this.controller.getPendingChangeField() !== null) {
+        this.controller.confirmSingleFieldChange();
+      } else {
+        this.controller.lockConfirmation();
+      }
     }
 
-    // 4. Advance ConversationController strictly forward now that locked fields are updated
-    this.controller.syncDetails(this.details);
+    const updatedDetails = this.collectedState.getDetails();
+    this.controller.syncDetails(updatedDetails);
+    this.syncControllerGuardContext();
 
-    if (isMeaningful && !this.pendingToolCallInFlight) {
-      this.armCallerBridgingTimer();
-      this.armTurnStallWatchdog();
+    if (capture.changed) {
+      this.controller.onCallerActivity('state_update');
+      this.transport.sendEvent({ type: 'details', details: updatedDetails });
+      this.syncHub.notifyCallDetailsUpdated(this.buildActiveCallSnapshot());
     }
-    return isMeaningful;
+
+    const transcriptOutcome = this.controller.onCallerTranscript(utterance);
+    if (transcriptOutcome.action === 'noise_ignored') {
+      if (this.controller.getState() === 'CALLER_SPEAKING') {
+        this.controller.onNonMeaningfulSpeechEnded(true);
+      }
+      // If a stray noise/echo chunk arrived right after a server interruption,
+      // immediately recover the cut-off agent sentence instead of stalling in silence!
+      if (this.currentTurnInterruptedByServer && !this.verifiedBargeInActiveThisTurn) {
+        this.handleGeminiTurnComplete();
+      }
+      return;
+    }
+    if (
+      transcriptOutcome.action === 'off_topic_ignored' ||
+      transcriptOutcome.action === 'off_topic_redirect'
+    ) {
+      this.clearInterruptedRecoveryTimer();
+      if (
+        transcriptOutcome.action === 'off_topic_ignored' &&
+        this.controller.getState() === 'CALLER_SPEAKING'
+      ) {
+        this.controller.onNonMeaningfulSpeechEnded(true);
+      }
+      return;
+    }
+
+    // Caller finished a genuine meaningful turn — cancel any stale interrupted-turn recovery,
+    // start latency measurement, and arm bridging/anti-stall timers
+    this.clearInterruptedRecoveryTimer();
+    this.currentTurnInterruptedByServer = false;
+    this.allowRepeatExplainThisTurn = isRepeatOrTranslate;
+    this.recoveryAttemptsThisTurn = 0;
+    this.stallNudgesThisTurn = 0;
+    this.verifiedBargeInActiveThisTurn = false;
+    this.pauseTracker.resetTurn();
+    this.latency.markCallerTurnEnded(this.controller.getCurrentField());
+    this.controller.onCallerSpeechEnded();
+    this.armBridgingTimer();
+    this.armTurnStallTimer(TURN_STALL_NUDGE_MS);
   }
 
-  private handleSilenceAction(action: SilenceAction): void {
+  private handleOutputTranscriptionChunk(chunk: string): void {
+    if (this.suppressCurrentTurnUntilComplete) return;
+    if (!chunk || !chunk.trim()) return;
+
+    if (!this.activeAgentDraftId) {
+      this.activeAgentDraftId = `agent-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      this.activeAgentDraft = joinTranscriptionChunk('', chunk);
+    } else {
+      this.activeAgentDraft = joinTranscriptionChunk(this.activeAgentDraft, chunk);
+    }
+
+    const sanitized = sanitizeAgentUtterance(this.activeAgentDraft);
+    const details = this.collectedState.getDetails();
+
+    // Extra voice-layer check for Hindi opening greeting repeat (since replyCompleteness.ts is untouched)
     if (
-      this.closed ||
-      !this.geminiSession ||
-      this.pendingToolCallInFlight ||
-      this.controller.isGeminiTurnStreaming()
+      this.controller.hasGreetingBeenSpoken() &&
+      (isHindiOpeningGreetingRepeat(sanitized) ||
+        isRepeatedGreetingUtterance(sanitized))
+    ) {
+      console.warn(
+        `[VoiceSession ${this.sessionId}] Blocked repeated Hindi greeting mid-call; queuing clean recovery`
+      );
+      this.suppressAndQueueRecovery('repeated_greeting_guard');
+      return;
+    }
+
+    // Wrong-branch cancellation guard
+    if (isUnexpectedCancellationReply(sanitized, details.intent)) {
+      console.warn(
+        `[VoiceSession ${this.sessionId}] Blocked unexpected cancellation reply during ${details.intent} flow`
+      );
+      this.suppressAndQueueRecovery('unexpected_cancellation_branch');
+      return;
+    }
+
+    // SAID = DONE guard (never claim booked/confirmed if no booking is saved yet)
+    if (!this.savedBooking && isFalseBookingConfirmationReply(sanitized)) {
+      console.warn(
+        `[VoiceSession ${this.sessionId}] Blocked false booking confirmation before save_booking succeeded`
+      );
+      this.suppressAndQueueRecovery('false_booking_confirmation');
+      return;
+    }
+
+    // Run ConversationController + Fix #5 OutboundSpeechGuard checks
+    const check = this.controller.checkModelUtteranceText(sanitized);
+    if (check.suppress) {
+      if (
+        check.reason === 'turn_already_dropped' ||
+        check.reason === 'unsolicited_turn_blocked' ||
+        check.reason === 'disposed'
+      ) {
+        return;
+      }
+
+      if (check.reason === 'intra_turn_repeat_guard' && check.cleanedText) {
+        // Keep the clean first sentence playing smoothly in the browser — ONLY suppress
+        // trailing repeated chunks from Gemini instead of sending { type: 'interrupted' }!
+        this.activeAgentDraft = check.cleanedText;
+        this.suppressTailOnlyUntilComplete = true;
+        return;
+      }
+
+      console.warn(
+        `[VoiceSession ${this.sessionId}] Outbound speech blocked (${check.reason}${check.guardDetail ? `: ${check.guardDetail}` : ''})`
+      );
+      this.suppressAndQueueRecovery(check.reason || 'guard_blocked', check.replacement);
+      return;
+    }
+
+    this.transport.sendEvent({
+      type: 'transcript',
+      entry: {
+        id: this.activeAgentDraftId,
+        speaker: 'agent',
+        text: sanitized,
+        timestamp: new Date().toISOString(),
+      },
+    });
+  }
+
+  private suppressAndQueueRecovery(reason: string, replacement?: string): void {
+    const isCriticalSafetyGuard =
+      reason === 'repeated_greeting_guard' ||
+      reason === 'unexpected_cancellation_branch' ||
+      reason === 'false_booking_confirmation' ||
+      reason === 'invented_phone_readback' ||
+      reason === 'mismatched_phone_readback';
+
+    // Never cut off audio mid-sentence into dead silence once recovery budget is exhausted
+    // for non-critical conversational guards.
+    if (
+      !isCriticalSafetyGuard &&
+      this.recoveryAttemptsThisTurn >= MAX_RECOVERY_ATTEMPTS_PER_TURN
     ) {
       return;
     }
 
-    const stateSummary = this.contextManager.buildCompactStateSummary(
-      this.details,
-      action.field
-    );
+    this.suppressCurrentTurnUntilComplete = true;
+    this.agentAudioActuallyPlaying = false;
+    this.transport.sendEvent({ type: 'interrupted' });
+    this.pendingRecoveryTrigger = { reason, replacement };
+    this.clearPendingRecoveryFlushTimer();
+    this.pendingRecoveryFlushTimer = setTimeout(() => {
+      this.pendingRecoveryFlushTimer = null;
+      if (!this.stopped && this.suppressCurrentTurnUntilComplete) {
+        this.flushPendingGuardRecovery();
+      }
+    }, PENDING_RECOVERY_FLUSH_MS);
+  }
 
-    let promptText: string;
-    if (action.kind === 'inactivity_warning') {
-      promptText = `[Inactivity Warning] Say ONCE word-for-word, then wait: "${action.warningLine}"`;
-    } else if (action.kind === 'reminder') {
-      const reminderLine = this.getStepOrClarificationLine(action.field);
-      promptText = `[10s Silence] ${stateSummary}. Stay on "${action.field}". Say ONLY this short line ONCE (do NOT repeat full question if already asked): "${reminderLine}"`;
+  private flushPendingGuardRecovery(): void {
+    this.clearPendingRecoveryFlushTimer();
+    const pending = this.pendingRecoveryTrigger;
+    this.pendingRecoveryTrigger = null;
+    this.suppressCurrentTurnUntilComplete = false;
+    this.currentTurnHadAudio = false;
+    this.agentAudioActuallyPlaying = false;
+    this.currentTurnInterruptedByServer = false;
+    this.activeAgentDraft = '';
+    this.activeAgentDraftId = null;
+
+    // Close out the suppressed controller turn cleanly BEFORE starting recovery
+    this.controller.onGeminiTurnComplete('');
+
+    if (pending && this.recoveryAttemptsThisTurn < MAX_RECOVERY_ATTEMPTS_PER_TURN) {
+      this.triggerGuardRecovery(pending.reason, pending.replacement);
     } else {
-      promptText = `[Silence Wait] Do not re-ask. Say ONCE: "Lagta hai aap kuch soch rahe hain, main intezaar karti hoon, jab ready ho batayein." (or English equivalent).`;
-    }
-
-    console.info(
-      `[VoiceSession ${this.sessionId}] Silence/watchdog prompt -> ${action.kind} (field=${action.field})`
-    );
-
-    try {
-      this.geminiSession.sendClientContent({
-        turns: [
-          {
-            role: 'user',
-            parts: [{ text: promptText }],
-          },
-        ],
-        turnComplete: true,
-      });
-    } catch (err) {
-      console.error(
-        `[VoiceSession ${this.sessionId}] Failed sending silence prompt:`,
-        err
-      );
+      // Recovery budget exhausted or no pending trigger: exit AGENT_SPEAKING cleanly
+      // so the caller's mic is NEVER muted and "हेलो-हेलो" / "क्या हुआ?" is heard immediately!
+      this.awaitingPostToolAudio = false;
+      this.clearBridgingTimer();
+      this.clearTurnStallTimer();
+      this.controller.abortSuppressedTurnToWaiting();
     }
   }
 
-  private handleOffTopicRedirect(action: OffTopicRedirectAction): void {
-    if (
-      this.closed ||
-      !this.geminiSession ||
-      this.pendingToolCallInFlight ||
-      this.controller.isGeminiTurnStreaming()
-    ) {
+  private clearPendingRecoveryFlushTimer(): void {
+    if (this.pendingRecoveryFlushTimer) {
+      clearTimeout(this.pendingRecoveryFlushTimer);
+      this.pendingRecoveryFlushTimer = null;
+    }
+  }
+
+  private armInterruptedRecoveryTimer(): void {
+    this.clearInterruptedRecoveryTimer();
+    this.interruptedRecoveryTimer = setTimeout(() => {
+      this.interruptedRecoveryTimer = null;
+      if (this.stopped || this.verifiedBargeInActiveThisTurn) return;
+      if (!this.currentTurnInterruptedByServer) return;
+      this.handleGeminiTurnComplete();
+    }, INTERRUPTED_RECOVERY_GRACE_MS);
+  }
+
+  private clearInterruptedRecoveryTimer(): void {
+    if (this.interruptedRecoveryTimer) {
+      clearTimeout(this.interruptedRecoveryTimer);
+      this.interruptedRecoveryTimer = null;
+    }
+  }
+
+  private handleGeminiTurnComplete(): void {
+    this.clearInterruptedRecoveryTimer();
+
+    // If this turnComplete closes an intentionally suppressed turn, launch the queued
+    // recovery right now on a clean turn boundary so leftover chunks can never swallow it!
+    if (this.suppressCurrentTurnUntilComplete) {
+      this.flushPendingGuardRecovery();
       return;
     }
 
-    const stateSummary = this.contextManager.buildCompactStateSummary(
-      this.details,
-      action.field
-    );
-    const promptText = `[Off-Topic] ${stateSummary}. Redirect caller ("${action.callerText}") back to "${action.field}" ONCE: "${action.redirectLine}"`;
+    const rawDraft = sanitizeAgentUtterance(this.activeAgentDraft);
+    const hadAudio = this.currentTurnHadAudio;
+    const wasInterrupted = this.currentTurnInterruptedByServer;
 
-    try {
-      this.geminiSession.sendClientContent({
-        turns: [
-          {
-            role: 'user',
-            parts: [{ text: promptText }],
-          },
-        ],
-        turnComplete: true,
-      });
-    } catch (err) {
-      console.error(
-        `[VoiceSession ${this.sessionId}] Failed sending off-topic redirect:`,
-        err
+    this.currentTurnHadAudio = false;
+    if (!hadAudio) {
+      this.agentAudioActuallyPlaying = false;
+    }
+    this.currentTurnInterruptedByServer = false;
+    this.verifiedBargeInActiveThisTurn = false;
+
+    // Intermediate tool-call turnComplete while the DB tool is still executing — ignore cleanly
+    if (this.pendingToolCallInFlight) {
+      this.activeAgentDraft = '';
+      this.activeAgentDraftId = null;
+      return;
+    }
+
+    // If gemini-3.8-live emitted an empty turnComplete right after sendToolResponse
+    // without speaking the tool result (e.g. after a pre-tool empathy line), nudge it
+    // immediately to voice the tool result instead of stalling in silence!
+    if (this.awaitingPostToolAudio && !hadAudio) {
+      this.awaitingPostToolAudio = false;
+      this.activeAgentDraft = '';
+      this.activeAgentDraftId = null;
+      this.controller.beginPostToolResponse();
+      this.sendClientContent(
+        `The tool call just completed with live database results above. Immediately share the relevant result with the caller and ask the next single question in 1-2 short natural sentences. ${this.getLanguageDirective()}`,
+        true
       );
+      this.armTurnStallTimer(POST_BRIDGE_STALL_NUDGE_MS);
+      return;
     }
-  }
+    this.awaitingPostToolAudio = false;
 
-  private handleWatchdogTimeout(action: WatchdogTimeoutAction): void {
-    if (this.closed || !this.geminiSession) return;
+    const currentField = this.controller.getCurrentField();
 
-    const promptText = `[Auto-Close:${action.reason}] Say ONCE word-for-word then stop: "${action.closingLine}"`;
+    // Completeness check (Roman + Devanagari Hindi): recover automatically if reply cut off mid-sentence
+    const completeness = evaluateReplyCompleteness(rawDraft, currentField, {
+      interruptedByServer: wasInterrupted,
+      hadAudio,
+    });
+    const hindiIncomplete = isIncompleteHindiAgentReply(rawDraft);
+    const isIncomplete = !completeness.complete || hindiIncomplete.incomplete;
+    const incompleteReason = !completeness.complete
+      ? completeness.reason
+      : hindiIncomplete.reason;
 
-    try {
-      this.geminiSession.sendClientContent({
-        turns: [
-          {
-            role: 'user',
-            parts: [{ text: promptText }],
-          },
-        ],
-        turnComplete: true,
-      });
-    } catch (err) {
-      console.error(
-        `[VoiceSession ${this.sessionId}] Failed sending watchdog closing line:`,
-        err
-      );
-    }
-  }
-
-  private async handleGeminiMessage(message: LiveServerMessage): Promise<void> {
-    if (this.closed) return;
-
-    // 0. Capture real Gemini Live usageMetadata (zero extra API calls) & context token size
-    if (message.usageMetadata) {
-      this.usageTracker.recordUsageMetadata(message.usageMetadata);
-      this.latency.recordContextTokens(message.usageMetadata.promptTokenCount);
-    }
-
-    const content = message.serverContent;
-
-    // 0b. Detect server-side interruption mid-generation (Problem 1)
     if (
-      content?.interrupted &&
-      this.controller.getState() === 'AGENT_SPEAKING' &&
-      !this.pendingToolCallInFlight
+      isIncomplete &&
+      !this.controller.isWatchdogClosing() &&
+      this.recoveryAttemptsThisTurn < MAX_RECOVERY_ATTEMPTS_PER_TURN
     ) {
-      this.turnInterruptedByServer = true;
-    }
-
-    // 1. Caller speech transcription (inputAudioTranscription)
-    const inputChunk = content?.inputTranscription?.text;
-    if (inputChunk && inputChunk.trim()) {
-      const currentState = this.controller.getState();
-
-      if (this.controller.isWatchdogClosing()) {
-        // Call is closing after watchdog timeout — ignore trailing caller noise/audio
-      } else if (currentState === 'AGENT_SPEAKING') {
-        // Never interrupt or pause agent audio mid-sentence — buffer and evaluate after playback!
-        this.bufferedCallerDuringPlayback = this.appendTranscriptChunk(
-          this.bufferedCallerDuringPlayback,
-          inputChunk
-        );
-      } else if (currentState === 'CLOSING') {
-        this.closingCallerDraft = this.appendTranscriptChunk(
-          this.closingCallerDraft,
-          inputChunk
-        );
-        const outcome = this.controller.onClosingCallerTranscript(
-          this.closingCallerDraft
-        );
-        if (outcome === 'reopen_conversation') {
-          this.activeCallerDraftId = `c-${crypto.randomBytes(3).toString('hex')}`;
-          this.activeCallerDraft = this.closingCallerDraft;
-          this.evaluatedCallerDraftLength = this.activeCallerDraft.length;
-          this.closingCallerDraft = '';
-          this.transport.sendEvent({
-            type: 'transcript',
-            entry: {
-              id: this.activeCallerDraftId,
-              speaker: 'caller',
-              text: this.activeCallerDraft,
-              timestamp: new Date().toISOString(),
-            },
-          });
-          // Capture any post-save date/time change stated during the closing window immediately
-          const reopenedIngest = this.collectedState.ingestCallerUtterance(
-            this.activeCallerDraft,
-            'confirm',
-            this.activeDoctors
-          );
-          if (reopenedIngest.changed) {
-            this.syncStateToClients(true);
-          } else {
-            this.publishLiveSnapshot();
-          }
-        }
-      } else {
-        const candidateDraft = this.appendTranscriptChunk(
-          this.activeCallerDraft,
-          inputChunk
-        );
-        const preCheck = classifyCallerUtterance(
-          candidateDraft,
-          this.controller.getCurrentField(),
-          this.mode
-        );
-
-        // Pure noise / non-speech ASR tags (e.g. [noise], (applause), uh) are ignored completely
-        if (preCheck.category !== 'noise_or_empty') {
-          // ANY non-noise partial/final caller transcript immediately resets the inactivity watchdog!
-          this.clearCallerBridgingTimer();
-          this.clearTurnStallWatchdog();
-          this.controller.onCallerActivity('partial_transcript');
-          this.flushAgentDraft();
-          if (!this.activeCallerDraftId) {
-            this.activeCallerDraftId = `c-${crypto.randomBytes(3).toString('hex')}`;
-          }
-          this.activeCallerDraft = candidateDraft;
-          this.transport.sendEvent({
-            type: 'transcript',
-            entry: {
-              id: this.activeCallerDraftId,
-              speaker: 'caller',
-              text: this.activeCallerDraft,
-              timestamp: new Date().toISOString(),
-            },
-          });
-
-          // Live zero-lag panel update as caller speaks clean fields (refines across chunks before locking on settle)
-          const liveIngest = this.collectedState.ingestCallerUtterance(
-            candidateDraft,
-            this.controller.getCurrentField(),
-            this.activeDoctors,
-            new Date(),
-            { lockFields: false }
-          );
-          if (liveIngest.changed) {
-            this.syncStateToClients(false);
-          } else {
-            this.publishLiveSnapshot();
-          }
-
-          // Debounce full classification briefly so multi-chunk utterances are judged whole
-          this.scheduleCallerDraftEvaluation();
-        }
-      }
-    }
-
-    // 2. Model audio chunks (24kHz 16-bit PCM) — gated by ConversationController
-    const parts = content?.modelTurn?.parts ?? [];
-    for (const part of parts) {
-      if (part.inlineData?.data) {
-        // Ensure any settled caller draft is evaluated before gating model output
-        this.evaluatePendingCallerDraft();
-        const gate = this.controller.shouldForwardModelAudio();
-        if (!gate.allowed) {
-          continue;
-        }
-        this.clearCallerBridgingTimer();
-        this.clearTurnStallWatchdog();
-        this.clearVoiceAudioIdleTimer();
-        this.callerSpokeAudioInTurn = false;
-        this.awaitingPostToolAudio = false;
-        this.hasReceivedAnyModelAudio = true;
-        this.turnReceivedAudio = true;
-        this.latency.markFirstModelAudio();
-        this.flushCallerDraft();
-        this.transport.sendAudioPcm24k(part.inlineData.data);
-      }
-    }
-
-    // 3. Model speech transcription (outputAudioTranscription) — sanitized & checked by Repetition Guard
-    const outputChunk = content?.outputTranscription?.text;
-    if (outputChunk) {
-      this.evaluatePendingCallerDraft();
-      const rawCandidate = this.appendTranscriptChunk(
-        this.activeAgentDraft,
-        outputChunk
+      console.warn(
+        `[VoiceSession ${this.sessionId}] Incomplete reply detected (${incompleteReason}: "${rawDraft}") — recovering on step=${currentField}`
       );
-      const candidate = sanitizeAgentUtterance(rawCandidate);
-      const guard = this.controller.checkModelUtteranceText(candidate);
-      if (guard.suppress) {
-        if (guard.reason === 'intra_turn_repeat_guard') {
-          const cleanFirst = guard.cleanedText || deduplicateReplySentences(candidate).cleaned;
-          console.info(
-            `[VoiceSession ${this.sessionId}] Outgoing dedup guard clipped intra-turn repeat; kept: "${cleanFirst}"`
-          );
-          if (cleanFirst && cleanFirst !== this.activeAgentDraft) {
-            this.activeAgentDraft = cleanFirst;
-            if (this.activeAgentDraftId) {
-              this.transport.sendEvent({
-                type: 'transcript',
-                entry: {
-                  id: this.activeAgentDraftId,
-                  speaker: 'agent',
-                  text: this.activeAgentDraft,
-                  timestamp: new Date().toISOString(),
-                },
-              });
-            }
-            this.publishLiveSnapshot();
-          }
-        } else if (guard.reason === 'repeated_greeting_guard') {
-          console.warn(
-            `[VoiceSession ${this.sessionId}] Once-only greeting guard suppressed repeated greeting: "${candidate}"`
-          );
-          this.repeatedGreetingSuppressedInTurn = true;
-          this.activeAgentDraft = '';
-          this.activeAgentDraftId = null;
-          this.transport.sendEvent({ type: 'interrupted' });
-          this.publishLiveSnapshot();
-        } else if (
-          guard.reason === 'invented_phone_readback' ||
-          guard.reason === 'mismatched_phone_readback' ||
-          guard.reason === 'invented_date_readback' ||
-          guard.reason === 'mismatched_date_readback' ||
-          guard.reason === 'invented_time_readback' ||
-          guard.reason === 'mismatched_time_readback' ||
-          guard.reason === 'confirmation_already_locked' ||
-          guard.reason === 'single_field_reconfirm_only' ||
-          guard.reason === 'locked_field_reask' ||
-          guard.reason === 'out_of_order_step' ||
-          guard.reason === 'step_question_already_asked'
-        ) {
-          console.warn(
-            `[VoiceSession ${this.sessionId}] Outbound speech guard (${guard.reason}) blocked utterance: "${candidate}"${guard.guardDetail ? ` (${guard.guardDetail})` : ''}`
-          );
-          this.pendingGuardSuppression = {
-            reason: guard.reason,
-            replacement: guard.replacement,
-            detail: guard.guardDetail,
-          };
-          this.activeAgentDraft = '';
-          this.activeAgentDraftId = null;
-          this.transport.sendEvent({ type: 'interrupted' });
-          this.publishLiveSnapshot();
-        } else if (
-          guard.reason === 'duplicate_utterance_guard' ||
-          guard.reason === 'cross_turn_repeat_guard'
-        ) {
-          console.info(
-            `[VoiceSession ${this.sessionId}] Repetition guard (${guard.reason}) suppressed duplicate utterance: "${candidate}"`
-          );
-          this.activeAgentDraft = '';
-          this.activeAgentDraftId = null;
-          this.transport.sendEvent({ type: 'interrupted' });
-          this.publishLiveSnapshot();
-        }
-      } else {
-        this.clearCallerBridgingTimer();
-        this.clearTurnStallWatchdog();
-        this.clearVoiceAudioIdleTimer();
-        this.callerSpokeAudioInTurn = false;
-        this.awaitingPostToolAudio = false;
-        this.flushCallerDraft();
-        if (!this.activeAgentDraftId) {
-          this.activeAgentDraftId = `a-${crypto.randomBytes(3).toString('hex')}`;
-        }
-        this.activeAgentDraft = candidate;
-        this.transport.sendEvent({
-          type: 'transcript',
-          entry: {
-            id: this.activeAgentDraftId,
-            speaker: 'agent',
-            text: this.activeAgentDraft,
-            timestamp: new Date().toISOString(),
+      this.activeAgentDraft = '';
+      this.activeAgentDraftId = null;
+      this.triggerIncompleteReplyRecovery(rawDraft, currentField);
+      return;
+    }
+
+    // Final outbound speech validation safeguard
+    if (rawDraft && this.controller.hasGreetingBeenSpoken()) {
+      const verdict = validateOutboundSpeech({
+        text: rawDraft,
+        details: this.collectedState.getDetails(),
+        savedBooking: this.savedBooking,
+        foundBookings: this.foundBookings,
+        currentStep: currentField,
+        stepQuestionsEmitted: this.controller.getStepQuestionsEmitted(),
+        lockedFields: this.collectedState.getLockedFieldSet(),
+        confirmationLocked: this.controller.isConfirmationLocked(),
+        pendingChangeField: this.controller.getPendingChangeField(),
+        hospitalCallbackNumber: this.settings.human_callback_number,
+        isSlotConflictTurn: this.isSlotConflictTurn,
+        lastCallerInvalidPhoneDigits: this.collectedState.getLastCallerInvalidPhoneDigits(),
+        isStreaming: false,
+      });
+      if (
+        !verdict.allowed &&
+        this.recoveryAttemptsThisTurn < MAX_RECOVERY_ATTEMPTS_PER_TURN
+      ) {
+        this.activeAgentDraft = '';
+        this.activeAgentDraftId = null;
+        this.triggerGuardRecovery(verdict.reason || 'guard_blocked', verdict.replacement);
+        return;
+      }
+    }
+
+    const done = this.controller.onGeminiTurnComplete(rawDraft);
+    this.clearBridgingTimer();
+    this.clearTurnStallTimer();
+    // Keep slot-conflict guard relaxed across turns while negotiating an unavailable slot
+    this.isSlotConflictTurn = this.slotConflictActive;
+    this.syncControllerGuardContext();
+
+    const finalClean = deduplicateReplySentences(rawDraft).cleaned;
+    if (!done.wasSuppressed && finalClean) {
+      const entryId =
+        this.activeAgentDraftId ||
+        `agent-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const nowIso = new Date().toISOString();
+      const finalEntry: TranscriptEntry = {
+        id: entryId,
+        speaker: 'agent',
+        text: finalClean,
+        timestamp: nowIso,
+      };
+      this.transcript.push(finalEntry);
+      this.fullHistory.record('agent', finalClean, currentField, nowIso);
+      this.transport.sendEvent({ type: 'transcript', entry: finalEntry });
+      this.syncHub.notifyCallUpdated(this.buildActiveCallSnapshot());
+    }
+
+    this.activeAgentDraft = '';
+    this.activeAgentDraftId = null;
+
+    if (!done.wasSuppressed && !done.isBridging) {
+      this.latency.flushTurn();
+      this.transport.sendEvent({ type: 'agent_turn_complete' });
+    }
+  }
+
+  private async handleToolCalls(
+    functionCalls: Array<{
+      id?: string;
+      name?: string;
+      args?: Record<string, unknown>;
+    }>
+  ): Promise<void> {
+    if (this.stopped || !this.liveSession) return;
+
+    this.pendingToolCallInFlight = true;
+    this.awaitingPostToolAudio = true;
+    this.armBridgingTimer();
+
+    const functionResponses: Array<{
+      id: string;
+      name: string;
+      response: Record<string, unknown>;
+    }> = [];
+
+    for (const call of functionCalls) {
+      const toolName = (call.name || '').trim();
+      const toolId = call.id || `tool-${Date.now()}`;
+      const args = (call.args || {}) as Record<string, unknown>;
+      if (!toolName) continue;
+
+      const t0 = Date.now();
+      try {
+        // Execute every tool call FRESH against the repository — zero per-session tool caching
+        const result = await executeAgentTool(toolName, args, {
+          settings: this.settings,
+          repo: this.repo,
+          syncHook: this.syncHook,
+          mode: this.mode,
+          followupId: this.followupTask?.id ?? null,
+          followupAppointmentId: this.followupTask?.appointment_id ?? null,
+          requireCapturedInCall: this.mode === 'inbound',
+          isReconfirmationRequired: () =>
+            this.collectedState.isReconfirmationRequired(),
+          getTranscript: () => [...this.transcript],
+          getDetails: () => this.collectedState.getDetails(),
+          setDetails: (next) => {
+            this.collectedState.applyToolPatch(next);
           },
         });
 
-        // Keep panel doctor & phone readbacks synced in real time with the exact doctor being discussed
+        const durationMs = Date.now() - t0;
+        this.latency.recordToolCall(toolName, durationMs, false);
+
+        const updatedDetails = this.collectedState.getDetails();
+        this.controller.onToolCall(toolName, updatedDetails);
+
+        const isConflictOrUnavailable =
+          result.response.conflict === true ||
+          result.response.slot_conflict === true ||
+          (result.response.ok === false &&
+            (toolName === 'save_booking' || toolName === 'update_booking'));
+        const isScheduleOrAvailabilityLookup =
+          toolName === 'get_doctor_schedule' ||
+          toolName === 'get_doctors_for_problem';
+
+        if (isConflictOrUnavailable) {
+          this.slotConflictActive = true;
+          this.isSlotConflictTurn = true;
+          if (this.controller.isConfirmationLocked()) {
+            this.controller.unlockForSingleFieldChange('time');
+          }
+        } else if (isScheduleOrAvailabilityLookup) {
+          this.isSlotConflictTurn = true;
+        }
+
+        if (result.foundBookings) {
+          this.foundBookings = result.foundBookings;
+        }
+
+        // If Gemini invoked find_booking while intent was still 'unknown', mark intent='inquiry'
+        // so follow-up lookup replies ("आपके नाम से कोई एक्टिव अपॉइंटमेंट नहीं मिल रही है,
+        // कृपया अपना रजिस्टर्ड मोबाइल नंबर बताइए") are NEVER blocked by new-booking step order!
         if (
-          this.collectedState.ingestAgentUtterance(candidate, this.activeDoctors)
+          toolName === 'find_booking' &&
+          this.collectedState.getDetails().intent === 'unknown'
         ) {
-          this.syncStateToClients(true);
-        } else {
-          this.publishLiveSnapshot();
-        }
-      }
-    }
-
-    // 4. Gemini function calling tools (RAM-cached reads + parallel execution + 750ms bridging line + async portal sync)
-    const functionCalls = message.toolCall?.functionCalls ?? [];
-    if (functionCalls.length > 0 && this.geminiSession) {
-      this.clearCallerBridgingTimer();
-      this.clearTurnStallWatchdog();
-      this.clearVoiceAudioIdleTimer();
-      this.evaluatePendingCallerDraft();
-      this.flushCallerDraft();
-      this.flushAgentDraft();
-      this.pendingToolCallInFlight = true;
-
-      // If any tool takes > 6.5s, speak AT MOST ONE short bridging line while it finishes
-      let bridgingTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
-        bridgingTimer = null;
-        if (this.closed || !this.geminiSession || this.bridgingSentForTurn) {
-          return;
-        }
-        if (!this.controller.allowBridgingOutput()) {
-          return;
-        }
-        this.bridgingSentForTurn = true;
-        this.latency.markBridgingLineSpoken();
-        console.info(
-          `[VoiceSession ${this.sessionId}] Tool exceeded ${TOOL_BRIDGING_LINE_DELAY_MS}ms — speaking bridging line once`
-        );
-        try {
-          this.geminiSession.sendClientContent({
-            turns: [
-              {
-                role: 'user',
-                parts: [
-                  {
-                    text: `[SYSTEM SLOW TOOL WAIT] Say ONLY this exact short bridging phrase once while the lookup finishes (NEVER repeat any step question): "${SILENCE_BRIDGE_LINE}"`,
-                  },
-                ],
-              },
-            ],
-            turnComplete: true,
-          });
-        } catch {
-          // Non-fatal if session is mid-tool-response
-        }
-      }, TOOL_BRIDGING_LINE_DELAY_MS);
-
-      const executed = await Promise.all(
-        functionCalls.map(async (call) => {
-          const toolName = call.name || 'unknown';
-          const args = (call.args ?? {}) as Record<string, unknown>;
-          const startedMs = Date.now();
-          const sessionCached = this.toolCache.get(toolName, args);
-          if (sessionCached) {
-            const elapsedMs = Date.now() - startedMs;
-            console.info(
-              `[VoiceSession ${this.sessionId}] Tool call (session cache HIT): ${toolName}`,
-              JSON.stringify(args)
-            );
-            this.latency.recordToolCall(toolName, elapsedMs, true);
-            return { call, toolName, result: sessionCached };
-          }
-          console.info(
-            `[VoiceSession ${this.sessionId}] Tool call: ${toolName}`,
-            JSON.stringify(args)
-          );
-          const result = await executeAgentTool(toolName, args, {
-            settings: this.settings,
-            repo: this.repo,
-            syncHook: this.syncHook,
-            mode: this.mode,
-            followupId: this.followupTask?.id ?? null,
-            followupAppointmentId: this.followupTask?.appointment_id ?? null,
-            requireCapturedInCall: this.mode === 'inbound',
-            isReconfirmationRequired: () =>
-              this.collectedState.isReconfirmationRequired(),
-            getTranscript: () => this.getFullTranscriptSnapshot(),
-            getDetails: () => this.details,
-            setDetails: (next) => {
-              this.collectedState.applyToolPatch(next, {
-                allowOverwriteLocked:
-                  toolName === 'save_booking' || toolName === 'update_booking',
-                lockDoctor: toolName === 'save_booking',
-              });
-              this.syncStateToClients(true);
-            },
-          });
-          this.toolCache.set(toolName, args, result);
-          const elapsedMs = Date.now() - startedMs;
-          this.latency.recordToolCall(toolName, elapsedMs, result.cached);
-          return { call, toolName, result };
-        })
-      );
-
-      if (bridgingTimer !== null) {
-        clearTimeout(bridgingTimer);
-        bridgingTimer = null;
-      }
-
-      const functionResponses = executed.map(({ call, toolName, result }) => ({
-        id: call.id,
-        name: toolName,
-        response: result.response,
-      }));
-
-      // Send tool response to Gemini IMMEDIATELY — never block voice on portal broadcasts!
-      this.turnReceivedAudio = false;
-      this.turnInterruptedByServer = false;
-      this.awaitingPostToolAudio = true;
-      this.controller.beginPostToolResponse();
-      if (!this.closed && this.geminiSession) {
-        this.geminiSession.sendToolResponse({ functionResponses });
-      }
-      this.pendingToolCallInFlight = false;
-
-      // Post-tool state updates & asynchronous portal sync
-      let needAppointmentsBroadcast = false;
-      let needFollowupsBroadcast = false;
-
-      for (const { toolName, result } of executed) {
-        // When 2+ doctors match, clear any unconfirmed stale doctor so the panel waits for the caller's choice,
-        // and record all matched doctors so Problem 5 safeguard guarantees ALL of them are named aloud!
-        if (toolName === 'get_doctors_for_problem' && result.response.ok === true) {
-          const matchedDocs = Array.isArray(result.response.doctors)
-            ? (result.response.doctors as Array<{
-                doctor_name?: string;
-                specializations?: string;
-              }>)
-            : [];
-          if (matchedDocs.length > 0) {
-            this.pendingRequiredDoctors = matchedDocs
-              .filter((d) => Boolean(d.doctor_name))
-              .map((d) => ({
-                doctor_name: String(d.doctor_name),
-                specializations: String(d.specializations || ''),
-              }));
-            this.doctorListFollowupSent = false;
-          }
-          if (matchedDocs.length > 1) {
-            if (this.collectedState.clearUnconfirmedDoctor()) {
-              this.syncStateToClients(false);
-            }
-          }
+          this.collectedState.applyToolPatch({ intent: 'inquiry' });
         }
 
-        this.controller.onToolCall(toolName, this.details);
-
-        if (toolName === 'save_booking' || toolName === 'update_booking') {
-          if (result.response.ok === true) {
-            this.lastBookingToolFailure = null;
-            this.toolCache.invalidateSchedules();
-            if (result.booking) {
-              this.savedBookingRecord = result.booking;
-            }
-            this.collectedState.markConfirmedByCaller();
-            this.controller.lockConfirmation();
-            this.syncControllerGuardContext();
-          } else {
-            this.lastBookingToolFailure = {
-              toolName,
-              conflict: Boolean(result.response.conflict),
-              reason: String(result.response.error || result.summary),
-            };
-            this.syncControllerGuardContext();
-          }
+        if (
+          result.booking &&
+          (result.action === 'created' ||
+            result.action === 'updated' ||
+            result.action === 'cancelled')
+        ) {
+          this.savedBooking = result.booking;
+          this.matchedBookingId = result.booking.id;
+        } else if (
+          toolName === 'find_booking' &&
+          result.booking &&
+          result.response.active_count === 1
+        ) {
+          this.matchedBookingId = result.booking.id;
         }
 
         if (
           result.response.ok === true &&
           (toolName === 'save_booking' ||
             toolName === 'update_booking' ||
-            toolName === 'cancel_booking')
+            toolName === 'cancel_booking' ||
+            toolName === 'save_no_show_reason')
         ) {
-          if (toolName === 'cancel_booking') {
-            this.toolCache.invalidateSchedules();
-          }
+          this.slotConflictActive = false;
+          this.isSlotConflictTurn = false;
           this.controller.markWorkCompleteForClosing();
         }
 
-        if (
-          this.mode === 'followup' &&
-          result.response.ok === true &&
-          (toolName === 'save_no_show_reason' ||
-            toolName === 'update_booking' ||
-            toolName === 'cancel_booking')
-        ) {
-          this.followupResolved = true;
-          if (toolName === 'save_no_show_reason') {
-            this.controller.markWorkCompleteForClosing();
-          }
+        this.syncControllerGuardContext();
+        this.transport.sendEvent({
+          type: 'details',
+          details: this.collectedState.getDetails(),
+        });
+        this.syncHub.notifyCallDetailsUpdated(this.buildActiveCallSnapshot());
+
+        if (result.action) {
+          this.transport.sendEvent({
+            type: 'booking_updated',
+            action: result.action,
+            booking: result.booking,
+          });
         }
 
-        if (toolName !== 'update_collected_details') {
-          const entry: TranscriptEntry = {
-            id: `sys-${crypto.randomBytes(3).toString('hex')}`,
-            speaker: 'system',
-            text: result.summary,
-            timestamp: new Date().toISOString(),
-          };
-          this.transcript.push(entry);
-          this.transport.sendEvent({ type: 'transcript', entry });
-          this.publishLiveSnapshot();
-        }
-
-        if (result.bookingsChanged || result.followupsChanged) {
-          if (result.action) {
-            this.transport.sendEvent({
-              type: 'booking_updated',
-              action: result.action,
-              booking: result.booking,
-            });
-          }
-          if (
-            toolName === 'save_booking' &&
-            result.response.ok === true &&
-            result.booking
-          ) {
+        if (result.bookingsChanged) {
+          if (result.action === 'created' && result.booking) {
             this.syncHub.notifyBookingCreated(result.booking);
           }
-          if (result.bookingsChanged) needAppointmentsBroadcast = true;
-          if (result.followupsChanged) needFollowupsBroadcast = true;
-        }
-      }
-
-      // Guard against post-tool silent hang (>2.2s after tool response with no audio)
-      this.stallNudgeSentForTurn = false;
-      this.armTurnStallWatchdog(2200);
-
-      if (needAppointmentsBroadcast || needFollowupsBroadcast) {
-        void Promise.all([
-          needAppointmentsBroadcast
-            ? this.repo.listAppointments()
-            : Promise.resolve(null),
-          needFollowupsBroadcast
-            ? this.repo.listFollowups()
-            : Promise.resolve(null),
-        ])
-          .then(([allAppointments, allFollowups]) => {
-            if (allAppointments) {
-              this.syncHub.notifyAppointmentsChanged(allAppointments);
-            }
-            if (allFollowups) {
-              this.syncHub.notifyFollowupsChanged(allFollowups);
-            }
-          })
-          .catch((syncErr) => {
-            console.error(
-              `[VoiceSession ${this.sessionId}] Failed broadcasting MongoDB change:`,
-              syncErr
-            );
-          });
-      }
-    }
-
-    // 5. Turn complete -> verify complete reply (Problem 1), finalize utterance, print [Latency] log, & notify browser
-    const interactionStatus = content?.interactionStatus;
-    const isFinalTurnComplete = this.thinkingSetting.extendedThinkingEnabled
-      ? interactionStatus === InteractionStatus.IDLE ||
-        (Boolean(content?.turnComplete) &&
-          interactionStatus !== InteractionStatus.IN_PROGRESS)
-      : Boolean(content?.turnComplete);
-
-    if (isFinalTurnComplete) {
-      // Never finalize mid-tool-call or on a pre-tool empty turnComplete
-      if (
-        this.pendingToolCallInFlight ||
-        (this.awaitingPostToolAudio &&
-          !this.turnReceivedAudio &&
-          !this.activeAgentDraft.trim())
-      ) {
-        return;
-      }
-
-      if (this.controller.getState() !== 'AGENT_SPEAKING') {
-        this.evaluatePendingCallerDraft();
-        this.flushCallerDraft();
-      }
-
-      const finalText = deduplicateReplySentences(this.activeAgentDraft).cleaned;
-      this.activeAgentDraft = finalText;
-      const completeness = evaluateReplyCompleteness(
-        finalText,
-        this.controller.getCurrentField(),
-        {
-          interruptedByServer: this.turnInterruptedByServer,
-          hadAudio: this.turnReceivedAudio,
-        }
-      );
-
-      // Safeguard (Problem 1): if reply cut off mid-sentence or generation failed, recover SAME step immediately!
-      if (
-        !completeness.complete &&
-        this.recoveryAttemptsForTurn < MAX_RECOVERY_ATTEMPTS_PER_TURN &&
-        !this.controller.isWatchdogClosing() &&
-        !this.closed &&
-        this.geminiSession &&
-        (this.controller.getState() === 'AGENT_SPEAKING' ||
-          this.turnReceivedAudio ||
-          finalText.length > 0)
-      ) {
-        this.recoveryAttemptsForTurn += 1;
-        this.turnInterruptedByServer = false;
-        this.turnReceivedAudio = false;
-        this.clearCallerBridgingTimer();
-        this.clearTurnStallWatchdog();
-        const currentField = this.controller.getCurrentField();
-        const stateSummary = this.contextManager.buildCompactStateSummary(
-          this.details,
-          currentField
-        );
-        const fieldDesc =
-          this.mode === 'followup'
-            ? 'whether everything is alright and if they want to reschedule'
-            : FIELD_DESCRIPTIONS[currentField];
-
-        console.warn(
-          `[VoiceSession ${this.sessionId}] Incomplete reply detected (${completeness.reason}: "${finalText}") — auto-recovering same step (attempt ${this.recoveryAttemptsForTurn}/${MAX_RECOVERY_ATTEMPTS_PER_TURN}, field=${currentField})`
-        );
-
-        // Clear incomplete draft so transcript shows the clean completed sentence
-        this.activeAgentDraft = '';
-        this.activeAgentDraftId = null;
-        this.controller.beginRecoveryTurn();
-
-        try {
-          this.geminiSession.sendClientContent({
-            turns: [
-              {
-                role: 'user',
-                parts: [
-                  {
-                    text: `[Recover] Cut off ("${finalText || 'empty'}"). ${stateSummary}. Give full 1-2 sentence reply for "${currentField}" (${fieldDesc}); no repeats or re-asking.`,
-                  },
-                ],
-              },
-            ],
-            turnComplete: true,
-          });
-        } catch (err) {
-          console.error(
-            `[VoiceSession ${this.sessionId}] Recovery prompt failed:`,
-            err
-          );
-        }
-        return;
-      }
-
-      // Safeguard (Wrong-Branch Cancellation Guard):
-      // Never let a booking call derail into cancellation unless the caller explicitly asked to cancel!
-      if (
-        this.mode === 'inbound' &&
-        finalText &&
-        this.recoveryAttemptsForTurn < MAX_RECOVERY_ATTEMPTS_PER_TURN &&
-        !this.controller.isWatchdogClosing() &&
-        !this.controller.isPendingCloseAfterPlayback() &&
-        !this.closed &&
-        this.geminiSession &&
-        isUnexpectedCancellationReply(finalText, this.details.intent)
-      ) {
-        this.recoveryAttemptsForTurn += 1;
-        this.turnInterruptedByServer = false;
-        this.turnReceivedAudio = false;
-        this.clearCallerBridgingTimer();
-        this.clearTurnStallWatchdog();
-        const currentField = this.controller.getCurrentField();
-        const stateSummary = this.contextManager.buildCompactStateSummary(
-          this.details,
-          currentField
-        );
-        console.warn(
-          `[VoiceSession ${this.sessionId}] Wrong-branch guard: blocked unexpected cancellation reply ("${finalText}") — redirecting to booking step "${currentField}"`
-        );
-        this.activeAgentDraft = '';
-        this.activeAgentDraftId = null;
-        this.controller.beginRecoveryTurn();
-        try {
-          this.geminiSession.sendClientContent({
-            turns: [
-              {
-                role: 'user',
-                parts: [
-                  {
-                    text: `[Booking-Only] Caller is BOOKING, NOT cancelling. ${stateSummary}. Ask ONLY for "${currentField}" (${FIELD_DESCRIPTIONS[currentField]}) in 1 polite complete sentence.`,
-                  },
-                ],
-              },
-            ],
-            turnComplete: true,
-          });
-        } catch (err) {
-          console.error(
-            `[VoiceSession ${this.sessionId}] Wrong-branch recovery prompt failed:`,
-            err
-          );
-        }
-        return;
-      }
-
-      // Safeguard (Fix 5 — Once-Only Greeting Across Compaction):
-      // If a repeated greeting was suppressed mid-stream or detected at turn-complete,
-      // immediately continue on the current missing field without repeating the greeting!
-      if (
-        (this.repeatedGreetingSuppressedInTurn ||
-          (this.controller.hasGreetingBeenSpoken() &&
-            finalText &&
-            isRepeatedGreetingUtterance(finalText))) &&
-        this.recoveryAttemptsForTurn < MAX_RECOVERY_ATTEMPTS_PER_TURN &&
-        !this.controller.isWatchdogClosing() &&
-        !this.closed &&
-        this.geminiSession
-      ) {
-        this.repeatedGreetingSuppressedInTurn = false;
-        this.recoveryAttemptsForTurn += 1;
-        this.turnInterruptedByServer = false;
-        this.turnReceivedAudio = false;
-        this.clearCallerBridgingTimer();
-        this.clearTurnStallWatchdog();
-        const currentField = this.controller.getCurrentField();
-        const stateSummary = this.contextManager.buildCompactStateSummary(
-          this.details,
-          currentField
-        );
-        const confirmHint =
-          currentField === 'confirm'
-            ? ` Summary to confirm: ${this.collectedState.buildConfirmationSummary()}.`
-            : '';
-        console.warn(
-          `[VoiceSession ${this.sessionId}] Once-only greeting safeguard: recovering with continuation on "${currentField}"`
-        );
-        this.activeAgentDraft = '';
-        this.activeAgentDraftId = null;
-        this.controller.beginRecoveryTurn();
-        try {
-          this.geminiSession.sendClientContent({
-            turns: [
-              {
-                role: 'user',
-                parts: [
-                  {
-                    text: `[Continue-No-Greeting] Greeting ALREADY spoken — NEVER greet again. ${stateSummary}.${confirmHint} Continue with 1 short polite sentence asking ONLY for "${currentField}" (${FIELD_DESCRIPTIONS[currentField]}).`,
-                  },
-                ],
-              },
-            ],
-            turnComplete: true,
-          });
-        } catch (err) {
-          console.error(
-            `[VoiceSession ${this.sessionId}] No-greeting continuation prompt failed:`,
-            err
-          );
-        }
-        return;
-      }
-
-      // Safeguard (Fix 3 — SAID = DONE):
-      // Never allow a spoken claim of "book ho gaya / confirm kar raha hoon" when the
-      // underlying save_booking/update_booking tool just failed or hit a slot conflict!
-      if (
-        this.lastBookingToolFailure &&
-        finalText &&
-        this.recoveryAttemptsForTurn < MAX_RECOVERY_ATTEMPTS_PER_TURN &&
-        !this.controller.isWatchdogClosing() &&
-        !this.closed &&
-        this.geminiSession &&
-        isFalseBookingConfirmationReply(finalText)
-      ) {
-        const failure = this.lastBookingToolFailure;
-        this.recoveryAttemptsForTurn += 1;
-        this.turnInterruptedByServer = false;
-        this.turnReceivedAudio = false;
-        this.clearCallerBridgingTimer();
-        this.clearTurnStallWatchdog();
-        console.warn(
-          `[VoiceSession ${this.sessionId}] SAID=DONE guard: blocked false confirmation ("${finalText}") after ${failure.toolName} failed (conflict=${failure.conflict})`
-        );
-        this.activeAgentDraft = '';
-        this.activeAgentDraftId = null;
-        this.controller.beginRecoveryTurn();
-        const correctionText = failure.conflict
-          ? `[Slot-Conflict] The slot was BLOCKED (NOT booked). NEVER say confirmed or booked. Politely apologize, state that this time slot is already booked, and ask for another time or date in 1 short sentence.`
-          : `[Not-Saved] Booking was NOT saved yet (${failure.reason}). NEVER say confirmed or booked. Follow the missing/re-confirm instruction in 1 short sentence.`;
-        try {
-          this.geminiSession.sendClientContent({
-            turns: [{ role: 'user', parts: [{ text: correctionText }] }],
-            turnComplete: true,
-          });
-        } catch (err) {
-          console.error(
-            `[VoiceSession ${this.sessionId}] SAID=DONE recovery prompt failed:`,
-            err
-          );
-        }
-        return;
-      }
-
-      // Safeguard (Fix Prompt #5 — Outbound Speech Guard Recovery):
-      // Recover cleanly whenever a mid-stream or final-turn utterance violated:
-      // - Rule 1: Step question already asked -> speak short clarification line only
-      // - Rule 2: Invented/mismatched phone, date, or time readback -> never invent, use collectedState only
-      // - Rule 3: Confirmation already locked -> proceed directly to save_booking or closing line only;
-      //           or single-field change -> re-confirm ONLY that one changed field
-      // - Rule 4: Out-of-order step / locked-field re-ask -> stay on exact current step
-      if (
-        this.mode === 'inbound' &&
-        this.recoveryAttemptsForTurn < MAX_RECOVERY_ATTEMPTS_PER_TURN &&
-        !this.controller.isWatchdogClosing() &&
-        !this.closed &&
-        this.geminiSession
-      ) {
-        let violation = this.pendingGuardSuppression;
-        this.pendingGuardSuppression = null;
-
-        if (!violation && finalText && !this.controller.isPendingCloseAfterPlayback()) {
-          const finalVerdict = validateOutboundSpeech({
-            text: finalText,
-            details: this.details,
-            savedBooking: this.savedBookingRecord,
-            currentStep: this.controller.getCurrentField(),
-            stepQuestionsEmitted: this.controller.getStepQuestionsEmitted(),
-            lockedFields: this.collectedState.getLockedFieldSet(),
-            confirmationLocked: this.controller.isConfirmationLocked(),
-            pendingChangeField: this.controller.getPendingChangeField(),
-            hospitalCallbackNumber: this.settings.human_callback_number,
-            isSlotConflictTurn: Boolean(this.lastBookingToolFailure?.conflict),
-          });
-          if (!finalVerdict.allowed && finalVerdict.reason) {
-            violation = {
-              reason: finalVerdict.reason,
-              replacement: finalVerdict.replacement,
-              detail: finalVerdict.detail,
-            };
-          }
+          const allAppointments = await this.repo.listAppointments();
+          this.syncHub.notifyAppointmentsChanged(allAppointments);
         }
 
-        if (violation) {
-          this.recoveryAttemptsForTurn += 1;
-          this.turnInterruptedByServer = false;
-          this.turnReceivedAudio = false;
-          this.clearCallerBridgingTimer();
-          this.clearTurnStallWatchdog();
-          const currentField = this.controller.getCurrentField();
-          const stateSummary = this.contextManager.buildCompactStateSummary(
-            this.details,
-            currentField
-          );
-          let recoveryPrompt: string;
-
-          if (violation.reason === 'confirmation_already_locked') {
-            if (!this.savedBookingRecord) {
-              recoveryPrompt = `[Confirmed-Save-Now] Caller ALREADY confirmed — NEVER ask confirmation again. Call save_booking NOW with ONLY these details: ${this.collectedState.buildConfirmationSummary()}.`;
-            } else {
-              recoveryPrompt = `[Already-Booked] Booking ${this.savedBookingRecord.id} is ALREADY saved and confirmed. NEVER ask confirmation or any field again. Say ONLY a 1-sentence polite closing thank-you.`;
-            }
-          } else if (violation.reason === 'single_field_reconfirm_only') {
-            const singlePrompt =
-              this.collectedState.buildSingleFieldReconfirmPrompt() ||
-              CLARIFICATION_LINE;
-            recoveryPrompt = `[Single-Field-Reconfirm] Re-confirm ONLY the changed field (NEVER recite all details or ask another field). Say ONLY: "${singlePrompt}"`;
-          } else if (
-            violation.reason === 'step_question_already_asked' ||
-            violation.reason === 'invented_phone_readback' ||
-            violation.reason === 'invented_date_readback' ||
-            violation.reason === 'invented_time_readback'
-          ) {
-            const safeLine =
-              violation.replacement ||
-              this.getStepOrClarificationLine(currentField);
-            recoveryPrompt = `[Speech-Guard:${violation.reason}] NEVER invent digits, dates, or times and NEVER repeat an already-asked question. Say ONLY: "${safeLine}"`;
-          } else if (
-            violation.reason === 'mismatched_phone_readback' ||
-            violation.reason === 'mismatched_date_readback' ||
-            violation.reason === 'mismatched_time_readback'
-          ) {
-            recoveryPrompt = `[Exact-Readback-Only] Read back ONLY the exact captured details from THIS call (never alter phone/date/time): ${this.collectedState.buildConfirmationSummary()}.`;
-          } else {
-            const safeLine = this.getStepOrClarificationLine(currentField);
-            const confirmHint =
-              currentField === 'confirm' && !this.controller.isConfirmationLocked()
-                ? ` Confirm ONLY these details from THIS call once: ${this.collectedState.buildConfirmationSummary()}.`
-                : '';
-            recoveryPrompt = `[Strict-Order:${violation.reason}] ${stateSummary}.${confirmHint} Do NOT ask out-of-order or locked fields. Say ONLY: "${safeLine}"`;
-          }
-
-          console.warn(
-            `[VoiceSession ${this.sessionId}] Fix #5 outbound guard recovery (${violation.reason}, field=${currentField})${violation.detail ? ` — ${violation.detail}` : ''}`
-          );
-          this.activeAgentDraft = '';
-          this.activeAgentDraftId = null;
-          this.controller.beginRecoveryTurn();
-          try {
-            this.geminiSession.sendClientContent({
-              turns: [{ role: 'user', parts: [{ text: recoveryPrompt }] }],
-              turnComplete: true,
-            });
-          } catch (err) {
-            console.error(
-              `[VoiceSession ${this.sessionId}] Fix #5 guard recovery prompt failed:`,
-              err
-            );
-          }
-          return;
+        if (result.followupsChanged) {
+          const allFollowups = await this.repo.listFollowups();
+          this.syncHub.notifyFollowupsChanged(allFollowups);
         }
-      }
 
-      // Safeguard (Problem 5): when get_doctors_for_problem returned active doctors,
-      // verify ALL matched doctors were actually named aloud (catches both pre-tool empathy
-      // turnComplete swallowing the tool reply and model skipping 1 of 2+ matched doctors!)
-      if (
-        this.pendingRequiredDoctors.length > 0 &&
-        !this.doctorListFollowupSent &&
-        !this.controller.isWatchdogClosing() &&
-        !this.closed &&
-        this.geminiSession
-      ) {
-        const lowerReply = finalText.toLowerCase();
-        const missingDocs = this.pendingRequiredDoctors.filter((d) => {
-          const clean = d.doctor_name.toLowerCase().replace(/^dr\.?\s*/i, '').trim();
-          const parts = clean.split(/\s+/).filter((p) => p.length >= 3);
-          const surname = parts[parts.length - 1] || clean;
-          return !lowerReply.includes(clean) && !lowerReply.includes(surname);
+        functionResponses.push({
+          id: toolId,
+          name: toolName,
+          response: result.response,
         });
-
-        if (missingDocs.length > 0) {
-          this.doctorListFollowupSent = true;
-          this.turnInterruptedByServer = false;
-          this.turnReceivedAudio = false;
-          this.clearTurnStallWatchdog();
-          const listStr = this.pendingRequiredDoctors
-            .map((d) => `${d.doctor_name} (${d.specializations})`)
-            .join('; ');
-          console.info(
-            `[VoiceSession ${this.sessionId}] Matched doctor safeguard: missing [${missingDocs
-              .map((d) => d.doctor_name)
-              .join(', ')}] in reply — prompting Gemini to name ALL matched doctors`
-          );
-          // Flush any valid empathy text already spoken, then immediately speak the complete doctor list
-          if (finalText && completeness.complete) {
-            this.flushAgentDraft();
-          } else {
-            this.activeAgentDraft = '';
-            this.activeAgentDraftId = null;
-          }
-          this.controller.beginRecoveryTurn();
-          try {
-            this.geminiSession.sendClientContent({
-              turns: [
-                {
-                  role: 'user',
-                  parts: [
-                    {
-                      text: `[Doctors] Matched: ${listStr}. Name ALL ${this.pendingRequiredDoctors.length} doctors clearly & ask which to book first.`,
-                    },
-                  ],
-                },
-              ],
-              turnComplete: true,
-            });
-          } catch (err) {
-            console.error(
-              `[VoiceSession ${this.sessionId}] Matched doctor safeguard prompt failed:`,
-              err
-            );
-          }
-          return;
-        }
-        // All matched doctors were named!
-        this.pendingRequiredDoctors = [];
-        this.doctorListFollowupSent = false;
+      } catch (err) {
+        const durationMs = Date.now() - t0;
+        this.latency.recordToolCall(toolName, durationMs, false);
+        const message =
+          err instanceof Error ? err.message : 'Tool execution error';
+        console.error(
+          `[VoiceSession ${this.sessionId}] Tool ${toolName} failed:`,
+          err
+        );
+        functionResponses.push({
+          id: toolId,
+          name: toolName,
+          response: { ok: false, error: message },
+        });
       }
-
-      // Reset per-turn recovery flags and finalize cleanly
-      this.recoveryAttemptsForTurn = 0;
-      this.repeatedGreetingSuppressedInTurn = false;
-      this.pendingGuardSuppression = null;
-      this.turnInterruptedByServer = false;
-      this.turnReceivedAudio = false;
-      this.awaitingPostToolAudio = false;
-      this.stallNudgeSentForTurn = false;
-      this.callerSpokeAudioInTurn = false;
-      this.pendingRequiredDoctors = [];
-      this.doctorListFollowupSent = false;
-      this.clearCallerBridgingTimer();
-      this.clearTurnStallWatchdog();
-      this.clearVoiceAudioIdleTimer();
-
-      const { wasSuppressed, isBridging } =
-        this.controller.onGeminiTurnComplete(finalText);
-
-      if (wasSuppressed) {
-        this.activeAgentDraft = '';
-        this.activeAgentDraftId = null;
-      } else if (isBridging) {
-        // Bridging phrase finished — flush its text to transcript, keep bridgingSentForTurn=true
-        // so at most ONE bridging line fires per gap, and arm post-bridge stall recovery so
-        // the call can NEVER sit in 24-48s dead silence!
-        this.flushAgentDraft();
-        this.armTurnStallWatchdog(POST_BRIDGE_STALL_NUDGE_MS);
-      } else {
-        this.bridgingSentForTurn = false;
-        this.flushAgentDraft();
-        this.latency.flushTurn();
-        this.transport.sendEvent({ type: 'agent_turn_complete' });
-      }
-      this.publishLiveSnapshot();
     }
-  }
 
-  private appendTranscriptChunk(existing: string, incoming: string): string {
-    if (!existing) return incoming.trimStart();
-    if (!incoming) return existing;
-    const needsSpace =
-      !existing.endsWith(' ') &&
-      !incoming.startsWith(' ') &&
-      !/^[,.;!?।]/.test(incoming);
-    return needsSpace ? `${existing} ${incoming}` : `${existing}${incoming}`;
-  }
+    this.pendingToolCallInFlight = false;
 
-  private pushFinalCallerTranscript(text: string): void {
-    const trimmed = text.trim();
-    if (!trimmed) return;
-    const fieldBeforeIngest = this.controller.getCurrentField();
-    this.completedCallerTurns += 1;
-    this.lastCallerUtteranceText = trimmed;
-    const entry: TranscriptEntry = {
-      id: this.activeCallerDraftId ?? `c-${crypto.randomBytes(3).toString('hex')}`,
-      speaker: 'caller',
-      text: trimmed,
-      timestamp: new Date().toISOString(),
-    };
-    this.activeCallerDraftId = null;
-    this.transcript.push(entry);
-    this.transport.sendEvent({ type: 'transcript', entry });
-
-    // Single source of truth extraction + strict forward-only controller sync
-    const { changed } = this.collectedState.ingestCallerUtterance(
-      trimmed,
-      fieldBeforeIngest,
-      this.activeDoctors
-    );
-    this.contextManager.recordTurn('caller', trimmed, fieldBeforeIngest);
-    this.contextManager.pruneCapturedFieldTurns(this.details);
-
-    if (changed) {
-      this.syncStateToClients(true);
-    } else {
-      this.controller.syncDetails(this.details);
-      this.publishLiveSnapshot();
-    }
-  }
-
-  private flushCallerDraft(): void {
-    this.clearCallerDraftSettleTimer();
-    const text = this.activeCallerDraft.trim();
-    this.evaluatedCallerDraftLength = 0;
-    if (!text) {
-      this.activeCallerDraftId = null;
+    if (this.stopped || !this.liveSession || functionResponses.length === 0) {
       return;
     }
-    this.activeCallerDraft = '';
-    this.pushFinalCallerTranscript(text);
-  }
 
-  private flushAgentDraft(): void {
-    const text = deduplicateReplySentences(this.activeAgentDraft).cleaned;
-    if (!text) {
-      this.activeAgentDraftId = null;
-      return;
-    }
-    const entry: TranscriptEntry = {
-      id: this.activeAgentDraftId ?? `a-${crypto.randomBytes(3).toString('hex')}`,
-      speaker: 'agent',
-      text,
-      timestamp: new Date().toISOString(),
-    };
+    // Reset pre-tool audio flag and unlock post-tool answer cleanly so any prior
+    // empathy/bridging audio never blocks or masks the real post-tool response.
+    this.currentTurnHadAudio = false;
     this.activeAgentDraft = '';
     this.activeAgentDraftId = null;
-    this.transcript.push(entry);
-    this.transport.sendEvent({ type: 'transcript', entry });
-    this.contextManager.recordTurn(
-      'agent',
-      text,
-      this.controller.getCurrentField()
+    this.suppressTailOnlyUntilComplete = false;
+    this.awaitingModelReplyGuardUntilMs =
+      Date.now() + MODEL_REPLY_START_ECHO_GUARD_MS;
+    this.controller.beginPostToolResponse();
+
+    try {
+      this.liveSession.sendToolResponse({ functionResponses });
+      this.armTurnStallTimer(TURN_STALL_NUDGE_MS);
+    } catch (err) {
+      console.error(
+        `[VoiceSession ${this.sessionId}] sendToolResponse error:`,
+        err
+      );
+    }
+  }
+
+  private getLanguageDirective(): string {
+    if (this.callerLanguage === 'hindi') {
+      return 'IMPORTANT: Reply strictly in natural spoken Hindi (matching the caller) — NEVER switch to English.';
+    }
+    if (this.callerLanguage === 'hinglish') {
+      return 'IMPORTANT: Reply in warm natural Hindi / Hinglish matching the caller — NEVER switch to pure English.';
+    }
+    return 'Reply in warm natural English matching the caller.';
+  }
+
+  private buildExistingBookingGuidance(details: CollectedDetails): string {
+    const langRule = this.getLanguageDirective();
+    if (details.intent === 'cancel') {
+      return `The caller wants to CANCEL an existing appointment (do NOT ask age or start a new booking). Ask for their registered phone number or name if not checked yet, call find_booking to list ALL active appointments, confirm which one to cancel, and call cancel_booking. ${langRule}`;
+    }
+    if (details.intent === 'inquiry') {
+      return `The caller wants to CHECK their existing appointments (do NOT start a new booking). Ask for their registered phone number or name if not checked yet, call find_booking, and list ALL active appointments clearly. ${langRule}`;
+    }
+    return `The caller wants to RESCHEDULE an existing appointment (do NOT ask age or problem, and NEVER call save_booking to create a new booking). Ask for their registered phone number or name if not checked yet, call find_booking to list ALL active appointments, confirm which one to move plus the new date/time, and call update_booking. ${langRule}`;
+  }
+
+  private triggerIncompleteReplyRecovery(
+    partialText: string,
+    field: IntakeFieldKey
+  ): void {
+    this.recoveryAttemptsThisTurn += 1;
+    this.controller.beginRecoveryTurn();
+    const details = this.collectedState.getDetails();
+    const stepQuestion = PLAIN_STEP_QUESTION[field];
+    const langRule = this.getLanguageDirective();
+    const isExistingFlow =
+      details.intent === 'reschedule' ||
+      details.intent === 'cancel' ||
+      details.intent === 'inquiry';
+    const prompt = this.slotConflictActive
+      ? `Your previous reply ("${partialText}") cut off mid-sentence. Clearly and politely finish explaining the unavailable slot for ${details.doctor_name || 'the doctor'} and ask the caller for an alternative date or time in ONE complete natural sentence. ${langRule}`
+      : isExistingFlow
+        ? `Your previous reply ("${partialText}") cut off mid-sentence. Finish your reply cleanly in 1-2 complete natural sentences. ${this.buildExistingBookingGuidance(details)}`
+        : field === 'confirm'
+          ? `Your previous reply ("${partialText}") cut off mid-sentence. Speak a complete, clear 1-sentence confirmation summary using ONLY these captured details: ${buildConfirmationSummary(details)} and ask "Kya ye sab sahi hai?" ${langRule}`
+          : `Your previous reply ("${partialText}") cut off mid-sentence. Speak ONE complete, natural sentence for the current step (${FIELD_DESCRIPTIONS[field]}), for example: "${stepQuestion}". ${langRule}`;
+    this.sendClientContent(prompt, true);
+    this.armTurnStallTimer(POST_BRIDGE_STALL_NUDGE_MS);
+  }
+
+  private triggerGuardRecovery(reason: string, replacement?: string): void {
+    if (this.recoveryAttemptsThisTurn >= MAX_RECOVERY_ATTEMPTS_PER_TURN) {
+      this.awaitingPostToolAudio = false;
+      this.clearBridgingTimer();
+      this.clearTurnStallTimer();
+      this.controller.abortSuppressedTurnToWaiting();
+      return;
+    }
+    this.recoveryAttemptsThisTurn += 1;
+    this.activeAgentDraft = '';
+    this.activeAgentDraftId = null;
+    this.controller.beginRecoveryTurn();
+
+    const field = this.controller.getCurrentField();
+    const details = this.collectedState.getDetails();
+    const langRule = this.getLanguageDirective();
+    const isExistingFlow =
+      details.intent === 'reschedule' ||
+      details.intent === 'cancel' ||
+      details.intent === 'inquiry';
+
+    if (reason === 'step_question_already_asked') {
+      const line = replacement || CLARIFICATION_LINE;
+      this.sendClientContent(
+        `That question was already asked once. Speak ONLY this short polite clarification line verbatim and finish the complete sentence: "${line}". ${langRule}`,
+        true
+      );
+      this.armTurnStallTimer(POST_BRIDGE_STALL_NUDGE_MS);
+      return;
+    }
+
+    if (
+      !isExistingFlow &&
+      reason === 'out_of_order_step' &&
+      field === 'name' &&
+      !details.name
+    ) {
+      this.sendClientContent(
+        `The patient's full name (first name and surname) has not been captured yet. Do NOT ask age yet — warmly ask for their full name (including surname) in ONE complete natural sentence, for example: "Ji, kripya apna poora naam aur surname bata dijiye." ${langRule}`,
+        true
+      );
+      this.armTurnStallTimer(POST_BRIDGE_STALL_NUDGE_MS);
+      return;
+    }
+
+    if (
+      reason === 'invented_phone_readback' ||
+      reason === 'invented_digit_readback' ||
+      reason === 'invented_date_readback' ||
+      reason === 'invented_time_readback' ||
+      reason === 'mismatched_phone_readback' ||
+      reason === 'mismatched_digit_readback' ||
+      reason === 'mismatched_date_readback' ||
+      reason === 'mismatched_time_readback'
+    ) {
+      const safePhone = details.phone || '(not captured yet)';
+      const stepContext = isExistingFlow
+        ? this.buildExistingBookingGuidance(details)
+        : `Now respond cleanly for ${FIELD_DESCRIPTIONS[field]} in ONE complete short sentence. ${langRule}`;
+      this.sendClientContent(
+        `Correction: NEVER invent or alter digits, dates, or times. Use ONLY verified captured state or find_booking results: name="${details.name}", age="${details.age}", phone="${safePhone}", problem="${details.service}", doctor="${details.doctor_name}", date="${details.date}", time="${details.time}". ${stepContext}`,
+        true
+      );
+      this.armTurnStallTimer(POST_BRIDGE_STALL_NUDGE_MS);
+      return;
+    }
+
+    if (
+      reason === 'cross_turn_repeat_guard' ||
+      reason === 'duplicate_utterance_guard'
+    ) {
+      this.sendClientContent(
+        isExistingFlow
+          ? `Your phrasing repeated your previous turn. Acknowledge the caller's latest response freshly in DIFFERENT words. ${this.buildExistingBookingGuidance(details)}`
+          : `Your phrasing repeated your previous turn. Acknowledge the caller's latest response freshly in DIFFERENT words and advance smoothly to ${FIELD_DESCRIPTIONS[field]} in ONE complete short sentence. ${langRule}`,
+        true
+      );
+      this.armTurnStallTimer(POST_BRIDGE_STALL_NUDGE_MS);
+      return;
+    }
+
+    if (reason === 'confirmation_already_locked') {
+      this.sendClientContent(
+        isExistingFlow
+          ? `The caller has ALREADY confirmed. Immediately call ${details.intent === 'cancel' ? 'cancel_booking' : 'update_booking'} if not yet saved, or briefly confirm the updated appointment. ${langRule}`
+          : `The caller has ALREADY confirmed. Do NOT repeat the summary or ask to confirm again. Immediately call save_booking if not yet saved, or briefly confirm the saved appointment and ask if they need anything else. ${langRule}`,
+        true
+      );
+      this.armTurnStallTimer(POST_BRIDGE_STALL_NUDGE_MS);
+      return;
+    }
+
+    const guidance = this.slotConflictActive
+      ? `The previously requested slot is unavailable. Politely inform the caller and ask for an alternative available date or time in ONE complete short sentence. ${langRule}`
+      : isExistingFlow
+        ? this.buildExistingBookingGuidance(details)
+        : field === 'confirm'
+          ? `Read the exact captured summary ONCE (${buildConfirmationSummary(details)}) and ask "Kya ye sab sahi hai?" ${langRule}`
+          : `Continue smoothly on the current step (${FIELD_DESCRIPTIONS[field]}) in ONE complete natural sentence without repeating the greeting or mentioning cancellation. Example: "${PLAIN_STEP_QUESTION[field]}". ${langRule}`;
+
+    this.sendClientContent(guidance, true);
+    this.armTurnStallTimer(POST_BRIDGE_STALL_NUDGE_MS);
+  }
+
+  private armBridgingTimer(): void {
+    this.clearBridgingTimer();
+    this.bridgingTimer = setTimeout(() => {
+      this.bridgingTimer = null;
+      if (this.stopped || this.currentTurnHadAudio) return;
+      if (!this.controller.allowBridgingOutput()) return;
+      this.sendClientContent(
+        `Speak ONLY this single short bridging line naturally: "${SILENCE_BRIDGE_LINE}"`,
+        true
+      );
+      this.armTurnStallTimer(POST_BRIDGE_STALL_NUDGE_MS);
+    }, SILENCE_BRIDGE_DELAY_MS);
+  }
+
+  private clearBridgingTimer(): void {
+    if (this.bridgingTimer) {
+      clearTimeout(this.bridgingTimer);
+      this.bridgingTimer = null;
+    }
+  }
+
+  private armTurnStallTimer(delayMs: number): void {
+    this.clearTurnStallTimer();
+    this.turnStallTimer = setTimeout(() => {
+      this.turnStallTimer = null;
+      if (this.stopped || this.currentTurnHadAudio || this.pendingToolCallInFlight) {
+        return;
+      }
+      this.stallNudgesThisTurn += 1;
+      if (this.stallNudgesThisTurn > 2) {
+        // Bounded stall recovery: never leave AGENT_SPEAKING stuck if Gemini stays silent
+        this.awaitingPostToolAudio = false;
+        this.controller.abortSuppressedTurnToWaiting();
+        return;
+      }
+      const field = this.controller.getCurrentField();
+      const details = this.collectedState.getDetails();
+      const isExistingFlow =
+        details.intent === 'reschedule' ||
+        details.intent === 'cancel' ||
+        details.intent === 'inquiry';
+      this.controller.beginRecoveryTurn();
+      this.sendClientContent(
+        isExistingFlow
+          ? `The caller is waiting for your reply. ${this.buildExistingBookingGuidance(details)}`
+          : `The caller is waiting for your reply. Respond naturally in 1 complete short sentence for the current step (${FIELD_DESCRIPTIONS[field]}). ${this.getLanguageDirective()}`,
+        true
+      );
+      this.armTurnStallTimer(POST_BRIDGE_STALL_NUDGE_MS);
+    }, delayMs);
+  }
+
+  private clearTurnStallTimer(): void {
+    if (this.turnStallTimer) {
+      clearTimeout(this.turnStallTimer);
+      this.turnStallTimer = null;
+    }
+  }
+
+  private handleSilenceAction(action: SilenceAction): void {
+    if (this.stopped) return;
+    if (action.kind === 'reminder') {
+      this.sendClientContent(
+        `The caller has been silent for 10 seconds. Gently speak ONLY this short check-in: "${CLARIFICATION_LINE}"`,
+        true
+      );
+    } else if (action.kind === 'wait_notice') {
+      this.sendClientContent(
+        `The caller is still silent. Say politely in 1 short sentence: "Main line par hoon, jab aap ready hon tab batayein."`,
+        true
+      );
+    } else if (action.kind === 'inactivity_warning') {
+      this.sendClientContent(
+        `Speak this polite inactivity warning verbatim: "${action.warningLine}"`,
+        true
+      );
+    }
+  }
+
+  private handleWatchdogTimeout(action: WatchdogTimeoutAction): void {
+    if (this.stopped) return;
+    this.clearBridgingTimer();
+    this.clearTurnStallTimer();
+    this.sendClientContent(
+      `Speak this exact polite closing line cleanly and stop: "${action.closingLine}"`,
+      true
     );
-    this.contextManager.pruneCapturedFieldTurns(this.details);
-    if (this.collectedState.ingestAgentUtterance(text, this.activeDoctors)) {
-      this.syncStateToClients(true);
-    } else {
-      this.publishLiveSnapshot();
+  }
+
+  private handleOffTopicRedirect(action: OffTopicRedirectAction): void {
+    if (this.stopped) return;
+    this.sendClientContent(
+      `The caller went off-topic. Speak this polite redirect cleanly: "${action.redirectLine}"`,
+      true
+    );
+  }
+
+  private async handleAutoEndCall(
+    reason: string,
+    endReasonCode: CallEndReason
+  ): Promise<void> {
+    if (this.stopped) return;
+    if (
+      endReasonCode === 'closing_clear_goodbye' ||
+      endReasonCode === 'closing_silence_timeout' ||
+      endReasonCode === 'inactivity_timeout' ||
+      endReasonCode === 'max_duration'
+    ) {
+      this.transport.sendEvent({
+        type: 'auto_hangup',
+        reason: endReasonCode,
+        message: reason,
+      });
+    }
+    await this.stop(reason, endReasonCode);
+  }
+
+  private sendClientContent(text: string, turnComplete: boolean): void {
+    if (this.stopped || !this.liveSession) return;
+    if (turnComplete) {
+      this.awaitingModelReplyGuardUntilMs =
+        Date.now() + MODEL_REPLY_START_ECHO_GUARD_MS;
+    }
+    try {
+      this.liveSession.sendClientContent({
+        turns: [{ role: 'user', parts: [{ text }] }],
+        turnComplete,
+      });
+    } catch (err) {
+      console.error(
+        `[VoiceSession ${this.sessionId}] sendClientContent error:`,
+        err
+      );
     }
   }
 
-  private getFullTranscriptSnapshot(): TranscriptEntry[] {
-    const snapshot = [...this.transcript];
-    if (this.activeCallerDraft.trim()) {
-      snapshot.push({
-        id: this.activeCallerDraftId ?? 'caller-draft',
-        speaker: 'caller',
-        text: this.activeCallerDraft.trim(),
-        timestamp: new Date().toISOString(),
-      });
-    }
-    const sanitizedAgentDraft = sanitizeAgentUtterance(this.activeAgentDraft);
-    if (sanitizedAgentDraft) {
-      snapshot.push({
-        id: this.activeAgentDraftId ?? 'agent-draft',
-        speaker: 'agent',
-        text: sanitizedAgentDraft,
-        timestamp: new Date().toISOString(),
-      });
-    }
-    return snapshot;
+  private syncControllerGuardContext(): void {
+    this.controller.syncGuardContext({
+      details: this.collectedState.getDetails(),
+      savedBooking: this.savedBooking,
+      foundBookings: this.foundBookings,
+      lockedFields: this.collectedState.getLockedFieldSet(),
+      hospitalCallbackNumber: this.settings.human_callback_number,
+      isSlotConflictTurn: this.isSlotConflictTurn,
+      lastCallerInvalidPhoneDigits:
+        this.collectedState.getLastCallerInvalidPhoneDigits(),
+    });
   }
 
-  stop(reason: string, endReasonCode: CallEndReason = 'caller_ended'): void {
-    if (this.closed) return;
-    this.closed = true;
-    this.clearCallerDraftSettleTimer();
-    this.clearCallerBridgingTimer();
-    this.clearTurnStallWatchdog();
-    this.clearVoiceAudioIdleTimer();
+  private buildActiveCallSnapshot(): ActiveCallSnapshot {
+    const details = this.collectedState.getDetails();
+    return {
+      sessionId: this.sessionId,
+      hospitalName: getSpokenHospitalName(this.settings),
+      mode: this.mode,
+      followupId: this.followupTask?.id ?? null,
+      startedAt: this.startedAt,
+      details,
+      transcript: this.transcript.slice(-20),
+    };
+  }
+
+  async stop(
+    reason = 'Session ended',
+    endReason: CallEndReason = 'caller_ended'
+  ): Promise<void> {
+    if (this.stopped) return;
+    this.stopped = true;
+
+    this.clearBridgingTimer();
+    this.clearTurnStallTimer();
+    this.clearPendingRecoveryFlushTimer();
+    this.clearInterruptedRecoveryTimer();
+    if (this.callerDraftSettleTimer) {
+      clearTimeout(this.callerDraftSettleTimer);
+      this.callerDraftSettleTimer = null;
+    }
+
     this.controller.dispose();
-    this.flushCallerDraft();
-    this.flushAgentDraft();
-    this.latency.flushTurn({ force: true });
+    if (this.unsubscribeDoctors) {
+      this.unsubscribeDoctors();
+      this.unsubscribeDoctors = null;
+    }
+    if (this.unsubscribeSettings) {
+      this.unsubscribeSettings();
+      this.unsubscribeSettings = null;
+    }
 
-    const endedAt = new Date().toISOString();
+    if (this.liveSession) {
+      try {
+        this.liveSession.close();
+      } catch {
+        // Ignore already closed socket
+      }
+      this.liveSession = null;
+    }
+
     const durationSeconds = Math.max(
-      0,
+      1,
       Math.round((Date.now() - this.startedAtMs) / 1000)
     );
-
     const usage = this.usageTracker.finalize(this.config.geminiPricing);
 
-    if (this.publishedToHub) {
-      this.publishedToHub = false;
-      this.syncHub.notifyCallEnded(this.sessionId);
-    }
+    console.info(
+      `[VoiceSession ${this.sessionId}] Stopped | model=${this.getModelName()} | end_reason=${endReason} | duration=${durationSeconds}s | turns=${this.fullHistory.getLength()} | cost_inr=${usage.gemini_cost_inr ?? 'n/a'} | text_in=${usage.text_input_tokens ?? 0} | audio_in=${usage.audio_input_tokens ?? 0} | audio_out=${usage.audio_output_tokens ?? 0}`
+    );
 
-    if (this.repo.saveCallLog) {
-      void this.repo
-        .saveCallLog({
+    if (!this.callLogPersisted && this.repo.saveCallLog) {
+      this.callLogPersisted = true;
+      try {
+        await this.repo.saveCallLog({
           session_id: this.sessionId,
           mode: this.mode,
-          model_name: this.config.geminiLiveModel,
-          patient_name: this.details.name.trim() || null,
+          model_name: this.getModelName(),
+          patient_name:
+            this.collectedState.getDetails().name ||
+            this.followupTask?.patient_name ||
+            null,
           started_at: this.startedAt,
-          ended_at: endedAt,
+          ended_at: new Date().toISOString(),
           duration_seconds: durationSeconds,
-          end_reason: endReasonCode,
+          end_reason: endReason,
           end_message: reason,
           transcript_count: this.transcript.length,
-          matched_booking_id: this.details.matchedBookingId || null,
+          matched_booking_id: this.matchedBookingId,
           audio_input_tokens: usage.audio_input_tokens,
           audio_output_tokens: usage.audio_output_tokens,
           text_input_tokens: usage.text_input_tokens,
           text_output_tokens: usage.text_output_tokens,
           thinking_tokens: usage.thinking_tokens,
-          thinking_level: this.thinkingSetting.level,
           gemini_cost_inr: usage.gemini_cost_inr,
-        })
-        .then(async () => {
-          if (this.repo.listCallLogs) {
-            const logs = await this.repo.listCallLogs();
-            this.syncHub.notifyCallLogsChanged(
-              logs,
-              computeCallCostSummary(logs)
-            );
-          }
-        })
-        .catch((err) => {
-          console.error(
-            `[VoiceSession ${this.sessionId}] Failed saving call log:`,
-            err instanceof Error ? err.message : err
-          );
         });
-    }
-
-    if (
-      this.mode === 'followup' &&
-      this.followupTask &&
-      !this.followupResolved
-    ) {
-      const taskId = this.followupTask.id;
-      void this.repo
-        .updateFollowupStatus(taskId, 'not_answered')
-        .then(async () => {
-          const [allAppts, allFollowups] = await Promise.all([
-            this.repo.listAppointments(),
-            this.repo.listFollowups(),
-          ]);
-          this.syncHub.notifyAppointmentsChanged(allAppts);
-          this.syncHub.notifyFollowupsChanged(allFollowups);
-        })
-        .catch((err) => {
-          console.error(
-            `[VoiceSession ${this.sessionId}] Failed marking unanswered follow-up:`,
-            err
+        if (this.repo.listCallLogs) {
+          const allLogs = await this.repo.listCallLogs();
+          this.syncHub.notifyCallLogsChanged(
+            allLogs,
+            computeCallCostSummary(allLogs)
           );
-        });
+        }
+      } catch (err) {
+        console.error(
+          `[VoiceSession ${this.sessionId}] Failed to persist call log:`,
+          err
+        );
+      }
     }
 
-    const activeSess = this.sessionHandover.getActiveSession();
-    this.sessionHandover.clear();
-    try {
-      activeSess?.close();
-    } catch {
-      // Ignore close race conditions
-    }
-
+    this.syncHub.notifyCallEnded(this.sessionId);
     this.transport.sendEvent({ type: 'closed', reason });
     this.transport.close();
-    const costLabel =
-      usage.gemini_cost_inr !== null
-        ? `₹${usage.gemini_cost_inr.toFixed(2)} (audio_in=${usage.audio_input_tokens}, audio_out=${usage.audio_output_tokens}, text_in=${usage.text_input_tokens}, text_out=${usage.text_output_tokens}, thinking=${usage.thinking_tokens})`
-        : 'null (no usage metadata received)';
-    console.info(
-      `[VoiceSession ${this.sessionId}] Stopped (model=${this.config.geminiLiveModel}, thinking=${this.thinkingSetting.level}, end_reason=${endReasonCode}, duration=${durationSeconds}s, gemini_cost=${costLabel}): ${reason}`
-    );
   }
 }

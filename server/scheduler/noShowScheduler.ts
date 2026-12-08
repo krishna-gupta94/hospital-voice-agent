@@ -2,16 +2,16 @@ import type {
   BookingRecord,
   FollowupCallTask,
   HospitalSettings,
-} from '../../shared/types';
-import type { ClinicDataStore } from '../db/clinicRepository';
-import { isMongoConnected } from '../db/mongooseConnection';
-import type { OutboundCallBridge } from '../integrations/telephony/outboundBridge';
-import type { RealtimeSyncHub } from '../realtime/syncHub';
+} from '../../shared/types.ts';
+import type { ClinicDataStore } from '../db/clinicRepository.ts';
+import { isMongoConnected } from '../db/mongooseConnection.ts';
+import type { OutboundCallBridge } from '../integrations/telephony/outboundBridge.ts';
+import type { RealtimeSyncHub } from '../realtime/syncHub.ts';
 import {
   formatLocalDateIso,
   normalizeDateKey,
   parseAppointmentDateTime,
-} from '../storage/slotUtils';
+} from '../storage/slotUtils.ts';
 
 /**
  * Pure, deterministic evaluator for the Automatic No-Show Scheduler.

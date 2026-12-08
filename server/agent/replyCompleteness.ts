@@ -1,5 +1,5 @@
-import type { ConversationIntent } from '../../shared/types';
-import type { IntakeFieldKey } from './conversationController';
+import type { ConversationIntent } from '../../shared/types.ts';
+import type { IntakeFieldKey } from './conversationController.ts';
 
 export interface ReplyCompletenessResult {
   complete: boolean;
@@ -7,7 +7,7 @@ export interface ReplyCompletenessResult {
 }
 
 const UNEXPECTED_CANCEL_REPLY_PATTERN =
-  /(?:cancel\s+(?:the\s+|your\s+|an?\s+)?(?:appointment|booking)|to\s+cancel\s+(?:the\s+|your\s+)?(?:appointment|booking)|(?:appointment|booking)\s+cancel\s+karne|(?:बुकिंग|अपॉइंटमेंट|अपाइंटमेंट)\s+(?:कैंसल|कॅन्सल|रद्द)\s+करने)/iu;
+  /(?:cancel\s+(?:the\s+|your\s+|an?\s+)?(?:appointment|booking)|to\s+cancel\s+(?:the\s+|your\s+)?(?:appointment|booking)|(?:appointment|booking)\s+cancel\s+karne|(?:बुकिंग|अपॉइंटमेंट|अपाइंटमेंट)\s+(?:कैंसल|कैंसिल|कॅन्सल|कॅन्सिल|केंसल|केंसिल|रद्द)\s+करने)/iu;
 
 /**
  * Returns true if the agent's spoken reply attempts to jump into the cancellation
@@ -391,7 +391,7 @@ export function hasCrossTurnDuplicateSentence(
 }
 
 const CONFIRMATION_SUMMARY_REQUEST_PATTERN =
-  /\b(saari\s+details|sari\s+details|sab\s+sahi\s+hai|sabhi\s+jaankari|details\s+sahi\s+hain|confirm\s+kar\s+(?:doon|dun|duun)|book\s+kar\s+(?:doon|dun|duun)|is\s+all\s+this\s+correct|confirm\s+these\s+details|shall\s+i\s+(?:book|confirm)|please\s+confirm\s+(?:your|the|these)\s+(?:appointment|booking|details)|ek\s+baar\s+confirm\s+kar\s+dijiye)\b|(?:सभी\s+जानकारी|सारी\s+डिटेल्स|कन्फर्म\s+कर\s+दूँ|बुक\s+कर\s+दूँ|क्या\s+यह\s+सही\s+है)/iu;
+  /\b(saari\s+details|sari\s+details|sab\s+sahi\s+hai|sabhi\s+jaankari|details\s+sahi\s+hain|confirm\s+kar\s+(?:doon|dun|duun)|book\s+kar\s+(?:doon|dun|duun)|is\s+all\s+this\s+correct|confirm\s+these\s+details|shall\s+i\s+(?:book|confirm)|please\s+confirm\s+(?:your|the|these)\s+(?:appointment|booking|details)|ek\s+baar\s+confirm\s+kar\s+dijiye)\b|(?:सभी\s+जानकारी|सारी\s+डिटेल्स|कन्फर्म\s+कर\s+(?:दूँ|दूं|दें|करूँ|करूं)|बुक\s+कर\s+(?:दूँ|दूं|दें|करूँ|करूं)|क्या\s+(?:यह|ये)\s+(?:सब\s+)?(?:सही|ठीक)\s+(?:है|हैं)|सब\s+(?:सही|ठीक)\s+(?:है|हैं)|डिटेल्स\s+(?:सही|ठीक)\s+(?:है|हैं)|एक\s+बार\s+कन्फर्म\s+कर\s+(?:दीजिए|दें))/iu;
 
 /**
  * Returns true if the agent utterance is asking the caller to confirm the

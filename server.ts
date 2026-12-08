@@ -13,7 +13,9 @@ import { MongoClinicRepository } from './server/db/clinicRepository.ts';
 import { CachedClinicDataStore } from './server/db/clinicCache.ts';
 import { LocalOnlySyncHook } from './server/integrations/sync/syncHook.ts';
 import { BrowserWebSocketTransport } from './server/integrations/telephony/browserWsTransport.ts';
+import { ExotelMediaStreamTransport } from './server/integrations/telephony/exotelStreamTransport.ts';
 import { BrowserTestOutboundBridge } from './server/integrations/telephony/outboundBridge.ts';
+import type { AudioTransport } from './server/integrations/telephony/transport.ts';
 import { RealtimeSyncHub } from './server/realtime/syncHub.ts';
 import { NoShowAutoCallScheduler } from './server/scheduler/noShowScheduler.ts';
 import { VoiceAgentSession } from './server/agent/voiceSession.ts';
@@ -102,9 +104,11 @@ async function bootstrap() {
   const server = http.createServer(app);
 
   // WebSocket endpoints:
-  //   /ws/voice?mode=inbound|followup&followup_id=<id>
+  //   /ws/voice?mode=inbound|followup&followup_id=<id> (browser mic test)
+  //   /ws/exotel (Exotel Voicebot-applet inbound media stream)
   //   /ws/portal (real-time Admin Portal sync; auth via initial Bearer token frame)
   const voiceWss = new WebSocketServer({ noServer: true });
+  const exotelWss = new WebSocketServer({ noServer: true });
   const portalWss = new WebSocketServer({ noServer: true });
 
   server.on('upgrade', (request, socket, head) => {
@@ -113,6 +117,10 @@ async function bootstrap() {
       voiceWss.handleUpgrade(request, socket, head, (ws) => {
         voiceWss.emit('connection', ws, request);
       });
+    } else if (urlPath === '/ws/exotel') {
+      exotelWss.handleUpgrade(request, socket, head, (ws) => {
+        exotelWss.emit('connection', ws, request);
+      });
     } else if (urlPath === '/ws/portal') {
       portalWss.handleUpgrade(request, socket, head, (ws) => {
         portalWss.emit('connection', ws, request);
@@ -120,9 +128,10 @@ async function bootstrap() {
     }
   });
 
-  voiceWss.on('connection', async (ws, request) => {
-    const transport = new BrowserWebSocketTransport(ws);
-
+  const startVoiceSession = async (
+    transport: AudioTransport,
+    options: { mode: CallMode; followupId: string | null }
+  ) => {
     if (!isMongoConnected()) {
       transport.sendEvent({
         type: 'error',
@@ -134,25 +143,16 @@ async function bootstrap() {
       return;
     }
 
-    const parsedUrl = new URL(
-      request.url || '/ws/voice',
-      `http://localhost:${config.port}`
-    );
-    const modeParam = (parsedUrl.searchParams.get('mode') || 'inbound').trim();
-    const mode: CallMode = modeParam === 'followup' ? 'followup' : 'inbound';
-    const followupId =
-      (parsedUrl.searchParams.get('followup_id') || '').trim() || null;
-
     const settings = await repo.getSettings();
 
     let followupTask = null;
     let followupAppointment = null;
-    if (mode === 'followup' && followupId) {
-      followupTask = await repo.getFollowupById(followupId);
+    if (options.mode === 'followup' && options.followupId) {
+      followupTask = await repo.getFollowupById(options.followupId);
       if (!followupTask) {
         transport.sendEvent({
           type: 'error',
-          message: `Follow-up task "${followupId}" was not found.`,
+          message: `Follow-up task "${options.followupId}" was not found.`,
         });
         transport.close();
         return;
@@ -169,11 +169,41 @@ async function bootstrap() {
       syncHub,
       config,
       settings,
-      mode,
+      mode: options.mode,
       followupTask,
       followupAppointment,
     });
     void session.start();
+  };
+
+  voiceWss.on('connection', async (ws, request) => {
+    const transport = new BrowserWebSocketTransport(ws);
+    const parsedUrl = new URL(
+      request.url || '/ws/voice',
+      `http://localhost:${config.port}`
+    );
+    const modeParam = (parsedUrl.searchParams.get('mode') || 'inbound').trim();
+    const mode: CallMode = modeParam === 'followup' ? 'followup' : 'inbound';
+    const followupId =
+      (parsedUrl.searchParams.get('followup_id') || '').trim() || null;
+
+    try {
+      await startVoiceSession(transport, { mode, followupId });
+    } catch (err) {
+      console.error('[ClinicVoice] Failed to start browser voice session:', err);
+      transport.close();
+    }
+  });
+
+  exotelWss.on('connection', async (ws) => {
+    const transport = new ExotelMediaStreamTransport(ws);
+    console.info('[ExotelTransport] Incoming WebSocket connection on /ws/exotel');
+    try {
+      await startVoiceSession(transport, { mode: 'inbound', followupId: null });
+    } catch (err) {
+      console.error('[ExotelTransport] Failed to start Exotel voice session:', err);
+      transport.close();
+    }
   });
 
   portalWss.on('connection', (ws) => {

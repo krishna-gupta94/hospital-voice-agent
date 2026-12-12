@@ -151,29 +151,11 @@ const PortalAuthSchema = new Schema<PortalAuthDoc>(
   { collection: 'portal_auth', versionKey: false }
 );
 
-const CallTurnUsageSchema = new Schema(
-  {
-    turn_index: { type: Number, required: true },
-    prompt_tokens: { type: Number, required: true },
-    completion_tokens: { type: Number, required: true },
-    total_tokens: { type: Number, required: true },
-    neurons_used: { type: Number, default: null },
-    cost_usd: { type: Number, required: true },
-    cost_inr: { type: Number, required: true },
-    model: { type: String, default: '' },
-    latency_ms: { type: Number, default: null },
-    timestamp: { type: String, required: true },
-  },
-  { _id: false }
-);
-
 const CallLogSchema = new Schema<CallLogRecord>(
   {
     session_id: { type: String, required: true, unique: true, index: true },
     mode: { type: String, enum: ['inbound', 'followup'], required: true },
     model_name: { type: String, default: '' },
-    llm_provider: { type: String, default: 'deepinfra' },
-    is_test_provider: { type: Boolean, default: false },
     patient_name: { type: String, default: null },
     started_at: { type: String, required: true, index: true },
     ended_at: { type: String, required: true },
@@ -196,19 +178,12 @@ const CallLogSchema = new Schema<CallLogRecord>(
     end_message: { type: String, default: '' },
     transcript_count: { type: Number, default: 0 },
     matched_booking_id: { type: String, default: null },
-    input_tokens: { type: Number, default: null },
-    output_tokens: { type: Number, default: null },
-    neurons_used: { type: Number, default: null },
-    brain_cost_usd: { type: Number, default: null },
-    brain_cost_inr: { type: Number, default: null },
-    stt_cost_inr: { type: Number, default: 0 },
-    tts_cost_inr: { type: Number, default: 0 },
-    per_turn_usage: { type: [CallTurnUsageSchema], default: [] },
     audio_input_tokens: { type: Number, default: null },
     audio_output_tokens: { type: Number, default: null },
     text_input_tokens: { type: Number, default: null },
     text_output_tokens: { type: Number, default: null },
     thinking_tokens: { type: Number, default: null },
+    gemini_cost_usd: { type: Number, default: null },
     gemini_cost_inr: { type: Number, default: null },
   },
   { collection: 'call_logs', versionKey: false }

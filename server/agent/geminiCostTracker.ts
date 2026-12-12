@@ -1,40 +1,22 @@
-import type {
-  CallCostSummary,
-  CallLogRecord,
-  CallTurnUsage,
-} from '../../shared/types.ts';
-import {
-  CF_3B_INPUT_NEURONS_PER_1M,
-  CF_3B_OUTPUT_NEURONS_PER_1M,
-  type BrainPricingRates,
-  type LlmProvider,
-} from '../config/env.ts';
+import type { UsageMetadata } from '@google/genai';
+import type { CallCostSummary, CallLogRecord } from '../../shared/types.ts';
+import type { GeminiPricingRates } from '../config/env.ts';
 
-export interface BrainTokenCounts {
-  input_tokens: number;
-  output_tokens: number;
+export interface GeminiTokenCounts {
+  audio_input_tokens: number;
+  audio_output_tokens: number;
+  text_input_tokens: number;
+  text_output_tokens: number;
+  thinking_tokens: number;
 }
 
-export interface CalculatedBrainCost {
+export interface CalculatedGeminiCost {
   costUsd: number;
   costInr: number;
-  neuronsUsed: number | null;
 }
 
 export interface SessionUsageSummary {
   hasUsageMetadata: boolean;
-  llm_provider: LlmProvider;
-  is_test_provider: boolean;
-  input_tokens: number | null;
-  output_tokens: number | null;
-  total_tokens: number | null;
-  neurons_used: number | null;
-  brain_cost_usd: number | null;
-  brain_cost_inr: number | null;
-  stt_cost_inr: number;
-  tts_cost_inr: number;
-  per_turn_usage: CallTurnUsage[];
-  /** Backward-compatible legacy mirror fields so existing UI/records stay intact. */
   audio_input_tokens: number | null;
   audio_output_tokens: number | null;
   text_input_tokens: number | null;
@@ -45,127 +27,108 @@ export interface SessionUsageSummary {
 }
 
 /**
- * Computes Cloudflare Workers AI Neurons for Llama 3.2 3B Instruct:
- *   round(input_tokens * 4625 / 1e6 + output_tokens * 30475 / 1e6)
+ * Computes exact USD & INR Gemini Live cost from real token counts reported by
+ * `usageMetadata` and configured `.env` rates.
+ * Thinking tokens are billed at the text output rate.
  */
-export function calculateCloudflareNeurons(
-  tokens: BrainTokenCounts,
-  rates?: Pick<BrainPricingRates, 'inputNeuronsPer1M' | 'outputNeuronsPer1M'>
-): number {
-  const inRate =
-    rates?.inputNeuronsPer1M && rates.inputNeuronsPer1M > 0
-      ? rates.inputNeuronsPer1M
-      : CF_3B_INPUT_NEURONS_PER_1M;
-  const outRate =
-    rates?.outputNeuronsPer1M && rates.outputNeuronsPer1M > 0
-      ? rates.outputNeuronsPer1M
-      : CF_3B_OUTPUT_NEURONS_PER_1M;
-  return Math.round(
-    (tokens.input_tokens * inRate) / 1_000_000 +
-      (tokens.output_tokens * outRate) / 1_000_000
-  );
-}
-
-/**
- * Computes exact USD & INR brain API cost (plus Cloudflare Neurons when
- * provider === 'cloudflare') from real token counts and configured `.env` rates.
- * Returns ₹0 when `rates.isTestProvider` (`nvidia-test`).
- * Self-hosted STT (faster-whisper) and TTS (Kokoro) cost ₹0.
- */
-export function calculateBrainCallCost(
-  tokens: BrainTokenCounts,
-  rates: BrainPricingRates
-): CalculatedBrainCost {
-  const neuronsUsed =
-    rates.provider === 'cloudflare'
-      ? calculateCloudflareNeurons(tokens, rates)
-      : null;
-
-  if (rates.isTestProvider) {
-    return { costUsd: 0, costInr: 0, neuronsUsed: null };
-  }
+export function calculateGeminiCallCost(
+  tokens: GeminiTokenCounts,
+  rates: GeminiPricingRates
+): CalculatedGeminiCost {
   const usd =
-    (tokens.input_tokens * rates.inputUsdPer1M +
-      tokens.output_tokens * rates.outputUsdPer1M) /
+    (tokens.audio_input_tokens * rates.audioInputUsdPer1M +
+      tokens.audio_output_tokens * rates.audioOutputUsdPer1M +
+      tokens.text_input_tokens * rates.textInputUsdPer1M +
+      (tokens.text_output_tokens + tokens.thinking_tokens) *
+        rates.textOutputUsdPer1M) /
     1_000_000;
   const inr = usd * rates.usdInrRate;
   return {
     costUsd: Number(usd.toFixed(6)),
     costInr: Number(inr.toFixed(4)),
-    neuronsUsed,
   };
 }
 
+function sumModalityTokens(
+  details: ReadonlyArray<{ modality?: string; tokenCount?: number }> | undefined,
+  target: 'AUDIO' | 'TEXT'
+): number {
+  if (!Array.isArray(details)) return 0;
+  let total = 0;
+  for (const d of details) {
+    if (String(d.modality || '').toUpperCase() === target) {
+      const count = Number(d.tokenCount || 0);
+      if (Number.isFinite(count) && count > 0) total += Math.round(count);
+    }
+  }
+  return total;
+}
+
 /**
- * Accumulates real `prompt_tokens` and `completion_tokens` reported by every
- * Cloudflare Workers AI / DeepInfra / OpenAI-compatible Brain API call during
- * a single voice session. NEVER estimates tokens from audio duration or text length.
+ * Accumulates real `usageMetadata` reported by Gemini Live (`gemini-3.8-live`)
+ * across a single voice session. NEVER estimates tokens from audio duration or text length.
  */
 export class SessionUsageTracker {
   private hasRealUsage = false;
-  private inputTokens = 0;
-  private outputTokens = 0;
-  private readonly turnUsage: CallTurnUsage[] = [];
+  private audioInputTokens = 0;
+  private audioOutputTokens = 0;
+  private textInputTokens = 0;
+  private textOutputTokens = 0;
+  private thinkingTokens = 0;
 
-  recordBrainTurnUsage(input: {
-    promptTokens: number;
-    completionTokens: number;
-    model: string;
-    rates: BrainPricingRates;
-    latencyMs?: number | null;
-    timestamp?: string;
-  }): CallTurnUsage | null {
-    const prompt = Math.max(0, Math.round(input.promptTokens || 0));
-    const completion = Math.max(0, Math.round(input.completionTokens || 0));
-    if (prompt === 0 && completion === 0) return null;
+  recordUsageMetadata(meta: UsageMetadata | undefined | null): void {
+    if (!meta) return;
+
+    const promptDetails = meta.promptTokensDetails;
+    const responseDetails =
+      meta.responseTokensDetails ??
+      (meta as { candidatesTokensDetails?: typeof meta.responseTokensDetails })
+        .candidatesTokensDetails;
+
+    let audioIn = sumModalityTokens(promptDetails, 'AUDIO');
+    let textIn = sumModalityTokens(promptDetails, 'TEXT');
+    let audioOut = sumModalityTokens(responseDetails, 'AUDIO');
+    let textOut = sumModalityTokens(responseDetails, 'TEXT');
+    const thoughts = Math.max(0, Math.round(Number(meta.thoughtsTokenCount || 0)));
+
+    // Fallback to aggregate prompt/response counts when modality breakdown is absent
+    if (audioIn === 0 && textIn === 0 && typeof meta.promptTokenCount === 'number' && meta.promptTokenCount > 0) {
+      textIn = Math.round(meta.promptTokenCount);
+    }
+    if (audioOut === 0 && textOut === 0) {
+      const respCount =
+        typeof meta.responseTokenCount === 'number'
+          ? meta.responseTokenCount
+          : typeof (meta as { candidatesTokenCount?: number }).candidatesTokenCount === 'number'
+            ? (meta as { candidatesTokenCount?: number }).candidatesTokenCount!
+            : 0;
+      if (respCount > 0) {
+        audioOut = Math.round(respCount);
+      }
+    }
+
+    if (
+      audioIn === 0 &&
+      textIn === 0 &&
+      audioOut === 0 &&
+      textOut === 0 &&
+      thoughts === 0
+    ) {
+      return;
+    }
 
     this.hasRealUsage = true;
-    this.inputTokens += prompt;
-    this.outputTokens += completion;
-
-    const cost = calculateBrainCallCost(
-      { input_tokens: prompt, output_tokens: completion },
-      input.rates
-    );
-
-    const record: CallTurnUsage = {
-      turn_index: this.turnUsage.length + 1,
-      prompt_tokens: prompt,
-      completion_tokens: completion,
-      total_tokens: prompt + completion,
-      neurons_used: cost.neuronsUsed,
-      cost_usd: cost.costUsd,
-      cost_inr: cost.costInr,
-      model: input.model,
-      latency_ms:
-        typeof input.latencyMs === 'number'
-          ? Math.max(0, Math.round(input.latencyMs))
-          : null,
-      timestamp: input.timestamp || new Date().toISOString(),
-    };
-    this.turnUsage.push(record);
-    return record;
+    this.audioInputTokens += audioIn;
+    this.audioOutputTokens += audioOut;
+    this.textInputTokens += textIn;
+    this.textOutputTokens += textOut;
+    this.thinkingTokens += thoughts;
   }
 
-  getPerTurnUsage(): CallTurnUsage[] {
-    return [...this.turnUsage];
-  }
-
-  finalize(rates: BrainPricingRates): SessionUsageSummary {
+  finalize(rates: GeminiPricingRates): SessionUsageSummary {
     if (!this.hasRealUsage) {
       return {
         hasUsageMetadata: false,
-        llm_provider: rates.provider,
-        is_test_provider: rates.isTestProvider,
-        input_tokens: null,
-        output_tokens: null,
-        total_tokens: null,
-        neurons_used: null,
-        brain_cost_usd: null,
-        brain_cost_inr: null,
-        stt_cost_inr: 0,
-        tts_cost_inr: 0,
-        per_turn_usage: [],
         audio_input_tokens: null,
         audio_output_tokens: null,
         text_input_tokens: null,
@@ -176,29 +139,24 @@ export class SessionUsageTracker {
       };
     }
 
-    const totalCost = calculateBrainCallCost(
-      { input_tokens: this.inputTokens, output_tokens: this.outputTokens },
+    const totalCost = calculateGeminiCallCost(
+      {
+        audio_input_tokens: this.audioInputTokens,
+        audio_output_tokens: this.audioOutputTokens,
+        text_input_tokens: this.textInputTokens,
+        text_output_tokens: this.textOutputTokens,
+        thinking_tokens: this.thinkingTokens,
+      },
       rates
     );
 
     return {
       hasUsageMetadata: true,
-      llm_provider: rates.provider,
-      is_test_provider: rates.isTestProvider,
-      input_tokens: this.inputTokens,
-      output_tokens: this.outputTokens,
-      total_tokens: this.inputTokens + this.outputTokens,
-      neurons_used: totalCost.neuronsUsed,
-      brain_cost_usd: totalCost.costUsd,
-      brain_cost_inr: totalCost.costInr,
-      stt_cost_inr: 0,
-      tts_cost_inr: 0,
-      per_turn_usage: [...this.turnUsage],
-      audio_input_tokens: 0,
-      audio_output_tokens: 0,
-      text_input_tokens: this.inputTokens,
-      text_output_tokens: this.outputTokens,
-      thinking_tokens: null,
+      audio_input_tokens: this.audioInputTokens,
+      audio_output_tokens: this.audioOutputTokens,
+      text_input_tokens: this.textInputTokens,
+      text_output_tokens: this.textOutputTokens,
+      thinking_tokens: this.thinkingTokens,
       gemini_cost_usd: totalCost.costUsd,
       gemini_cost_inr: totalCost.costInr,
     };
@@ -206,35 +164,15 @@ export class SessionUsageTracker {
 }
 
 function getEffectiveCallCostInr(log: CallLogRecord): number | null {
-  if (typeof log.brain_cost_inr === 'number' && Number.isFinite(log.brain_cost_inr)) {
-    return log.brain_cost_inr;
-  }
   if (typeof log.gemini_cost_inr === 'number' && Number.isFinite(log.gemini_cost_inr)) {
     return log.gemini_cost_inr;
   }
   return null;
 }
 
-function getEffectiveCallNeurons(log: CallLogRecord): number {
-  if (typeof log.neurons_used === 'number' && Number.isFinite(log.neurons_used)) {
-    return Math.max(0, Math.round(log.neurons_used));
-  }
-  if (
-    log.llm_provider === 'cloudflare' &&
-    typeof log.input_tokens === 'number' &&
-    typeof log.output_tokens === 'number'
-  ) {
-    return calculateCloudflareNeurons({
-      input_tokens: log.input_tokens,
-      output_tokens: log.output_tokens,
-    });
-  }
-  return 0;
-}
-
 /**
- * Computes Today's Brain Cost & Neurons, This Month's Brain Cost & Neurons,
- * Total Calls, and Average Cost per Call (₹) from persisted MongoDB call logs.
+ * Computes Today's Gemini Live Cost, This Month's Cost, Total Calls,
+ * and Average Cost per Call (₹) from persisted MongoDB call logs.
  */
 export function computeCallCostSummary(
   logs: CallLogRecord[],
@@ -247,12 +185,10 @@ export function computeCallCostSummary(
   let todayCalls = 0;
   let todayMetered = 0;
   let todayCost = 0;
-  let todayNeurons = 0;
 
   let monthCalls = 0;
   let monthMetered = 0;
   let monthCost = 0;
-  let monthNeurons = 0;
 
   let totalCalls = 0;
   let totalMetered = 0;
@@ -261,7 +197,6 @@ export function computeCallCostSummary(
   for (const log of logs) {
     totalCalls += 1;
     const cost = getEffectiveCallCostInr(log);
-    const neurons = getEffectiveCallNeurons(log);
     const metered = cost !== null;
     if (metered) {
       totalMetered += 1;
@@ -277,7 +212,6 @@ export function computeCallCostSummary(
 
     if (sameMonth) {
       monthCalls += 1;
-      monthNeurons += neurons;
       if (metered) {
         monthMetered += 1;
         monthCost += cost;
@@ -286,7 +220,6 @@ export function computeCallCostSummary(
 
     if (sameDay) {
       todayCalls += 1;
-      todayNeurons += neurons;
       if (metered) {
         todayMetered += 1;
         todayCost += cost;
@@ -298,11 +231,9 @@ export function computeCallCostSummary(
     today_calls: todayCalls,
     today_metered_calls: todayMetered,
     today_cost_inr: Number(todayCost.toFixed(4)),
-    today_neurons: todayNeurons,
     month_calls: monthCalls,
     month_metered_calls: monthMetered,
     month_cost_inr: Number(monthCost.toFixed(4)),
-    month_neurons: monthNeurons,
     avg_cost_per_call_inr:
       totalMetered > 0 ? Number((totalCost / totalMetered).toFixed(4)) : null,
     total_calls: totalCalls,

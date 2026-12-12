@@ -28,7 +28,7 @@ interface VoiceDeskPanelProps {
   transcript: TranscriptEntry[];
   modelName: string;
   voiceName: string;
-  llmConfigured: boolean;
+  geminiConfigured: boolean;
   mongoConnected: boolean;
   activeCallMode: CallMode;
   settings: HospitalSettings | null;
@@ -77,7 +77,7 @@ export function VoiceDeskPanel({
   transcript,
   modelName,
   voiceName,
-  llmConfigured,
+  geminiConfigured,
   mongoConnected,
   activeCallMode,
   settings,
@@ -333,7 +333,7 @@ export function VoiceDeskPanel({
         )}
 
         {/* Missing Key Notice */}
-        {!llmConfigured && !errorMessage && (
+        {!geminiConfigured && !errorMessage && (
           <div
             role="status"
             className="mt-4 p-3.5 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-900 flex items-start gap-2.5"
@@ -343,20 +343,10 @@ export function VoiceDeskPanel({
               aria-hidden="true"
             />
             <p>
-              Server did not detect configured Brain credentials in{' '}
-              <code className="font-mono">.env</code>. For Cloudflare Workers
-              AI set{' '}
-              <code className="font-mono font-medium">
-                CLOUDFLARE_ACCOUNT_ID
-              </code>{' '}
-              and{' '}
-              <code className="font-mono font-medium">
-                CLOUDFLARE_API_TOKEN
-              </code>{' '}
-              (or <code className="font-mono font-medium">LLM_API_KEY</code> for{' '}
-              <code className="font-mono">deepinfra</code> /{' '}
-              <code className="font-mono">nvidia-test</code>) and restart the
-              server before pressing Start Call.
+              Server did not detect a configured{' '}
+              <code className="font-mono font-medium">GEMINI_API_KEY</code> in{' '}
+              <code className="font-mono">.env</code>. Add your Gemini API key
+              and restart the server before pressing Start Call.
             </p>
           </div>
         )}

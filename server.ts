@@ -173,7 +173,17 @@ async function bootstrap() {
       followupTask,
       followupAppointment,
     });
-    void session.start();
+    void session.start().catch((err) => {
+      console.error(
+        `[ClinicVoice] Unhandled voice session error (${session.sessionId}):`,
+        err
+      );
+      try {
+        transport.close();
+      } catch {
+        // Ignore transport close error
+      }
+    });
   };
 
   voiceWss.on('connection', async (ws, request) => {
@@ -300,7 +310,7 @@ async function bootstrap() {
       `[ClinicVoice] Server running on http://localhost:${config.port}`
     );
     console.info(
-      `[ClinicVoice] Pipeline: faster-whisper(${config.whisperModel}) + ${config.llmProvider}(${config.llmModel}) + kokoro(${config.kokoroVoice}) | History: FULL (no compaction) | Env: ${config.nodeEnv}`
+      `[ClinicVoice] Model: ${config.geminiLiveModel} | Voice: ${config.geminiLiveVoice} | History: FULL (no compaction) | Transports: /ws/voice, /ws/exotel | Env: ${config.nodeEnv}`
     );
     void initMongo();
   });

@@ -1,12 +1,18 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
+import type { LiveServerMessage, Session } from '@google/genai';
 import type {
   BookingRecord,
   DoctorRecord,
   HospitalSettings,
   TranscriptEntry,
 } from '../../shared/types.ts';
-import type { AppConfig } from '../config/env.ts';
+import {
+  DEFAULT_GEMINI_LIVE_MODEL,
+  DEFAULT_GEMINI_LIVE_VOICE,
+  loadConfig,
+  type AppConfig,
+} from '../config/env.ts';
 import type { ClinicDataStore } from '../db/clinicRepository.ts';
 import type { AudioTransport } from '../integrations/telephony/transport.ts';
 import { RealtimeSyncHub } from '../realtime/syncHub.ts';
@@ -17,8 +23,6 @@ import {
   ConversationController,
   type TimerAdapter,
 } from './conversationController.ts';
-import type { BrainStreamTurnFn } from './llmBrainClient.ts';
-import type { TtsSynthesizeFn } from './kokoroTtsClient.ts';
 import { validateOutboundSpeech } from './outboundSpeechGuard.ts';
 import { VoiceAgentSession } from './voiceSession.ts';
 import { isIncompleteHindiAgentReply } from './voiceSessionConfig.ts';
@@ -111,6 +115,7 @@ function createFakeTransport() {
   const events: Array<Record<string, unknown>> = [];
   let audioInHandler: ((pcm: string) => void) | null = null;
   let speechStartHandler: (() => void) | null = null;
+  let speechEndHandler: (() => void) | null = null;
   let playbackDoneHandler: (() => void) | null = null;
 
   const transport: AudioTransport = {
@@ -121,7 +126,9 @@ function createFakeTransport() {
     onCallerSpeechStart: (cb) => {
       speechStartHandler = cb;
     },
-    onCallerSpeechEnd: () => {},
+    onCallerSpeechEnd: (cb) => {
+      speechEndHandler = cb;
+    },
     onAgentPlaybackDone: (cb) => {
       playbackDoneHandler = cb;
     },
@@ -139,43 +146,23 @@ function createFakeTransport() {
     events,
     emitMicFrame: (pcm: string) => audioInHandler?.(pcm),
     emitSpeechStart: () => speechStartHandler?.(),
+    emitSpeechEnd: () => speechEndHandler?.(),
     emitPlaybackDone: () => playbackDoneHandler?.(),
   };
 }
 
 function createTestConfig(): AppConfig {
   return {
-    port: 3000,
-    nodeEnv: 'test',
-    adminPasscode: 'test',
-    llmProvider: 'deepinfra',
-    llmApiKey: 'test-deepinfra-key',
-    llmBaseUrl: 'https://api.deepinfra.com/v1/openai',
-    llmModel: 'meta-llama/Meta-Llama-3.1-8B-Instruct-Turbo',
-    llmPricing: {
-      inputPer1MUsd: 0.02,
-      outputPer1MUsd: 0.04,
-      usdToInr: 88,
-      isTestProvider: false,
-    },
-    whisperUrl: 'http://127.0.0.1:8001',
-    whisperModel: 'base',
-    kokoroUrl: 'http://127.0.0.1:8002',
-    kokoroVoice: 'hf_alpha',
-    kokoroSpeed: 1.0,
-    mongodbUri: 'mongodb://localhost/test',
+    ...loadConfig(),
+    geminiApiKey: 'test-gemini-live-key',
+    voiceModel: DEFAULT_GEMINI_LIVE_MODEL,
+    geminiLiveModel: DEFAULT_GEMINI_LIVE_MODEL,
+    geminiLiveVoice: DEFAULT_GEMINI_LIVE_VOICE,
     inactivityTimeoutSeconds: 30,
     maxCallDurationSeconds: 600,
-    bookingWebhookUrl: '',
-    googleSheetsWebhookUrl: '',
     timezone: 'Asia/Kolkata',
-  } as unknown as AppConfig;
+  };
 }
-
-const fakeTts: TtsSynthesizeFn = async (_text, { onChunk }) => {
-  onChunk(makePcm16Base64(0.05));
-  return { chunksSent: 1, firstAudioMs: 4, totalMs: 8 };
-};
 
 function createFakeTimers() {
   let currentMs = 1_000;
@@ -245,8 +232,7 @@ describe('Phone 9-digit retry, streaming digit prefix, and AGENT_SPEAKING deadlo
     assert.equal(state.getDetails().phone, '');
     assert.equal(state.getLastCallerInvalidPhoneDigits(), '941046064');
 
-    // Agent tells caller they gave 9 digits and asks for 10-digit mobile number again:
-    // MUST BE ALLOWED even though stepQuestionsEmitted already has 'phone'!
+    // Agent tells caller they gave 9 digits and asks for 10-digit mobile number again
     const nineDigitRetryVerdict = validateOutboundSpeech({
       text: 'आपने 9 डिजिट का नंबर 941046064 बताया है, कृपया अपना 10 डिजिट का मोबाइल नंबर फिर से बताइए।',
       details: state.getDetails(),
@@ -269,8 +255,7 @@ describe('Phone 9-digit retry, streaming digit prefix, and AGENT_SPEAKING deadlo
     assert.equal(state.getDetails().phone, '94104 60640');
     assert.equal(state.getLastCallerInvalidPhoneDigits(), '');
 
-    // 3. While streaming "आपका मोबाइल नंबर 941046" (6-digit prefix of 9410460640),
-    //    isStreaming:true MUST ALLOW it instead of firing mismatched_phone_readback mid-sentence!
+    // 3. Valid leading 6-digit prefix while streaming MUST be allowed
     const streamingPrefixVerdict = validateOutboundSpeech({
       text: 'आपका मोबाइल नंबर 941046',
       details: state.getDetails(),
@@ -286,7 +271,7 @@ describe('Phone 9-digit retry, streaming digit prefix, and AGENT_SPEAKING deadlo
       'Valid leading 6-digit prefix of captured 10-digit phone must be allowed while streaming'
     );
 
-    // 4. A genuinely wrong digit prefix while streaming MUST STILL be blocked immediately!
+    // 4. A genuinely wrong digit prefix while streaming MUST STILL be blocked immediately
     const wrongPrefixVerdict = validateOutboundSpeech({
       text: 'आपका मोबाइल नंबर 888888',
       details: state.getDetails(),
@@ -313,29 +298,12 @@ describe('Phone 9-digit retry, streaming digit prefix, and AGENT_SPEAKING deadlo
     assert.equal(finalTruncatedVerdict.reason, 'mismatched_phone_readback');
   });
 
-  it('completes full 9-digit retry -> 10-digit confirmation sentence in hybrid VoiceAgentSession with zero mid-sentence cutoffs', async () => {
+  it('completes full 9-digit retry -> 10-digit confirmation sentence in Gemini Live VoiceAgentSession with zero mid-sentence cutoffs', async () => {
     const repo = createMockRepo();
     const syncHub = new RealtimeSyncHub();
     const fakeTransport = createFakeTransport();
-
-    const scriptedReplies = [
-      'धन्यवाद कृष्णा कनक जी। कृपया अपना 10 डिजिट का मोबाइल नंबर बताइए।',
-      'आपने 9 डिजिट का नंबर बताया है, कृपया अपना 10 डिजिट का मोबाइल नंबर फिर से बताइए।',
-      'आपका मोबाइल नंबर 9410460640 दर्ज हो गया है। अब बताइए आपको किस परेशानी के लिए अपॉइंटमेंट चाहिए?',
-    ];
-    let replyIdx = 0;
-
-    const brainStreamTurnFn: BrainStreamTurnFn = async ({ model }) => {
-      const text = scriptedReplies[replyIdx++] ?? '';
-      return {
-        text,
-        toolCalls: [],
-        usage: { prompt_tokens: 900, completion_tokens: 45, total_tokens: 945 },
-        model,
-        firstTokenMs: 12,
-        totalMs: 24,
-      };
-    };
+    const fakeAudio = makePcm16Base64(0.05);
+    const emitServer = { fn: null as ((msg: LiveServerMessage) => void) | null };
 
     const session = new VoiceAgentSession({
       transport: fakeTransport.transport,
@@ -349,22 +317,60 @@ describe('Phone 9-digit retry, streaming digit prefix, and AGENT_SPEAKING deadlo
       syncHub,
       config: createTestConfig(),
       settings: SAMPLE_SETTINGS,
-      brainStreamTurnFn,
-      ttsSynthesizeFn: fakeTts,
+      liveConnectFn: async (params) => {
+        emitServer.fn = params.callbacks?.onmessage ?? null;
+        params.callbacks?.onopen?.();
+        setImmediate(() => {
+          emitServer.fn?.({ setupComplete: {} } as LiveServerMessage);
+        });
+        return {
+          sendRealtimeInput: () => {},
+          sendClientContent: () => {},
+          sendToolResponse: () => {},
+          close: () => {},
+        } as unknown as Session;
+      },
     });
 
     try {
       await session.start();
+      emitServer.fn?.({
+        serverContent: {
+          modelTurn: { parts: [{ inlineData: { data: fakeAudio, mimeType: 'audio/pcm;rate=24000' } }] },
+          outputTranscription: { text: 'Namaste, Sunrise Health Hospital me aapka swagat hai.' },
+          turnComplete: true,
+        },
+      } as LiveServerMessage);
       fakeTransport.emitPlaybackDone();
 
       // Name + Age
-      await session.ingestTranscribedUtterance(
-        'मेरा नाम कृष्णा कनक है और उम्र 28 साल है।'
-      );
+      emitServer.fn?.({
+        serverContent: { inputTranscription: { text: 'मेरा नाम कृष्णा कनक है और उम्र 28 साल है।' } },
+      } as LiveServerMessage);
+      fakeTransport.emitSpeechEnd();
+      emitServer.fn?.({
+        serverContent: {
+          modelTurn: { parts: [{ inlineData: { data: fakeAudio, mimeType: 'audio/pcm;rate=24000' } }] },
+          outputTranscription: { text: 'धन्यवाद कृष्णा कनक जी। कृपया अपना 10 डिजिट का मोबाइल नंबर बताइए।' },
+          turnComplete: true,
+        },
+      } as LiveServerMessage);
       fakeTransport.emitPlaybackDone();
 
       // Caller accidentally speaks 9 digits
-      await session.ingestTranscribedUtterance('मेरा नंबर 941046064 है।');
+      emitServer.fn?.({
+        serverContent: { inputTranscription: { text: 'मेरा नंबर 941046064 है।' } },
+      } as LiveServerMessage);
+      fakeTransport.emitSpeechEnd();
+      emitServer.fn?.({
+        serverContent: {
+          modelTurn: { parts: [{ inlineData: { data: fakeAudio, mimeType: 'audio/pcm;rate=24000' } }] },
+          outputTranscription: {
+            text: 'आपने 9 डिजिट का नंबर बताया है, कृपया अपना 10 डिजिट का मोबाइल नंबर फिर से बताइए।',
+          },
+          turnComplete: true,
+        },
+      } as LiveServerMessage);
       fakeTransport.emitPlaybackDone();
 
       assert.equal(
@@ -374,9 +380,19 @@ describe('Phone 9-digit retry, streaming digit prefix, and AGENT_SPEAKING deadlo
       );
 
       // Caller speaks full 10-digit number
-      await session.ingestTranscribedUtterance(
-        'मेरा मोबाइल नंबर 9410460640 है।'
-      );
+      emitServer.fn?.({
+        serverContent: { inputTranscription: { text: 'मेरा मोबाइल नंबर 9410460640 है।' } },
+      } as LiveServerMessage);
+      fakeTransport.emitSpeechEnd();
+      emitServer.fn?.({
+        serverContent: {
+          modelTurn: { parts: [{ inlineData: { data: fakeAudio, mimeType: 'audio/pcm;rate=24000' } }] },
+          outputTranscription: {
+            text: 'आपका मोबाइल नंबर 9410460640 दर्ज हो गया है। अब बताइए आपको किस परेशानी के लिए अपॉइंटमेंट चाहिए?',
+          },
+          turnComplete: true,
+        },
+      } as LiveServerMessage);
       fakeTransport.emitPlaybackDone();
 
       assert.equal(session.getCollectedDetails().phone, '94104 60640');
@@ -399,31 +415,9 @@ describe('Phone 9-digit retry, streaming digit prefix, and AGENT_SPEAKING deadlo
     const repo = createMockRepo();
     const syncHub = new RealtimeSyncHub();
     const fakeTransport = createFakeTransport();
-
-    // First 3 brain calls (1 initial + 2 recovery attempts) hallucinate wrong phone -> exhausts recovery budget cleanly.
-    // 4th brain call (when caller says "हेलो हेलो क्या हुआ") replies cleanly!
-    let brainCallCount = 0;
-    const brainStreamTurnFn: BrainStreamTurnFn = async ({ model }) => {
-      brainCallCount += 1;
-      if (brainCallCount <= 3) {
-        return {
-          text: 'आपका मोबाइल नंबर 1111111111 दर्ज हो गया है।',
-          toolCalls: [],
-          usage: { prompt_tokens: 950, completion_tokens: 30, total_tokens: 980 },
-          model,
-          firstTokenMs: 10,
-          totalMs: 20,
-        };
-      }
-      return {
-        text: 'जी कनक जी, मैं लाइन पर हूँ। कृपया बताइए आपको किस परेशानी के लिए डॉक्टर से मिलना है?',
-        toolCalls: [],
-        usage: { prompt_tokens: 1020, completion_tokens: 40, total_tokens: 1060 },
-        model,
-        firstTokenMs: 11,
-        totalMs: 22,
-      };
-    };
+    const fakeAudio = makePcm16Base64(0.05);
+    const emitServer = { fn: null as ((msg: LiveServerMessage) => void) | null };
+    let forwardedAudioFrames = 0;
 
     const session = new VoiceAgentSession({
       transport: fakeTransport.transport,
@@ -437,34 +431,81 @@ describe('Phone 9-digit retry, streaming digit prefix, and AGENT_SPEAKING deadlo
       syncHub,
       config: createTestConfig(),
       settings: SAMPLE_SETTINGS,
-      brainStreamTurnFn,
-      ttsSynthesizeFn: fakeTts,
+      liveConnectFn: async (params) => {
+        emitServer.fn = params.callbacks?.onmessage ?? null;
+        params.callbacks?.onopen?.();
+        setImmediate(() => {
+          emitServer.fn?.({ setupComplete: {} } as LiveServerMessage);
+        });
+        return {
+          sendRealtimeInput: () => {
+            forwardedAudioFrames += 1;
+          },
+          sendClientContent: () => {},
+          sendToolResponse: () => {},
+          close: () => {},
+        } as unknown as Session;
+      },
     });
 
     try {
       await session.start();
+      emitServer.fn?.({
+        serverContent: {
+          modelTurn: { parts: [{ inlineData: { data: fakeAudio, mimeType: 'audio/pcm;rate=24000' } }] },
+          outputTranscription: { text: 'Namaste, Sunrise Health Hospital me aapka swagat hai.' },
+          turnComplete: true,
+        },
+      } as LiveServerMessage);
       fakeTransport.emitPlaybackDone();
 
-      // Caller provides valid phone 9410460640 -> Brain hallucinates 1111111111 x3 -> budget exhausted -> exits cleanly to WAITING_FOR_CALLER!
-      await session.ingestTranscribedUtterance(
-        'मेरा नाम कृष्णा कनक है, उम्र 28 साल और नंबर 9410460640 है।'
-      );
-      assert.equal(brainCallCount, 3, '1 initial + 2 bounded recovery attempts');
+      emitServer.fn?.({
+        serverContent: {
+          inputTranscription: {
+            text: 'मेरा नाम कृष्णा कनक है, उम्र 28 साल और नंबर 9410460640 है।',
+          },
+        },
+      } as LiveServerMessage);
+      fakeTransport.emitSpeechEnd();
 
-      // Wait briefly past post-playback echo guard (450ms) so mic forwarding is fully active
+      // Model hallucinates wrong phone 4 times -> recovery budget exhausts and exits cleanly to WAITING_FOR_CALLER
+      for (let i = 0; i < 4; i++) {
+        emitServer.fn?.({
+          serverContent: {
+            modelTurn: { parts: [{ inlineData: { data: fakeAudio, mimeType: 'audio/pcm;rate=24000' } }] },
+            outputTranscription: { text: 'आपका मोबाइल नंबर 1111111111 दर्ज हो गया है।' },
+            turnComplete: true,
+          },
+        } as LiveServerMessage);
+        await new Promise((r) => setTimeout(r, 290));
+      }
+
+      // Wait past post-playback echo guard so mic forwarding is active
       await new Promise((r) => setTimeout(r, 550));
 
-      // Caller speaks normal-volume "हेलो-हेलो क्या हुआ?" (RMS 0.04, well below barge-in 0.072!)
-      const micBeforeHello = session.getForwardedAudioFrameCount();
+      const micBeforeHello = forwardedAudioFrames;
       fakeTransport.emitMicFrame(makePcm16Base64(0.04));
       fakeTransport.emitMicFrame(makePcm16Base64(0.04));
       assert.ok(
-        session.getForwardedAudioFrameCount() > micBeforeHello,
-        'Caller mic audio MUST be accepted by STT buffer after recovery exhaustion (never permanently muted!)'
+        forwardedAudioFrames > micBeforeHello,
+        'Caller mic audio MUST be forwarded to Gemini Live after recovery exhaustion'
       );
 
-      // Caller utterance arrives: "हेलो हेलो क्या हुआ"
-      await session.ingestTranscribedUtterance('हेलो हेलो क्या हुआ');
+      // Caller speaks "हेलो हेलो क्या हुआ"
+      emitServer.fn?.({
+        serverContent: { inputTranscription: { text: 'हेलो हेलो क्या हुआ' } },
+      } as LiveServerMessage);
+      fakeTransport.emitSpeechEnd();
+
+      emitServer.fn?.({
+        serverContent: {
+          modelTurn: { parts: [{ inlineData: { data: fakeAudio, mimeType: 'audio/pcm;rate=24000' } }] },
+          outputTranscription: {
+            text: 'जी कनक जी, मैं लाइन पर हूँ। कृपया बताइए आपको किस परेशानी के लिए डॉक्टर से मिलना है?',
+          },
+          turnComplete: true,
+        },
+      } as LiveServerMessage);
       fakeTransport.emitPlaybackDone();
 
       const callerTexts = getTranscriptTexts(fakeTransport.events, 'caller');
@@ -495,19 +536,16 @@ describe('Phone 9-digit retry, streaming digit prefix, and AGENT_SPEAKING deadlo
       { timers, inactivityTimeoutMs: 30_000 }
     );
 
-    // 1. beginRecoveryTurn with zero audio escapes automatically after AGENT_SPEAKING_NO_AUDIO_SAFETY_MS
     ctrl.beginRecoveryTurn();
     assert.equal(ctrl.getState(), 'AGENT_SPEAKING');
     advance(AGENT_SPEAKING_NO_AUDIO_SAFETY_MS + 10);
     assert.equal(ctrl.getState(), 'WAITING_FOR_CALLER');
 
-    // 2. Empty silent turnComplete during AGENT_SPEAKING exits immediately to WAITING_FOR_CALLER
     ctrl.beginPostToolResponse();
     assert.equal(ctrl.getState(), 'AGENT_SPEAKING');
     ctrl.onGeminiTurnComplete('');
     assert.equal(ctrl.getState(), 'WAITING_FOR_CALLER');
 
-    // 3. releaseSilentAgentSpeakingForCaller immediately unlocks incoming caller transcript
     ctrl.beginRecoveryTurn();
     assert.equal(ctrl.getState(), 'AGENT_SPEAKING');
     ctrl.releaseSilentAgentSpeakingForCaller();

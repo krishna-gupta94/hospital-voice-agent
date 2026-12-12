@@ -83,6 +83,7 @@ function createTestConfig(): AppConfig {
     maxCallDurationSeconds: 600,
     mongodbUri: '',
     adminPasscode: 'test-passcode',
+    adminPortalPassword: 'test-passcode',
     portalSessionSecret: 'test-secret',
     telephony: {
       exotel: { accountSid: '', apiKey: '', apiToken: '', subdomain: '', callerId: '' },
@@ -94,6 +95,7 @@ function createTestConfig(): AppConfig {
       googleSheetsSpreadsheetId: '',
       googleSheetsRange: '',
     },
+    timezone: 'Asia/Kolkata',
   };
 }
 
@@ -1174,6 +1176,156 @@ describe('Dec 12, 2026 Real Call Fixes — 6 Acceptance Tests', () => {
       assert.ok(CLARIFICATION_LINE.includes('Sorry, sunai nahi diya'));
     } finally {
       await session.stop('test 6 done', 'caller_ended');
+    }
+  });
+
+  it('Test 7: full pure Gemini Live (gemini-3.8-live, no thinkingConfig) mock booking call — captures all fields, reads phone digit-by-digit, saves ONLY after explicit yes, speaks confirmation from saved record, and auto-hangs up after goodbye + 5s silence', async () => {
+    const fakeTransport = createMockTransport();
+    const { repo, bookings } = createMockRepo();
+    const syncHub = new RealtimeSyncHub();
+    const emitServerMsg = { fn: null as ((msg: LiveServerMessage) => void) | null };
+    const fakeAudio = makeFakePcm16Base64();
+    let capturedModel = '';
+    let hasThinkingConfig = true;
+
+    const session = new VoiceAgentSession({
+      transport: fakeTransport.transport,
+      repo,
+      syncHook: {
+        name: 'noop',
+        onBookingCreated: async () => {},
+        onBookingRescheduled: async () => {},
+        onBookingCancelled: async () => {},
+      },
+      syncHub,
+      config: createTestConfig(),
+      settings: NEELDEV_SETTINGS,
+      now: DEC_12_2026,
+      liveConnectFn: async (params) => {
+        capturedModel = params.model;
+        hasThinkingConfig = 'thinkingConfig' in (params.config ?? {});
+        emitServerMsg.fn = params.callbacks?.onmessage ?? null;
+        params.callbacks?.onopen?.();
+        setImmediate(() => {
+          emitServerMsg.fn?.({ setupComplete: {} } as LiveServerMessage);
+        });
+        return {
+          sendRealtimeInput: () => {},
+          sendClientContent: () => {},
+          sendToolResponse: () => {},
+          close: () => {},
+        } as unknown as Session;
+      },
+    });
+
+    try {
+      await session.start();
+      assert.equal(capturedModel, 'gemini-3.8-live');
+      assert.equal(hasThinkingConfig, false, 'Must NEVER send thinkingConfig to gemini-3.8-live');
+
+      emitServerMsg.fn?.({
+        serverContent: {
+          modelTurn: { parts: [{ inlineData: { data: fakeAudio, mimeType: 'audio/pcm;rate=24000' } }] },
+          outputTranscription: { text: 'Namaste, Neeldev Hospital me aapka swagat hai. Main aapki kya madad kar sakti hoon?' },
+          turnComplete: true,
+        },
+      } as LiveServerMessage);
+      fakeTransport.emitPlaybackDone();
+
+      const steps: Array<[string, string]> = [
+        ['Mujhe appointment book karni hai.', 'Ji zaroor, kripya apna poora naam batayein.'],
+        ['Mera naam Kavita Joshi hai.', 'Ji Kavita ji, aapki umar kitni hai?'],
+        ['34 saal', 'Dhanyavaad, kripya apna 10-digit mobile number batayein.'],
+        ['9876543210', 'Confirm kar rahi hoon: 9, 8, 7, 6, 5, 4, 3, 2, 1, 0. Aapko kya pareshani hai?'],
+        ['Daant mein dard hai.', 'Oh, ye sun kar bura laga. Dr. Meera Deshmukh Mon-Sat 10 AM se 6 PM available hain. Kya unke saath book kar doon?'],
+        ['Haan ji.', 'Kis tareekh ko aana chahenge?'],
+        ['Monday subah 11 baje', 'Kavita Joshi, umar 34, mobile 9, 8, 7, 6, 5, 4, 3, 2, 1, 0, Daant mein dard, Dr. Meera Deshmukh, 14 December subah 11:00 baje — Kya ye jaankari sahi hai?'],
+      ];
+
+      for (const [caller, agent] of steps) {
+        emitServerMsg.fn?.({ serverContent: { inputTranscription: { text: caller } } } as LiveServerMessage);
+        fakeTransport.emitCallerSpeechEnd();
+        emitServerMsg.fn?.({
+          serverContent: {
+            modelTurn: { parts: [{ inlineData: { data: fakeAudio, mimeType: 'audio/pcm;rate=24000' } }] },
+            outputTranscription: { text: agent },
+            turnComplete: true,
+          },
+        } as LiveServerMessage);
+        fakeTransport.emitPlaybackDone();
+      }
+
+      // Must NOT save before explicit yes
+      assert.equal(bookings.length, 0);
+
+      // Caller says explicit yes -> save_booking executes
+      emitServerMsg.fn?.({ serverContent: { inputTranscription: { text: 'Haan, bilkul sahi hai.' } } } as LiveServerMessage);
+      fakeTransport.emitCallerSpeechEnd();
+
+      emitServerMsg.fn?.({
+        toolCall: {
+          functionCalls: [
+            {
+              id: 'tc-pure-live-save',
+              name: 'save_booking',
+              args: {
+                name: 'Kavita Joshi',
+                age: 34,
+                phone: '9876543210',
+                service: session.getCollectedDetails().service,
+                doctor_name: 'Dr. Meera Deshmukh',
+                date: '2026-12-14',
+                time: '11:00 AM',
+              },
+            },
+          ],
+        },
+      } as unknown as LiveServerMessage);
+      await new Promise((r) => setTimeout(r, 35));
+
+      assert.equal(bookings.length, 1);
+      assert.equal(bookings[0].patient_name, 'Kavita Joshi');
+      assert.equal(bookings[0].age, 34);
+      assert.equal(bookings[0].phone, '9876543210');
+      assert.equal(bookings[0].doctor_name, 'Dr. Meera Deshmukh');
+      assert.equal(bookings[0].appointment_date, '2026-12-14');
+      assert.equal(bookings[0].appointment_time, '11:00 AM');
+
+      // Agent speaks confirmation from saved record + thank-you + Namaste
+      emitServerMsg.fn?.({
+        serverContent: {
+          modelTurn: { parts: [{ inlineData: { data: fakeAudio, mimeType: 'audio/pcm;rate=24000' } }] },
+          outputTranscription: {
+            text: 'Kavita Joshi ji, aapki appointment Dr. Meera Deshmukh ke saath 14 December 2026 ko 11:00 AM par book ho gayi hai. Dhanyavaad, Namaste!',
+          },
+          turnComplete: true,
+        },
+      } as LiveServerMessage);
+      fakeTransport.emitPlaybackDone();
+
+      // Wait past 5s post-closing silence timeout -> call MUST end automatically!
+      await new Promise((r) => setTimeout(r, 5_350));
+
+      const autoHangup = fakeTransport.events.find((e) => e.type === 'auto_hangup');
+      assert.ok(autoHangup, 'Call MUST end by itself after goodbye + 5s silence');
+      if (autoHangup && autoHangup.type === 'auto_hangup') {
+        assert.equal(autoHangup.reason, 'closing_silence_timeout');
+      }
+
+      const agentLines = session
+        .getFullHistory()
+        .filter((h) => h.speaker === 'agent')
+        .map((h) => h.text);
+      assert.ok(
+        agentLines.some((l) => l.includes('9, 8, 7, 6, 5, 4, 3, 2, 1, 0')),
+        'Phone must be read back digit by digit'
+      );
+      assert.ok(
+        agentLines.some((l) => l.includes('Kavita Joshi') && l.includes('Dr. Meera Deshmukh') && l.includes('11:00 AM')),
+        'Spoken confirmation must match the saved record'
+      );
+    } finally {
+      await session.stop('test 7 cleanup', 'caller_ended');
     }
   });
 });

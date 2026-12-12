@@ -979,42 +979,10 @@ export class MongoClinicRepository implements ClinicDataStore {
 
     return docs.map((doc) => {
       const clean = stripMongoFields(doc);
-      const inputTokens =
-        typeof clean.input_tokens === 'number'
-          ? clean.input_tokens
-          : typeof clean.text_input_tokens === 'number'
-            ? clean.text_input_tokens
-            : null;
-      const outputTokens =
-        typeof clean.output_tokens === 'number'
-          ? clean.output_tokens
-          : typeof clean.text_output_tokens === 'number'
-            ? clean.text_output_tokens
-            : null;
-      const brainCostInr =
-        typeof clean.brain_cost_inr === 'number'
-          ? clean.brain_cost_inr
-          : typeof clean.gemini_cost_inr === 'number'
-            ? clean.gemini_cost_inr
-            : null;
       return {
         ...clean,
         model_name: clean.model_name ?? '',
-        llm_provider: clean.llm_provider ?? 'deepinfra',
-        is_test_provider: Boolean(clean.is_test_provider),
         patient_name: clean.patient_name ?? null,
-        input_tokens: inputTokens,
-        output_tokens: outputTokens,
-        neurons_used:
-          typeof clean.neurons_used === 'number' ? clean.neurons_used : null,
-        brain_cost_usd:
-          typeof clean.brain_cost_usd === 'number' ? clean.brain_cost_usd : null,
-        brain_cost_inr: brainCostInr,
-        stt_cost_inr: typeof clean.stt_cost_inr === 'number' ? clean.stt_cost_inr : 0,
-        tts_cost_inr: typeof clean.tts_cost_inr === 'number' ? clean.tts_cost_inr : 0,
-        per_turn_usage: Array.isArray(clean.per_turn_usage)
-          ? clean.per_turn_usage
-          : [],
         audio_input_tokens:
           typeof clean.audio_input_tokens === 'number'
             ? clean.audio_input_tokens
@@ -1031,10 +999,18 @@ export class MongoClinicRepository implements ClinicDataStore {
           typeof clean.text_output_tokens === 'number'
             ? clean.text_output_tokens
             : null,
+        thinking_tokens:
+          typeof clean.thinking_tokens === 'number'
+            ? clean.thinking_tokens
+            : null,
+        gemini_cost_usd:
+          typeof clean.gemini_cost_usd === 'number'
+            ? clean.gemini_cost_usd
+            : null,
         gemini_cost_inr:
           typeof clean.gemini_cost_inr === 'number'
             ? clean.gemini_cost_inr
-            : brainCostInr,
+            : null,
       };
     });
   }

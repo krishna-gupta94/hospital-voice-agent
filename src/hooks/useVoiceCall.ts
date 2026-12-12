@@ -224,15 +224,32 @@ export function useVoiceCall({ onBookingUpdated }: UseVoiceCallOptions) {
           }
 
           case 'auto_hangup': {
+            const closingText = msg.message || 'Call completed automatically.';
             setTranscript((prev) => [
               ...prev,
               {
                 id: `auto-end-${Date.now()}`,
                 speaker: 'system',
-                text: msg.message || 'Call completed automatically.',
+                text: closingText,
                 timestamp: new Date().toISOString(),
               },
             ]);
+            if (
+              (msg.reason === 'gemini_closed' || msg.reason === 'error') &&
+              typeof window !== 'undefined' &&
+              'speechSynthesis' in window &&
+              closingText
+            ) {
+              try {
+                window.speechSynthesis.cancel();
+                const utterance = new SpeechSynthesisUtterance(closingText);
+                utterance.lang = 'hi-IN';
+                utterance.rate = 1.0;
+                window.speechSynthesis.speak(utterance);
+              } catch {
+                // Ignore speech synthesis errors in restricted environments
+              }
+            }
             cleanupResources();
             updatePhase('idle');
             break;

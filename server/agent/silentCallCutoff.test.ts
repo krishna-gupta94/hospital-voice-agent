@@ -1,11 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import type { LiveServerMessage, Session } from '@google/genai';
 import {
   type CallEndReason,
   type HospitalSettings,
   type ServerWsEvent,
 } from '../../shared/types.ts';
-import { DEFAULT_KOKORO_VOICE, DEFAULT_LLM_MODEL, loadConfig, type AppConfig } from '../config/env.ts';
+import {
+  DEFAULT_GEMINI_LIVE_MODEL,
+  DEFAULT_GEMINI_LIVE_VOICE,
+  loadConfig,
+  type AppConfig,
+} from '../config/env.ts';
 import type { ClinicDataStore } from '../db/clinicRepository.ts';
 import { LocalOnlySyncHook } from '../integrations/sync/syncHook.ts';
 import type { AudioTransport } from '../integrations/telephony/transport.ts';
@@ -287,9 +293,9 @@ test('Caller speaking normally (and even starting right at t=29s) NEVER gets cut
   ctrl.dispose();
 });
 
-test('VoiceAgentSession end-to-end (browser-ws): silent call with continuous 0.03 RMS room noise does NOT stick in CALLER_SPEAKING and auto-hangs up', async () => {
+test('VoiceAgentSession end-to-end (browser-ws, Gemini Live): silent call with continuous 0.03 RMS room noise does NOT stick in CALLER_SPEAKING and auto-hangs up', async () => {
   const sentEvents: ServerWsEvent[] = [];
-  const spokenToTts: string[] = [];
+  const clientPrompts: string[] = [];
   const hooks: {
     audioHandler: ((b64: string) => void) | null;
     playbackDoneHandler: (() => void) | null;
@@ -298,6 +304,8 @@ test('VoiceAgentSession end-to-end (browser-ws): silent call with continuous 0.0
     playbackDoneHandler: null,
   };
   let closed = false;
+  const emitServer = { fn: null as ((msg: LiveServerMessage) => void) | null };
+  const fakeAudio = makeNoisePcmBase64(1200);
 
   const transport: AudioTransport = {
     transportType: 'browser-ws',
@@ -347,10 +355,10 @@ test('VoiceAgentSession end-to-end (browser-ws): silent call with continuous 0.0
 
   const config: AppConfig = {
     ...loadConfig(),
-    llmProvider: 'deepinfra',
-    llmApiKey: 'test-key',
-    llmModel: DEFAULT_LLM_MODEL,
-    kokoroVoice: DEFAULT_KOKORO_VOICE,
+    geminiApiKey: 'test-key',
+    voiceModel: DEFAULT_GEMINI_LIVE_MODEL,
+    geminiLiveModel: DEFAULT_GEMINI_LIVE_MODEL,
+    geminiLiveVoice: DEFAULT_GEMINI_LIVE_VOICE,
     inactivityTimeoutSeconds: 0.25,
     maxCallDurationSeconds: 600,
   };
@@ -362,28 +370,54 @@ test('VoiceAgentSession end-to-end (browser-ws): silent call with continuous 0.0
     syncHub: new RealtimeSyncHub(),
     config,
     settings,
-    sttTranscribeFn: async () => ({
-      text: '[noise] (music)',
-      language: 'hi',
-      durationMs: 10,
-      sttLatencyMs: 10,
-    }),
-    brainStreamTurnFn: async () => ({
-      text: 'Ji, main line par hoon.',
-      toolCalls: [],
-      usage: null,
-      firstTokenMs: 20,
-      totalMs: 40,
-      model: DEFAULT_LLM_MODEL,
-    }),
-    ttsSynthesizeFn: async (text, opts) => {
-      spokenToTts.push(text);
-      opts.onChunk('AAAA');
-      return { chunksSent: 1, firstAudioMs: 5, totalMs: 10 };
+    liveConnectFn: async (params) => {
+      emitServer.fn = params.callbacks?.onmessage ?? null;
+      params.callbacks?.onopen?.();
+      setImmediate(() => {
+        emitServer.fn?.({ setupComplete: {} } as LiveServerMessage);
+      });
+      return {
+        sendRealtimeInput: () => {},
+        sendClientContent: (payload: {
+          turns?: Array<{ parts?: Array<{ text?: string }> }>;
+        }) => {
+          const txt =
+            payload.turns
+              ?.flatMap((t) => t.parts ?? [])
+              .map((p) => p.text ?? '')
+              .join(' ') ?? '';
+          if (txt) {
+            clientPrompts.push(txt);
+            // When the session asks Gemini Live to speak the inactivity closing line, emit audio + turnComplete
+            if (txt.includes(INACTIVITY_CLOSING_LINE)) {
+              setImmediate(() => {
+                emitServer.fn?.({
+                  serverContent: {
+                    modelTurn: {
+                      parts: [{ inlineData: { data: fakeAudio, mimeType: 'audio/pcm;rate=24000' } }],
+                    },
+                    outputTranscription: { text: INACTIVITY_CLOSING_LINE },
+                    turnComplete: true,
+                  },
+                } as LiveServerMessage);
+              });
+            }
+          }
+        },
+        sendToolResponse: () => {},
+        close: () => {},
+      } as unknown as Session;
     },
   });
 
   await session.start();
+  emitServer.fn?.({
+    serverContent: {
+      modelTurn: { parts: [{ inlineData: { data: fakeAudio, mimeType: 'audio/pcm;rate=24000' } }] },
+      outputTranscription: { text: 'Namaste, Rohilkand Hospital me aapka swagat hai.' },
+      turnComplete: true,
+    },
+  } as LiveServerMessage);
   hooks.playbackDoneHandler?.();
 
   // Stream continuous ambient room/fan noise (~0.03 RMS) + [noise] transcript
@@ -393,18 +427,20 @@ test('VoiceAgentSession end-to-end (browser-ws): silent call with continuous 0.0
   }, 30);
 
   setTimeout(() => {
-    void session.ingestTranscribedUtterance('[noise] (music)');
+    emitServer.fn?.({
+      serverContent: { inputTranscription: { text: '[noise] (music)' } },
+    } as LiveServerMessage);
   }, 80);
 
-  // Wait for 250ms zero-interaction cutoff to speak INACTIVITY_CLOSING_LINE via Kokoro TTS
+  // Wait for 250ms zero-interaction cutoff to send INACTIVITY_CLOSING_LINE to Gemini Live
   await new Promise((r) => setTimeout(r, 340));
   clearInterval(noiseInterval);
 
-  const closingSpoken = spokenToTts.join(' ').includes(INACTIVITY_CLOSING_LINE);
+  const closingSent = clientPrompts.some((p) => p.includes(INACTIVITY_CLOSING_LINE));
   assert.equal(
-    closingSpoken,
+    closingSent,
     true,
-    `Expected polite inactivity closing line to be spoken via Kokoro despite room noise. Spoken: ${JSON.stringify(spokenToTts)}`
+    `Expected polite inactivity closing line to be sent to Gemini Live despite room noise. Prompts: ${JSON.stringify(clientPrompts)}`
   );
 
   // Browser finishes playing closing audio -> auto_hangup!

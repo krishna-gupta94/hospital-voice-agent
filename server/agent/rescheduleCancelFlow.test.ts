@@ -1,5 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import type { LiveServerMessage, Session } from '@google/genai';
 import type {
   BookingRecord,
   DoctorRecord,
@@ -7,13 +8,16 @@ import type {
 } from '../../shared/types.ts';
 import type { ClinicDataStore } from '../db/clinicRepository.ts';
 import type { AudioTransport } from '../integrations/telephony/transport.ts';
-import type { AppConfig } from '../config/env.ts';
+import {
+  DEFAULT_GEMINI_LIVE_MODEL,
+  DEFAULT_GEMINI_LIVE_VOICE,
+  loadConfig,
+  type AppConfig,
+} from '../config/env.ts';
 import { RealtimeSyncHub } from '../realtime/syncHub.ts';
 import { filterAndSortAppointments } from '../storage/appointmentMatcher.ts';
 import { normalizePhoneDigits } from './detailExtractor.ts';
 import { CallCollectedState } from './collectedState.ts';
-import type { BrainStreamTurnFn } from './llmBrainClient.ts';
-import type { TtsSynthesizeFn } from './kokoroTtsClient.ts';
 import { executeAgentTool } from './tools.ts';
 import { VoiceAgentSession } from './voiceSession.ts';
 
@@ -221,6 +225,7 @@ function createInMemoryRepo(initialAppointments: BookingRecord[]) {
 }
 
 function createFakeTransport() {
+  let speechEndCb: (() => void) | null = null;
   let playbackDoneCb: (() => void) | null = null;
   const events: Array<Record<string, unknown>> = [];
   const audioOut: string[] = [];
@@ -231,7 +236,9 @@ function createFakeTransport() {
     sendEvent: (ev) => events.push(ev as unknown as Record<string, unknown>),
     onAudioPcm16k: () => {},
     onCallerSpeechStart: () => {},
-    onCallerSpeechEnd: () => {},
+    onCallerSpeechEnd: (cb) => {
+      speechEndCb = cb;
+    },
     onAgentPlaybackDone: (cb) => {
       playbackDoneCb = cb;
     },
@@ -244,34 +251,21 @@ function createFakeTransport() {
     transport,
     events,
     audioOut,
+    emitSpeechEnd: () => speechEndCb?.(),
     emitPlaybackDone: () => playbackDoneCb?.(),
   };
 }
 
 function createTestConfig(): AppConfig {
   return {
-    port: 3000,
-    nodeEnv: 'test',
-    adminPasscode: 'test',
-    llmProvider: 'deepinfra',
-    llmApiKey: 'test-deepinfra-key',
-    llmBaseUrl: 'https://api.deepinfra.com/v1/openai',
-    llmModel: 'meta-llama/Meta-Llama-3.1-8B-Instruct-Turbo',
-    llmPricing: {
-      inputPer1MUsd: 0.02,
-      outputPer1MUsd: 0.04,
-      usdToInr: 88,
-      isTestProvider: false,
-    },
-    whisperUrl: 'http://127.0.0.1:8001',
-    whisperModel: 'base',
-    kokoroUrl: 'http://127.0.0.1:8002',
-    kokoroVoice: 'hf_alpha',
-    kokoroSpeed: 1.0,
-    mongodbUri: 'mongodb://localhost/test',
+    ...loadConfig(),
+    geminiApiKey: 'test-gemini-live-key',
+    voiceModel: DEFAULT_GEMINI_LIVE_MODEL,
+    geminiLiveModel: DEFAULT_GEMINI_LIVE_MODEL,
+    geminiLiveVoice: DEFAULT_GEMINI_LIVE_VOICE,
     inactivityTimeoutSeconds: 30,
     maxCallDurationSeconds: 600,
-  } as unknown as AppConfig;
+  };
 }
 
 function makeFakeAudioBase64(): string {
@@ -282,19 +276,12 @@ function makeFakeAudioBase64(): string {
   return buf.toString('base64');
 }
 
-const fakeTts: TtsSynthesizeFn = async (_text, { onChunk }) => {
-  onChunk(makeFakeAudioBase64());
-  return { chunksSent: 1, firstAudioMs: 4, totalMs: 8 };
-};
-
 describe('Existing Appointments Visibility, Reschedule & Cancel Flows', () => {
   it('matches appointments across Devanagari <-> Roman names and Devanagari phone digits, sorting active first', () => {
     const records = makeInitialAppointments();
 
-    // Devanagari phone digits normalize cleanly
     assert.equal(normalizePhoneDigits('९८७६५४३२१०'), '9876543210');
 
-    // Devanagari name matches Roman DB records ("Krishna Kanak") with active appointments first
     const byDevanagariName = filterAndSortAppointments(records, {
       name: 'कृष्ण कनक',
       includeCancelled: true,
@@ -304,14 +291,12 @@ describe('Existing Appointments Visibility, Reschedule & Cancel Flows', () => {
     assert.equal(byDevanagariName[1].id, 'APT-ACTIVE-2', 'Second active booking second');
     assert.equal(byDevanagariName[2].id, 'APT-CANCELLED-1', 'Cancelled booking last');
 
-    // Devanagari phone matches cleanly
     const byDevanagariPhone = filterAndSortAppointments(records, {
       phone: '९८७६५४३२१०',
       includeCancelled: true,
     });
     assert.equal(byDevanagariPhone.length, 3);
 
-    // Roman query matches Devanagari DB record too
     const devanagariRecord: BookingRecord = {
       ...records[2],
       id: 'APT-DEV-1',
@@ -362,7 +347,6 @@ describe('Existing Appointments Visibility, Reschedule & Cancel Flows', () => {
         state.applyToolPatch(next),
     };
 
-    // 1. find_booking finds ALL active appointments (2) separately from cancelled (1)
     const findRes = await executeAgentTool('find_booking', { name: 'कृष्ण कनक' }, ctx);
     assert.equal(findRes.response.ok, true);
     assert.equal(findRes.response.active_count, 2);
@@ -374,7 +358,6 @@ describe('Existing Appointments Visibility, Reschedule & Cancel Flows', () => {
       'Must NOT auto-lock a single booking ID when 2 active bookings exist'
     );
 
-    // 2. Accidental save_booking during reschedule MUST BE HARD-BLOCKED (never creates duplicate booking!)
     const blockedSave = await executeAgentTool(
       'save_booking',
       {
@@ -395,7 +378,6 @@ describe('Existing Appointments Visibility, Reschedule & Cancel Flows', () => {
     );
     assert.equal(appointments.length, 3, 'No duplicate appointment may be created!');
 
-    // 3. update_booking without id when 2 active bookings exist asks to pick one instead of mutating wrong booking
     const ambiguousUpdate = await executeAgentTool(
       'update_booking',
       { new_date: '2026-12-10', new_time: '4:00 PM' },
@@ -404,7 +386,6 @@ describe('Existing Appointments Visibility, Reschedule & Cancel Flows', () => {
     assert.equal(ambiguousUpdate.response.ok, false);
     assert.equal(ambiguousUpdate.response.active_count, 2);
 
-    // 4. update_booking with exact chosen id reschedules in-place
     const rescheduleRes = await executeAgentTool(
       'update_booking',
       { id: 'APT-ACTIVE-2', new_date: '2026-12-10', new_time: '4:00 PM' },
@@ -412,13 +393,12 @@ describe('Existing Appointments Visibility, Reschedule & Cancel Flows', () => {
     );
     assert.equal(rescheduleRes.response.ok, true);
     assert.equal(rescheduleRes.action, 'updated');
-    assert.equal(appointments.length, 3, 'Total appointment count stays 3 (updated in place)');
+    assert.equal(appointments.length, 3);
     const updatedAppt = appointments.find((a) => a.id === 'APT-ACTIVE-2');
     assert.equal(updatedAppt?.appointment_date, '2026-12-10');
     assert.equal(updatedAppt?.appointment_time, '4:00 PM');
     assert.equal(updatedAppt?.status, 'rescheduled');
 
-    // 5. cancel_booking cancels APT-ACTIVE-1 cleanly with exact_readback
     const cancelRes = await executeAgentTool(
       'cancel_booking',
       { id: 'APT-ACTIVE-1' },
@@ -429,83 +409,13 @@ describe('Existing Appointments Visibility, Reschedule & Cancel Flows', () => {
     assert.equal(appointments.find((a) => a.id === 'APT-ACTIVE-1')?.status, 'cancelled');
   });
 
-  it('VoiceAgentSession handles full Hindi reschedule flow: asks phone directly, reads ALL active bookings without guard cutoffs, and completes update_booking', async () => {
+  it('VoiceAgentSession handles full Hindi reschedule flow on Gemini Live: asks phone directly, reads ALL active bookings without guard cutoffs, and completes update_booking', async () => {
     const fakeTransport = createFakeTransport();
     const { repo, appointments } = createInMemoryRepo(makeInitialAppointments());
     const syncHub = new RealtimeSyncHub();
-    const observedToolResults: Array<{ name: string; content: Record<string, unknown> }> = [];
-
-    let step = 0;
-    const brainStreamTurnFn: BrainStreamTurnFn = async ({ model, messages }) => {
-      const lastMsg = messages[messages.length - 1];
-      if (lastMsg.role === 'tool' && lastMsg.name && lastMsg.content) {
-        observedToolResults.push({
-          name: lastMsg.name,
-          content: JSON.parse(lastMsg.content) as Record<string, unknown>,
-        });
-      }
-      step += 1;
-      if (step === 1) {
-        return {
-          text: 'जी बिल्कुल, कृपया अपना रजिस्टर्ड 10 डिजिट मोबाइल नंबर बताइए।',
-          toolCalls: [],
-          usage: { prompt_tokens: 900, completion_tokens: 30, total_tokens: 930 },
-          model,
-          firstTokenMs: 12,
-          totalMs: 25,
-        };
-      }
-      if (step === 2) {
-        return {
-          text: '',
-          toolCalls: [
-            { id: 'fc-find-1', name: 'find_booking', args: { phone: '9876543210' } },
-          ],
-          usage: { prompt_tokens: 960, completion_tokens: 20, total_tokens: 980 },
-          model,
-          firstTokenMs: 10,
-          totalMs: 20,
-        };
-      }
-      if (step === 3) {
-        return {
-          text: 'आपकी 2 एक्टिव अपॉइंटमेंट हैं: पहली 8 दिसंबर शाम 5:00 बजे डॉक्टर विक्रम पटेल के साथ और दूसरी 9 दिसंबर सुबह 11:00 बजे डॉक्टर अनन्या शर्मा के साथ। आप कौन सी रीशेड्यूल करना चाहेंगे?',
-          toolCalls: [],
-          usage: { prompt_tokens: 1250, completion_tokens: 65, total_tokens: 1315 },
-          model,
-          firstTokenMs: 14,
-          totalMs: 32,
-        };
-      }
-      if (step === 4) {
-        return {
-          text: '',
-          toolCalls: [
-            {
-              id: 'fc-update-1',
-              name: 'update_booking',
-              args: {
-                id: 'APT-ACTIVE-2',
-                new_date: '2026-12-10',
-                new_time: '4:00 PM',
-              },
-            },
-          ],
-          usage: { prompt_tokens: 1340, completion_tokens: 25, total_tokens: 1365 },
-          model,
-          firstTokenMs: 11,
-          totalMs: 24,
-        };
-      }
-      return {
-        text: 'जी, आपकी डॉक्टर अनन्या शर्मा वाली अपॉइंटमेंट 10 दिसंबर शाम 4:00 बजे रीशेड्यूल हो गई है। क्या मैं आपकी और कोई मदद कर सकती हूँ?',
-        toolCalls: [],
-        usage: { prompt_tokens: 1480, completion_tokens: 45, total_tokens: 1525 },
-        model,
-        firstTokenMs: 13,
-        totalMs: 28,
-      };
-    };
+    const fakeAudio = makeFakeAudioBase64();
+    const observedToolResponses: Array<{ name: string; response: Record<string, unknown> }> = [];
+    const emitServer = { fn: null as ((msg: LiveServerMessage) => void) | null };
 
     const session = new VoiceAgentSession({
       transport: fakeTransport.transport,
@@ -519,16 +429,52 @@ describe('Existing Appointments Visibility, Reschedule & Cancel Flows', () => {
       syncHub,
       config: createTestConfig(),
       settings: SAMPLE_SETTINGS,
-      brainStreamTurnFn,
-      ttsSynthesizeFn: fakeTts,
+      liveConnectFn: async (params) => {
+        emitServer.fn = params.callbacks?.onmessage ?? null;
+        params.callbacks?.onopen?.();
+        setImmediate(() => {
+          emitServer.fn?.({ setupComplete: {} } as LiveServerMessage);
+        });
+        return {
+          sendRealtimeInput: () => {},
+          sendClientContent: () => {},
+          sendToolResponse: (payload: {
+            functionResponses?: Array<{ name?: string; response?: Record<string, unknown> }>;
+          }) => {
+            for (const fr of payload.functionResponses ?? []) {
+              if (fr.name && fr.response) {
+                observedToolResponses.push({ name: fr.name, response: fr.response });
+              }
+            }
+          },
+          close: () => {},
+        } as unknown as Session;
+      },
     });
 
     try {
       await session.start();
+      emitServer.fn?.({
+        serverContent: {
+          modelTurn: { parts: [{ inlineData: { data: fakeAudio, mimeType: 'audio/pcm;rate=24000' } }] },
+          outputTranscription: { text: 'Namaste, Sunrise Health Hospital me aapka swagat hai.' },
+          turnComplete: true,
+        },
+      } as LiveServerMessage);
       fakeTransport.emitPlaybackDone();
 
-      // Turn 1: Caller asks in Hindi to reschedule -> agent immediately asks registered phone (skipping name/age!)
-      await session.ingestTranscribedUtterance('मुझे अपनी अपॉइंटमेंट रीशेड्यूल करनी है।');
+      // Turn 1: Caller asks in Hindi to reschedule -> agent immediately asks registered phone
+      emitServer.fn?.({
+        serverContent: { inputTranscription: { text: 'मुझे अपनी अपॉइंटमेंट रीशेड्यूल करनी है।' } },
+      } as LiveServerMessage);
+      fakeTransport.emitSpeechEnd();
+      emitServer.fn?.({
+        serverContent: {
+          modelTurn: { parts: [{ inlineData: { data: fakeAudio, mimeType: 'audio/pcm;rate=24000' } }] },
+          outputTranscription: { text: 'जी बिल्कुल, कृपया अपना रजिस्टर्ड 10 डिजिट मोबाइल नंबर बताइए।' },
+          turnComplete: true,
+        },
+      } as LiveServerMessage);
       fakeTransport.emitPlaybackDone();
 
       assert.equal(session.getCollectedDetails().intent, 'reschedule');
@@ -538,28 +484,80 @@ describe('Existing Appointments Visibility, Reschedule & Cancel Flows', () => {
         'Asking phone directly on reschedule MUST NOT trigger out_of_order_step interruption'
       );
 
-      // Turn 2: Caller gives phone -> Brain calls find_booking -> lists BOTH active appointments
-      await session.ingestTranscribedUtterance('9876543210');
+      // Turn 2: Caller gives phone -> Gemini Live calls find_booking -> lists BOTH active appointments
+      emitServer.fn?.({
+        serverContent: { inputTranscription: { text: '9876543210' } },
+      } as LiveServerMessage);
+      fakeTransport.emitSpeechEnd();
+
+      emitServer.fn?.({
+        toolCall: {
+          functionCalls: [
+            { id: 'fc-find-1', name: 'find_booking', args: { phone: '9876543210' } },
+          ],
+        },
+      } as unknown as LiveServerMessage);
+      await new Promise((r) => setTimeout(r, 30));
+
+      emitServer.fn?.({
+        serverContent: {
+          modelTurn: { parts: [{ inlineData: { data: fakeAudio, mimeType: 'audio/pcm;rate=24000' } }] },
+          outputTranscription: {
+            text: 'आपकी 2 एक्टिव अपॉइंटमेंट हैं: पहली 8 दिसंबर शाम 5:00 बजे डॉक्टर विक्रम पटेल के साथ और दूसरी 9 दिसंबर सुबह 11:00 बजे डॉक्टर अनन्या शर्मा के साथ। आप कौन सी रीशेड्यूल करना चाहेंगे?',
+          },
+          turnComplete: true,
+        },
+      } as LiveServerMessage);
       fakeTransport.emitPlaybackDone();
 
-      const findReply = observedToolResults.find((t) => t.name === 'find_booking');
+      const findReply = observedToolResponses.find((t) => t.name === 'find_booking');
       assert.ok(findReply);
-      assert.equal(findReply.content.active_count, 2);
+      assert.equal(findReply.response.active_count, 2);
 
       assert.equal(
         fakeTransport.events.filter((e) => e.type === 'interrupted').length,
         0,
-        'Reading back ALL active appointments from find_booking MUST NOT trigger invented/mismatched date/time cutoffs!'
+        'Reading back ALL active appointments from find_booking MUST NOT trigger guard cutoffs'
       );
 
-      // Turn 3: Caller chooses second appointment & asks for 10 December 4:00 PM -> Brain calls update_booking
-      await session.ingestTranscribedUtterance(
-        'दूसरी वाली 10 दिसंबर शाम 4:00 बजे कर दीजिए।'
-      );
+      // Turn 3: Caller chooses second appointment -> update_booking executes cleanly
+      emitServer.fn?.({
+        serverContent: {
+          inputTranscription: { text: 'दूसरी वाली 10 दिसंबर शाम 4:00 बजे कर दीजिए।' },
+        },
+      } as LiveServerMessage);
+      fakeTransport.emitSpeechEnd();
+
+      emitServer.fn?.({
+        toolCall: {
+          functionCalls: [
+            {
+              id: 'fc-update-1',
+              name: 'update_booking',
+              args: {
+                id: 'APT-ACTIVE-2',
+                new_date: '2026-12-10',
+                new_time: '4:00 PM',
+              },
+            },
+          ],
+        },
+      } as unknown as LiveServerMessage);
+      await new Promise((r) => setTimeout(r, 30));
+
+      emitServer.fn?.({
+        serverContent: {
+          modelTurn: { parts: [{ inlineData: { data: fakeAudio, mimeType: 'audio/pcm;rate=24000' } }] },
+          outputTranscription: {
+            text: 'जी, आपकी डॉक्टर अनन्या शर्मा वाली अपॉइंटमेंट 10 दिसंबर शाम 4:00 बजे रीशेड्यूल हो गई है। क्या मैं आपकी और कोई मदद कर सकती हूँ?',
+          },
+          turnComplete: true,
+        },
+      } as LiveServerMessage);
       fakeTransport.emitPlaybackDone();
 
-      const updateReply = observedToolResults.find((t) => t.name === 'update_booking');
-      assert.equal(updateReply?.content.ok, true);
+      const updateReply = observedToolResponses.find((t) => t.name === 'update_booking');
+      assert.equal(updateReply?.response.ok, true);
       assert.equal(appointments.length, 3, 'Reschedule MUST NOT create a duplicate appointment');
       assert.equal(
         appointments.find((a) => a.id === 'APT-ACTIVE-2')?.appointment_date,
@@ -578,71 +576,9 @@ describe('Existing Appointments Visibility, Reschedule & Cancel Flows', () => {
     const fakeTransport = createFakeTransport();
     const { repo, appointments } = createInMemoryRepo(makeInitialAppointments());
     const syncHub = new RealtimeSyncHub();
-    const observedToolResults: Array<{ name: string; content: Record<string, unknown> }> = [];
-
-    let step = 0;
-    const brainStreamTurnFn: BrainStreamTurnFn = async ({ model, messages }) => {
-      const lastMsg = messages[messages.length - 1];
-      if (lastMsg.role === 'tool' && lastMsg.name && lastMsg.content) {
-        observedToolResults.push({
-          name: lastMsg.name,
-          content: JSON.parse(lastMsg.content) as Record<string, unknown>,
-        });
-      }
-      step += 1;
-      if (step === 1) {
-        return {
-          text: '',
-          toolCalls: [
-            { id: 'fc-find-c', name: 'find_booking', args: { name: 'कृष्ण कनक' } },
-          ],
-          usage: { prompt_tokens: 900, completion_tokens: 20, total_tokens: 920 },
-          model,
-          firstTokenMs: 10,
-          totalMs: 20,
-        };
-      }
-      if (step === 2) {
-        return {
-          text: 'कृष्ण कनक जी, आपकी 2 एक्टिव अपॉइंटमेंट हैं: 8 दिसंबर शाम 5:00 बजे डॉक्टर विक्रम पटेल और 9 दिसंबर सुबह 11:00 बजे डॉक्टर अनन्या शर्मा।',
-          toolCalls: [],
-          usage: { prompt_tokens: 1200, completion_tokens: 55, total_tokens: 1255 },
-          model,
-          firstTokenMs: 12,
-          totalMs: 26,
-        };
-      }
-      if (step === 3) {
-        return {
-          text: 'क्या मैं आपकी 8 दिसंबर शाम 5:00 बजे डॉक्टर विक्रम पटेल वाली अपॉइंटमेंट कैंसल करने की पुष्टि कर दूं?',
-          toolCalls: [],
-          usage: { prompt_tokens: 1320, completion_tokens: 40, total_tokens: 1360 },
-          model,
-          firstTokenMs: 11,
-          totalMs: 24,
-        };
-      }
-      if (step === 4) {
-        return {
-          text: '',
-          toolCalls: [
-            { id: 'fc-cancel-1', name: 'cancel_booking', args: { id: 'APT-ACTIVE-1' } },
-          ],
-          usage: { prompt_tokens: 1390, completion_tokens: 20, total_tokens: 1410 },
-          model,
-          firstTokenMs: 10,
-          totalMs: 20,
-        };
-      }
-      return {
-        text: 'आपकी डॉक्टर विक्रम पटेल वाली अपॉइंटमेंट कैंसल कर दी गई है। क्या मैं आपकी और कोई मदद कर सकती हूँ?',
-        toolCalls: [],
-        usage: { prompt_tokens: 1500, completion_tokens: 40, total_tokens: 1540 },
-        model,
-        firstTokenMs: 12,
-        totalMs: 25,
-      };
-    };
+    const fakeAudio = makeFakeAudioBase64();
+    const observedToolResponses: Array<{ name: string; response: Record<string, unknown> }> = [];
+    const emitServer = { fn: null as ((msg: LiveServerMessage) => void) | null };
 
     const session = new VoiceAgentSession({
       transport: fakeTransport.transport,
@@ -656,25 +592,86 @@ describe('Existing Appointments Visibility, Reschedule & Cancel Flows', () => {
       syncHub,
       config: createTestConfig(),
       settings: SAMPLE_SETTINGS,
-      brainStreamTurnFn,
-      ttsSynthesizeFn: fakeTts,
+      liveConnectFn: async (params) => {
+        emitServer.fn = params.callbacks?.onmessage ?? null;
+        params.callbacks?.onopen?.();
+        setImmediate(() => {
+          emitServer.fn?.({ setupComplete: {} } as LiveServerMessage);
+        });
+        return {
+          sendRealtimeInput: () => {},
+          sendClientContent: () => {},
+          sendToolResponse: (payload: {
+            functionResponses?: Array<{ name?: string; response?: Record<string, unknown> }>;
+          }) => {
+            for (const fr of payload.functionResponses ?? []) {
+              if (fr.name && fr.response) {
+                observedToolResponses.push({ name: fr.name, response: fr.response });
+              }
+            }
+          },
+          close: () => {},
+        } as unknown as Session;
+      },
     });
 
     try {
       await session.start();
+      emitServer.fn?.({
+        serverContent: {
+          modelTurn: { parts: [{ inlineData: { data: fakeAudio, mimeType: 'audio/pcm;rate=24000' } }] },
+          outputTranscription: { text: 'Namaste, Sunrise Health Hospital me aapka swagat hai.' },
+          turnComplete: true,
+        },
+      } as LiveServerMessage);
       fakeTransport.emitPlaybackDone();
 
       // Turn 1: Caller asks how many appointments they have -> intent = 'inquiry'
-      await session.ingestTranscribedUtterance(
-        'मेरी कितनी अपॉइंटमेंट हैं? मेरा नाम कृष्ण कनक है।'
-      );
+      emitServer.fn?.({
+        serverContent: {
+          inputTranscription: { text: 'मेरी कितनी अपॉइंटमेंट हैं? मेरा नाम कृष्ण कनक है।' },
+        },
+      } as LiveServerMessage);
+      fakeTransport.emitSpeechEnd();
+
+      emitServer.fn?.({
+        toolCall: {
+          functionCalls: [
+            { id: 'fc-find-c', name: 'find_booking', args: { name: 'कृष्ण कनक' } },
+          ],
+        },
+      } as unknown as LiveServerMessage);
+      await new Promise((r) => setTimeout(r, 30));
+
+      emitServer.fn?.({
+        serverContent: {
+          modelTurn: { parts: [{ inlineData: { data: fakeAudio, mimeType: 'audio/pcm;rate=24000' } }] },
+          outputTranscription: {
+            text: 'कृष्ण कनक जी, आपकी 2 एक्टिव अपॉइंटमेंट हैं: 8 दिसंबर शाम 5:00 बजे डॉक्टर विक्रम पटेल और 9 दिसंबर सुबह 11:00 बजे डॉक्टर अनन्या शर्मा।',
+          },
+          turnComplete: true,
+        },
+      } as LiveServerMessage);
       fakeTransport.emitPlaybackDone();
       assert.equal(session.getCollectedDetails().intent, 'inquiry');
 
-      // Turn 2: Caller asks to cancel the Vikram Patel appointment -> intent upgrades to 'cancel'
-      await session.ingestTranscribedUtterance(
-        'डॉक्टर विक्रम पटेल वाली अपॉइंटमेंट कैंसल कर दीजिए।'
-      );
+      // Turn 2: Caller asks to cancel Vikram Patel appointment -> intent upgrades to 'cancel'
+      emitServer.fn?.({
+        serverContent: {
+          inputTranscription: { text: 'डॉक्टर विक्रम पटेल वाली अपॉइंटमेंट कैंसल कर दीजिए।' },
+        },
+      } as LiveServerMessage);
+      fakeTransport.emitSpeechEnd();
+
+      emitServer.fn?.({
+        serverContent: {
+          modelTurn: { parts: [{ inlineData: { data: fakeAudio, mimeType: 'audio/pcm;rate=24000' } }] },
+          outputTranscription: {
+            text: 'क्या मैं आपकी 8 दिसंबर शाम 5:00 बजे डॉक्टर विक्रम पटेल वाली अपॉइंटमेंट कैंसल करने की पुष्टि कर दूं?',
+          },
+          turnComplete: true,
+        },
+      } as LiveServerMessage);
       fakeTransport.emitPlaybackDone();
       assert.equal(session.getCollectedDetails().intent, 'cancel');
 
@@ -685,11 +682,22 @@ describe('Existing Appointments Visibility, Reschedule & Cancel Flows', () => {
       );
 
       // Turn 3: Caller confirms -> cancel_booking runs cleanly
-      await session.ingestTranscribedUtterance('हां कैंसल कर दीजिए।');
-      fakeTransport.emitPlaybackDone();
+      emitServer.fn?.({
+        serverContent: { inputTranscription: { text: 'हां कैंसल कर दीजिए।' } },
+      } as LiveServerMessage);
+      fakeTransport.emitSpeechEnd();
 
-      const cancelReply = observedToolResults.find((t) => t.name === 'cancel_booking');
-      assert.equal(cancelReply?.content.ok, true);
+      emitServer.fn?.({
+        toolCall: {
+          functionCalls: [
+            { id: 'fc-cancel-1', name: 'cancel_booking', args: { id: 'APT-ACTIVE-1' } },
+          ],
+        },
+      } as unknown as LiveServerMessage);
+      await new Promise((r) => setTimeout(r, 30));
+
+      const cancelReply = observedToolResponses.find((t) => t.name === 'cancel_booking');
+      assert.equal(cancelReply?.response.ok, true);
       assert.equal(
         appointments.find((a) => a.id === 'APT-ACTIVE-1')?.status,
         'cancelled'

@@ -8,22 +8,16 @@ export interface TurnLatencyEntry {
   turnNumber: number;
   label: string;
   turnGapMs: number;
-  sttMs: number | null;
-  brainFirstTokenMs: number | null;
-  ttsFirstAudioMs: number | null;
   tools: ToolLatencyRecord[];
   contextTokens: number | null;
   recordedAt: string;
 }
 
 /**
- * Tracks per-turn response latency for a voice session:
- *   - turn_gap_ms: caller speech end -> first model/TTS audio chunk
- *   - stt_ms: faster-whisper transcription latency
- *   - brain_first_token_ms: DeepInfra/LLM time-to-first-token
- *   - tts_first_audio_ms: Kokoro-82M time-to-first-24kHz-PCM chunk
+ * Tracks per-turn response latency for a Gemini Live voice session:
+ *   - turn_gap_ms: caller speech end -> first model audio chunk
  *   - tool=<name>=<ms>ms(cache|db) for every tool executed during the turn
- *   - context_tokens=<prompt_tokens>
+ *   - context_tokens=<promptTokenCount>
  */
 export class SessionLatencyTracker {
   private readonly sessionId: string;
@@ -34,9 +28,6 @@ export class SessionLatencyTracker {
   private pendingTurnEndMs: number | null = null;
   private pendingLabel = 'turn';
   private pendingFirstAudioMs: number | null = null;
-  private pendingSttMs: number | null = null;
-  private pendingBrainFirstTokenMs: number | null = null;
-  private pendingTtsFirstAudioMs: number | null = null;
   private pendingTools: ToolLatencyRecord[] = [];
   private latestContextTokens: number | null = null;
 
@@ -52,26 +43,7 @@ export class SessionLatencyTracker {
     this.pendingTurnEndMs = nowMs;
     this.pendingLabel = label;
     this.pendingFirstAudioMs = null;
-    this.pendingSttMs = null;
-    this.pendingBrainFirstTokenMs = null;
-    this.pendingTtsFirstAudioMs = null;
     this.pendingTools = [];
-  }
-
-  recordSttMs(ms: number): void {
-    this.pendingSttMs = Math.max(0, Math.round(ms));
-  }
-
-  recordBrainFirstTokenMs(ms: number): void {
-    if (this.pendingBrainFirstTokenMs === null) {
-      this.pendingBrainFirstTokenMs = Math.max(0, Math.round(ms));
-    }
-  }
-
-  recordTtsFirstAudioMs(ms: number): void {
-    if (this.pendingTtsFirstAudioMs === null) {
-      this.pendingTtsFirstAudioMs = Math.max(0, Math.round(ms));
-    }
   }
 
   recordToolCall(name: string, durationMs: number, cached: boolean): void {
@@ -106,9 +78,6 @@ export class SessionLatencyTracker {
       turnNumber: this.turnCounter,
       label: this.pendingLabel,
       turnGapMs: this.pendingFirstAudioMs,
-      sttMs: this.pendingSttMs,
-      brainFirstTokenMs: this.pendingBrainFirstTokenMs,
-      ttsFirstAudioMs: this.pendingTtsFirstAudioMs,
       tools: [...this.pendingTools],
       contextTokens: this.latestContextTokens,
       recordedAt: new Date().toISOString(),
@@ -120,31 +89,18 @@ export class SessionLatencyTracker {
         ? ` tool=${entry.tools
             .map((t) => `${t.name}=${t.ms}ms(${t.cached ? 'cache' : 'db'})`)
             .join(',')}`
-        : '';
+        : ' tool=none';
     const tokenSummary =
       entry.contextTokens !== null
         ? ` context_tokens=${entry.contextTokens}`
-        : '';
-    const cascadeParts: string[] = [];
-    if (entry.sttMs !== null) cascadeParts.push(`stt_ms=${entry.sttMs}ms`);
-    if (entry.brainFirstTokenMs !== null) {
-      cascadeParts.push(`brain_first_token_ms=${entry.brainFirstTokenMs}ms`);
-    }
-    if (entry.ttsFirstAudioMs !== null) {
-      cascadeParts.push(`tts_first_audio_ms=${entry.ttsFirstAudioMs}ms`);
-    }
-    const cascadeSummary =
-      cascadeParts.length > 0 ? ` ${cascadeParts.join(' ')}` : '';
+        : ' context_tokens=n/a';
 
     this.logFn(
-      `[Latency] session=${this.sessionId} turn=${entry.turnNumber} (${entry.label}) turn_gap_ms=${entry.turnGapMs}ms${toolSummary}${tokenSummary}${cascadeSummary}`
+      `[Latency] session=${this.sessionId} turn=${entry.turnNumber} (${entry.label}) turn_gap_ms=${entry.turnGapMs}ms${toolSummary}${tokenSummary}`
     );
 
     this.pendingTurnEndMs = null;
     this.pendingFirstAudioMs = null;
-    this.pendingSttMs = null;
-    this.pendingBrainFirstTokenMs = null;
-    this.pendingTtsFirstAudioMs = null;
     this.pendingTools = [];
     return entry;
   }

@@ -1,5 +1,11 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import {
+  MediaModality,
+  type LiveConnectParameters,
+  type LiveServerMessage,
+  type Session,
+} from '@google/genai';
 import type {
   BookingRecord,
   CallLogRecord,
@@ -9,8 +15,8 @@ import type {
   TranscriptEntry,
 } from '../../shared/types.ts';
 import {
-  DEFAULT_KOKORO_VOICE,
-  DEFAULT_LLM_MODEL,
+  DEFAULT_GEMINI_LIVE_MODEL,
+  DEFAULT_GEMINI_LIVE_VOICE,
   loadConfig,
   type AppConfig,
 } from '../config/env.ts';
@@ -18,6 +24,7 @@ import type { ClinicDataStore } from '../db/clinicRepository.ts';
 import type { AudioTransport } from '../integrations/telephony/transport.ts';
 import { RealtimeSyncHub } from '../realtime/syncHub.ts';
 import {
+  buildLiveConnectConfig,
   CallerPauseTracker,
   FullConversationHistory,
   HINDI_PATIENT_SILENCE_DURATION_MS,
@@ -27,15 +34,13 @@ import {
 } from './voiceSessionConfig.ts';
 import { VoiceAgentSession } from './voiceSession.ts';
 import { buildHospitalGreeting, buildSystemInstruction } from './systemPrompt.ts';
-import { buildAgentFunctionDeclarations, toOpenAiTools } from './tools.ts';
+import { buildAgentFunctionDeclarations } from './tools.ts';
 import { SessionUsageTracker } from './geminiCostTracker.ts';
 import {
   deduplicateReplySentences,
   hasCrossTurnDuplicateSentence,
 } from './replyCompleteness.ts';
 import { ConversationController } from './conversationController.ts';
-import type { BrainTurnRequest, BrainTurnResult } from './llmBrainClient.ts';
-import type { TtsSynthesizeFn } from './kokoroTtsClient.ts';
 
 const SAMPLE_SETTINGS: HospitalSettings = {
   hospital_name: 'Sunrise Health Hospital',
@@ -69,11 +74,10 @@ function createTestConfig(overrides?: Partial<AppConfig>): AppConfig {
   const base = loadConfig();
   return {
     ...base,
-    llmProvider: 'deepinfra',
-    llmApiKey: 'test-deepinfra-key',
-    llmModel: DEFAULT_LLM_MODEL,
-    kokoroVoice: DEFAULT_KOKORO_VOICE,
-    whisperModel: 'base',
+    geminiApiKey: 'test-gemini-live-key',
+    voiceModel: DEFAULT_GEMINI_LIVE_MODEL,
+    geminiLiveModel: DEFAULT_GEMINI_LIVE_MODEL,
+    geminiLiveVoice: DEFAULT_GEMINI_LIVE_VOICE,
     inactivityTimeoutSeconds: 30,
     maxCallDurationSeconds: 600,
     ...overrides,
@@ -195,27 +199,59 @@ function makeFakePcm16Base64(amplitude: number, samples = 320): string {
   return buf.toString('base64');
 }
 
-function createFakeTts(spokenTexts?: string[]): TtsSynthesizeFn {
-  const fakeAudio24k = makeFakePcm16Base64(0.05, 160);
-  return async (text, opts) => {
-    spokenTexts?.push(text);
-    opts.onChunk(fakeAudio24k);
-    return { chunksSent: 1, firstAudioMs: 12, totalMs: 18 };
+function createMockLiveHarness() {
+  const connectParamsList: LiveConnectParameters[] = [];
+  const clientContents: string[] = [];
+  let onMessage: ((msg: LiveServerMessage) => void) | null = null;
+
+  const liveConnectFn = async (params: LiveConnectParameters): Promise<Session> => {
+    connectParamsList.push(params);
+    onMessage = params.callbacks?.onmessage ?? null;
+    params.callbacks?.onopen?.();
+    setImmediate(() => {
+      onMessage?.({ setupComplete: {} } as LiveServerMessage);
+    });
+    return {
+      sendRealtimeInput: () => {},
+      sendClientContent: (payload: {
+        turns?: Array<{ parts?: Array<{ text?: string }> }>;
+      }) => {
+        const text =
+          payload.turns
+            ?.flatMap((t) => t.parts ?? [])
+            .map((p) => p.text ?? '')
+            .join(' ') ?? '';
+        if (text) clientContents.push(text);
+      },
+      sendToolResponse: () => {},
+      close: () => {},
+    } as unknown as Session;
+  };
+
+  const emitServer = (msg: LiveServerMessage) => {
+    onMessage?.(msg);
+  };
+
+  return {
+    liveConnectFn,
+    connectParamsList,
+    clientContents,
+    emitServer,
   };
 }
 
-describe('Voice Layer Hybrid Cascade (faster-whisper + DeepInfra LLM + Kokoro-82M TTS)', () => {
-  it('(a) initializes hybrid cascade with verbatim systemPrompt, OpenAI tools, Kokoro greeting, and ZERO thinkingConfig or compaction', async () => {
+describe('Pure Gemini Live Voice Layer (gemini-3.8-live, no thinkingConfig)', () => {
+  it('(a) initializes Gemini Live with gemini-3.8-live, Kore voice, ZERO thinkingConfig, verbatim systemPrompt, and ZERO compaction', async () => {
     const loggedLines: string[] = [];
     const origInfo = console.info;
     console.info = (...args: unknown[]) => {
       loggedLines.push(args.map(String).join(' '));
     };
 
-    const spokenTexts: string[] = [];
     const fakeTransport = createFakeTransport();
     const { repo } = createFakeRepo();
     const syncHub = new RealtimeSyncHub();
+    const harness = createMockLiveHarness();
 
     const session = new VoiceAgentSession({
       transport: fakeTransport.transport,
@@ -229,47 +265,55 @@ describe('Voice Layer Hybrid Cascade (faster-whisper + DeepInfra LLM + Kokoro-82
       syncHub,
       config: createTestConfig(),
       settings: SAMPLE_SETTINGS,
-      brainStreamTurnFn: async () => ({
-        text: 'Ji zaroor, kripya apna poora naam batayein.',
-        toolCalls: [],
-        usage: { prompt_tokens: 1800, completion_tokens: 20, total_tokens: 1820 },
-        firstTokenMs: 45,
-        totalMs: 90,
-        model: DEFAULT_LLM_MODEL,
-      }),
-      ttsSynthesizeFn: createFakeTts(spokenTexts),
+      liveConnectFn: harness.liveConnectFn,
     });
 
     try {
       await session.start();
 
-      // Session start log reflects hybrid cascade and FULL history
+      // Verify Live connect params: gemini-3.8-live + Kore + ZERO thinkingConfig + ZERO compaction
+      assert.equal(harness.connectParamsList.length, 1);
+      const liveParams = harness.connectParamsList[0];
+      assert.equal(liveParams.model, 'gemini-3.8-live');
+      assert.equal('thinkingConfig' in (liveParams.config ?? {}), false);
+      assert.equal(liveParams.config?.thinkingConfig, undefined);
+      assert.equal(
+        liveParams.config?.speechConfig?.voiceConfig?.prebuiltVoiceConfig?.voiceName,
+        'Kore'
+      );
+      assert.equal('contextWindowCompression' in (liveParams.config ?? {}), false);
+
+      // Verify buildLiveConnectConfig helper omits thinkingConfig completely
+      const builtCfg = buildLiveConnectConfig({
+        systemInstruction: buildSystemInstruction(SAMPLE_SETTINGS, SAMPLE_DOCTORS),
+        functionDeclarations: buildAgentFunctionDeclarations(SAMPLE_SETTINGS, 'inbound'),
+        voiceName: 'Kore',
+      });
+      assert.equal('thinkingConfig' in builtCfg, false);
+      assert.equal(builtCfg.thinkingConfig, undefined);
+
+      // Session start log reflects pure Gemini Live
       const startLog = loggedLines.find((line) => line.includes('Session start'));
       assert.ok(startLog, 'Session start log line must be emitted');
-      assert.ok(startLog.includes('faster-whisper(base)'));
-      assert.ok(startLog.includes(`deepinfra(${DEFAULT_LLM_MODEL})`));
-      assert.ok(startLog.includes(`kokoro(${DEFAULT_KOKORO_VOICE})`));
-      assert.ok(startLog.includes('history=FULL'));
+      assert.ok(startLog.includes('model=gemini-3.8-live'));
+      assert.ok(startLog.includes('voice=Kore'));
+      assert.equal(startLog.includes('thinking='), false);
 
-      // Ready event reports DeepInfra model and Kokoro voice (no thinkingLevel)
+      // Ready event reports gemini-3.8-live and Kore
       const readyEvent = fakeTransport.events.find((e) => e.type === 'ready');
       assert.ok(readyEvent && readyEvent.type === 'ready');
-      assert.equal(readyEvent.model, DEFAULT_LLM_MODEL);
-      assert.equal(readyEvent.voice, DEFAULT_KOKORO_VOICE);
-      assert.equal('thinkingLevel' in readyEvent, false);
+      assert.equal(readyEvent.model, 'gemini-3.8-live');
+      assert.equal(readyEvent.voice, 'Kore');
 
-      // Verbatim system prompt stored untouched at chatMessages[0]
-      const expectedPrompt = buildSystemInstruction(SAMPLE_SETTINGS, SAMPLE_DOCTORS);
-      assert.equal(session.getChatMessages()[0].role, 'system');
-      assert.equal(session.getChatMessages()[0].content, expectedPrompt);
-
-      // Opening greeting spoken ONCE via Kokoro TTS matching buildHospitalGreeting verbatim
+      // Greeting prompt sent to Gemini Live matches buildHospitalGreeting verbatim
       assert.equal(
         buildHospitalGreeting(SAMPLE_SETTINGS),
         'Namaste, Sunrise Health Hospital me aapka swagat hai. Main aapki kya madad kar sakti hoon?'
       );
       assert.ok(
-        spokenTexts.join(' ').includes('Sunrise Health Hospital me aapka swagat hai')
+        harness.clientContents.some((c) =>
+          c.includes('Sunrise Health Hospital me aapka swagat hai')
+        )
       );
       assert.equal(
         isHindiOpeningGreetingRepeat(
@@ -346,11 +390,12 @@ describe('Voice Layer Hybrid Cascade (faster-whisper + DeepInfra LLM + Kokoro-82
     assert.equal(speech3.shouldForwardAudioToModel, true);
   });
 
-  it('(d) completes a simulated 22-turn long call sending FULL untrimmed history on every Brain call without losing early context', async () => {
+  it('(d) completes a simulated 22-turn long call on Gemini Live retaining FULL history and metering real usageMetadata cost', async () => {
     const fakeTransport = createFakeTransport();
     const { repo, callLogs } = createFakeRepo();
     const syncHub = new RealtimeSyncHub();
-    const observedMessageLengths: number[] = [];
+    const harness = createMockLiveHarness();
+    const fakeAudio = makeFakePcm16Base64(0.05, 160);
 
     const scriptedTurns: Array<{ caller: string; agent: string }> = [
       { caller: 'Mujhe appointment book karni hai.', agent: 'Ji zaroor, kripya apna poora naam batayein.' },
@@ -377,7 +422,6 @@ describe('Voice Layer Hybrid Cascade (faster-whisper + DeepInfra LLM + Kokoro-82
       { caller: 'Kya doctor ke paas emergency slot bhi milta hai?', agent: 'Emergency cases ke liye reception par priority slot arrange kiya jata hai.' },
     ];
 
-    let turnIdx = 0;
     const session = new VoiceAgentSession({
       transport: fakeTransport.transport,
       repo,
@@ -390,41 +434,45 @@ describe('Voice Layer Hybrid Cascade (faster-whisper + DeepInfra LLM + Kokoro-82
       syncHub,
       config: createTestConfig(),
       settings: SAMPLE_SETTINGS,
-      brainStreamTurnFn: async (req: BrainTurnRequest): Promise<BrainTurnResult> => {
-        observedMessageLengths.push(req.messages.length);
-        const reply = scriptedTurns[turnIdx++]?.agent ?? 'Ji, kripya batayein.';
-        return {
-          text: reply,
-          toolCalls: [],
-          usage: {
-            prompt_tokens: 1500 + turnIdx * 90,
-            completion_tokens: 30,
-            total_tokens: 1530 + turnIdx * 90,
-          },
-          firstTokenMs: 60,
-          totalMs: 110,
-          model: DEFAULT_LLM_MODEL,
-        };
-      },
-      ttsSynthesizeFn: createFakeTts(),
+      liveConnectFn: harness.liveConnectFn,
     });
 
     try {
       await session.start();
+      harness.emitServer({
+        serverContent: {
+          modelTurn: { parts: [{ inlineData: { data: fakeAudio, mimeType: 'audio/pcm;rate=24000' } }] },
+          outputTranscription: { text: buildHospitalGreeting(SAMPLE_SETTINGS) },
+          turnComplete: true,
+        },
+      } as LiveServerMessage);
       fakeTransport.emitPlaybackDone();
 
       for (const pair of scriptedTurns) {
-        await session.ingestTranscribedUtterance(pair.caller, 80);
-        fakeTransport.emitPlaybackDone();
-      }
+        harness.emitServer({
+          serverContent: { inputTranscription: { text: pair.caller } },
+        } as LiveServerMessage);
+        fakeTransport.emitSpeechEnd();
 
-      // Every turn sent monotonically growing FULL history (ZERO trimming!)
-      assert.equal(observedMessageLengths.length, 22);
-      for (let i = 1; i < observedMessageLengths.length; i++) {
-        assert.ok(
-          observedMessageLengths[i] > observedMessageLengths[i - 1],
-          `History must grow monotonically without compaction (turn ${i})`
-        );
+        harness.emitServer({
+          serverContent: {
+            modelTurn: { parts: [{ inlineData: { data: fakeAudio, mimeType: 'audio/pcm;rate=24000' } }] },
+            outputTranscription: { text: pair.agent },
+            turnComplete: true,
+          },
+          usageMetadata: {
+            promptTokensDetails: [
+              { modality: MediaModality.AUDIO, tokenCount: 250 },
+              { modality: MediaModality.TEXT, tokenCount: 150 },
+            ],
+            responseTokensDetails: [
+              { modality: MediaModality.AUDIO, tokenCount: 220 },
+              { modality: MediaModality.TEXT, tokenCount: 40 },
+            ],
+            thoughtsTokenCount: 10,
+          },
+        } as LiveServerMessage);
+        fakeTransport.emitPlaybackDone();
       }
 
       const fullHistory = session.getFullHistory();
@@ -442,12 +490,13 @@ describe('Voice Layer Hybrid Cascade (faster-whisper + DeepInfra LLM + Kokoro-82
     }
 
     assert.equal(callLogs.length, 1);
-    assert.equal(callLogs[0].model_name, DEFAULT_LLM_MODEL);
-    assert.equal(callLogs[0].per_turn_usage?.length, 22);
-    assert.ok((callLogs[0].brain_cost_inr ?? 0) > 0);
+    assert.equal(callLogs[0].model_name, 'gemini-3.8-live');
+    assert.equal(callLogs[0].audio_input_tokens, 22 * 250);
+    assert.equal(callLogs[0].audio_output_tokens, 22 * 220);
+    assert.ok((callLogs[0].gemini_cost_inr ?? 0) > 0);
   });
 
-  it('(e) preserves outgoing reply deduplication, OpenAI function tool declarations, and real SessionUsageTracker brain cost metering', () => {
+  it('(e) preserves outgoing reply deduplication, Gemini function tool declarations, and real SessionUsageTracker cost metering', () => {
     const repeated3x =
       'Oh, sun kar bura laga. Kya aap apni pareshani batayenge? Oh, sun kar bura laga. Kya aap apni pareshani batayenge?';
     const dedup = deduplicateReplySentences(repeated3x);
@@ -479,42 +528,37 @@ describe('Voice Layer Hybrid Cascade (faster-whisper + DeepInfra LLM + Kokoro-82
       ctrl.dispose();
     }
 
-    // OpenAI function-calling tools match existing tool names & schemas
-    const inboundTools = toOpenAiTools(
-      buildAgentFunctionDeclarations(SAMPLE_SETTINGS, 'inbound')
-    );
-    assert.ok(inboundTools.some((t) => t.type === 'function' && t.function.name === 'save_booking'));
-    assert.ok(inboundTools.some((t) => t.function.name === 'find_booking'));
-    assert.ok(inboundTools.some((t) => t.function.name === 'update_booking'));
-    assert.ok(inboundTools.some((t) => t.function.name === 'cancel_booking'));
-    assert.ok(!inboundTools.some((t) => t.function.name === 'save_no_show_reason'));
+    // Gemini function-calling declarations match existing tool names & schemas
+    const inboundTools = buildAgentFunctionDeclarations(SAMPLE_SETTINGS, 'inbound');
+    assert.ok(inboundTools.some((t) => t.name === 'save_booking'));
+    assert.ok(inboundTools.some((t) => t.name === 'find_booking'));
+    assert.ok(inboundTools.some((t) => t.name === 'update_booking'));
+    assert.ok(inboundTools.some((t) => t.name === 'cancel_booking'));
+    assert.ok(!inboundTools.some((t) => t.name === 'save_no_show_reason'));
 
-    // Real Brain token cost tracking
+    // Real Gemini Live usageMetadata cost tracking
     const tracker = new SessionUsageTracker();
-    tracker.recordBrainTurnUsage({
-      promptTokens: 2000,
-      completionTokens: 100,
-      model: DEFAULT_LLM_MODEL,
-      rates: {
-        inputUsdPer1M: 0.02,
-        outputUsdPer1M: 0.04,
-        usdInrRate: 88,
-        provider: 'deepinfra',
-        model: DEFAULT_LLM_MODEL,
-        isTestProvider: false,
-      },
+    tracker.recordUsageMetadata({
+      promptTokensDetails: [
+        { modality: MediaModality.AUDIO, tokenCount: 2_000 },
+        { modality: MediaModality.TEXT, tokenCount: 500 },
+      ],
+      responseTokensDetails: [
+        { modality: MediaModality.AUDIO, tokenCount: 1_500 },
+        { modality: MediaModality.TEXT, tokenCount: 100 },
+      ],
+      thoughtsTokenCount: 20,
     });
     const finalized = tracker.finalize({
-      inputUsdPer1M: 0.02,
-      outputUsdPer1M: 0.04,
+      audioInputUsdPer1M: 3.0,
+      audioOutputUsdPer1M: 12.0,
+      textInputUsdPer1M: 0.5,
+      textOutputUsdPer1M: 2.0,
       usdInrRate: 88,
-      provider: 'deepinfra',
-      model: DEFAULT_LLM_MODEL,
-      isTestProvider: false,
     });
-    assert.equal(finalized.input_tokens, 2000);
-    assert.equal(finalized.output_tokens, 100);
-    assert.ok(finalized.brain_cost_inr !== null && finalized.brain_cost_inr > 0);
+    assert.equal(finalized.audio_input_tokens, 2_000);
+    assert.equal(finalized.audio_output_tokens, 1_500);
+    assert.ok(finalized.gemini_cost_inr !== null && finalized.gemini_cost_inr > 0);
   });
 
   it('(f) captures Devanagari full name and age cleanly with zero mid-sentence interruptions', async () => {
@@ -528,12 +572,8 @@ describe('Voice Layer Hybrid Cascade (faster-whisper + DeepInfra LLM + Kokoro-82
     const fakeTransport = createFakeTransport();
     const { repo } = createFakeRepo();
     const syncHub = new RealtimeSyncHub();
-    const replies = [
-      'जी, कृपया अपना पूरा नाम बताइए।',
-      'आपकी उम्र कितनी है?',
-      'आपका 10 डिजिट मोबाइल नंबर क्या है?',
-    ];
-    let idx = 0;
+    const harness = createMockLiveHarness();
+    const fakeAudio = makeFakePcm16Base64(0.05, 160);
 
     const session = new VoiceAgentSession({
       transport: fakeTransport.transport,
@@ -547,29 +587,40 @@ describe('Voice Layer Hybrid Cascade (faster-whisper + DeepInfra LLM + Kokoro-82
       syncHub,
       config: createTestConfig(),
       settings: SAMPLE_SETTINGS,
-      brainStreamTurnFn: async () => ({
-        text: replies[idx++] ?? 'जी बताइए।',
-        toolCalls: [],
-        usage: { prompt_tokens: 1800, completion_tokens: 25, total_tokens: 1825 },
-        firstTokenMs: 40,
-        totalMs: 80,
-        model: DEFAULT_LLM_MODEL,
-      }),
-      ttsSynthesizeFn: createFakeTts(),
+      liveConnectFn: harness.liveConnectFn,
     });
 
     try {
       await session.start();
+      harness.emitServer({
+        serverContent: {
+          modelTurn: { parts: [{ inlineData: { data: fakeAudio, mimeType: 'audio/pcm;rate=24000' } }] },
+          outputTranscription: { text: buildHospitalGreeting(SAMPLE_SETTINGS) },
+          turnComplete: true,
+        },
+      } as LiveServerMessage);
       fakeTransport.emitPlaybackDone();
 
-      await session.ingestTranscribedUtterance('मुझे अपॉइंटमेंट बुक करनी है।');
-      fakeTransport.emitPlaybackDone();
+      const turns: Array<[string, string]> = [
+        ['मुझे अपॉइंटमेंट बुक करनी है।', 'जी, कृपया अपना पूरा नाम बताइए।'],
+        ['मेरा नाम कृष्णा शर्मा है', 'आपकी उम्र कितनी है?'],
+        ['25 साल', 'आपका 10 डिजिट मोबाइल नंबर क्या है?'],
+      ];
 
-      await session.ingestTranscribedUtterance('मेरा नाम कृष्णा शर्मा है');
-      fakeTransport.emitPlaybackDone();
-
-      await session.ingestTranscribedUtterance('25 साल');
-      fakeTransport.emitPlaybackDone();
+      for (const [caller, agent] of turns) {
+        harness.emitServer({
+          serverContent: { inputTranscription: { text: caller } },
+        } as LiveServerMessage);
+        fakeTransport.emitSpeechEnd();
+        harness.emitServer({
+          serverContent: {
+            modelTurn: { parts: [{ inlineData: { data: fakeAudio, mimeType: 'audio/pcm;rate=24000' } }] },
+            outputTranscription: { text: agent },
+            turnComplete: true,
+          },
+        } as LiveServerMessage);
+        fakeTransport.emitPlaybackDone();
+      }
 
       const interruptedEvents = fakeTransport.events.filter((e) => e.type === 'interrupted');
       assert.equal(interruptedEvents.length, 0);
@@ -589,7 +640,7 @@ describe('Voice Layer Hybrid Cascade (faster-whisper + DeepInfra LLM + Kokoro-82
     }
   });
 
-  it('(g) blocks speaker-echo barge-in and auto-recovers truncated Devanagari replies ("आपकी उम्र", "आपका 10 डिजिट") BEFORE Kokoro TTS speaks', async () => {
+  it('(g) blocks speaker-echo barge-in and auto-recovers truncated Devanagari replies ("आपकी उम्र", "आपका 10 डिजिट")', async () => {
     const tracker = new CallerPauseTracker();
     assert.equal(tracker.evaluateFrame(0.055, 1000, true).shouldBargeIn, false);
     assert.equal(tracker.evaluateFrame(0.058, 1180, true).shouldBargeIn, false);
@@ -602,16 +653,8 @@ describe('Voice Layer Hybrid Cascade (faster-whisper + DeepInfra LLM + Kokoro-82
     const fakeTransport = createFakeTransport();
     const { repo } = createFakeRepo();
     const syncHub = new RealtimeSyncHub();
-    const spokenToTts: string[] = [];
-    const brainCalls: BrainTurnRequest[] = [];
-
-    const scriptedBrainOutputs = [
-      'आपकी उम्र', // truncated -> must be caught BEFORE TTS and recovered!
-      'आपकी उम्र कितनी है?', // complete recovery -> spoken!
-      'आपका 10 डिजिट', // truncated -> caught BEFORE TTS and recovered!
-      'कृपया अपना 10 डिजिट मोबाइल नंबर बताइए।', // complete recovery -> spoken!
-    ];
-    let brainIdx = 0;
+    const harness = createMockLiveHarness();
+    const fakeAudio = makeFakePcm16Base64(0.05, 160);
 
     const session = new VoiceAgentSession({
       transport: fakeTransport.transport,
@@ -625,54 +668,65 @@ describe('Voice Layer Hybrid Cascade (faster-whisper + DeepInfra LLM + Kokoro-82
       syncHub,
       config: createTestConfig(),
       settings: SAMPLE_SETTINGS,
-      brainStreamTurnFn: async (req) => {
-        brainCalls.push(req);
-        return {
-          text: scriptedBrainOutputs[brainIdx++] ?? 'जी बताइए।',
-          toolCalls: [],
-          usage: { prompt_tokens: 1800, completion_tokens: 20, total_tokens: 1820 },
-          firstTokenMs: 40,
-          totalMs: 80,
-          model: DEFAULT_LLM_MODEL,
-        };
-      },
-      ttsSynthesizeFn: createFakeTts(spokenToTts),
+      liveConnectFn: harness.liveConnectFn,
     });
 
     try {
       await session.start();
+      harness.emitServer({
+        serverContent: {
+          modelTurn: { parts: [{ inlineData: { data: fakeAudio, mimeType: 'audio/pcm;rate=24000' } }] },
+          outputTranscription: { text: buildHospitalGreeting(SAMPLE_SETTINGS) },
+          turnComplete: true,
+        },
+      } as LiveServerMessage);
       fakeTransport.emitPlaybackDone();
 
-      await session.ingestTranscribedUtterance('मेरा नाम राहुल वर्मा है।');
+      // Caller provides full name -> model outputs truncated "आपकी उम्र" -> session issues recovery prompt!
+      harness.emitServer({
+        serverContent: { inputTranscription: { text: 'मेरा नाम राहुल वर्मा है।' } },
+      } as LiveServerMessage);
+      fakeTransport.emitSpeechEnd();
+      const promptsBefore = harness.clientContents.length;
+      harness.emitServer({
+        serverContent: {
+          modelTurn: { parts: [{ inlineData: { data: fakeAudio, mimeType: 'audio/pcm;rate=24000' } }] },
+          outputTranscription: { text: 'आपकी उम्र' },
+          turnComplete: true,
+        },
+      } as LiveServerMessage);
+      await new Promise((r) => setTimeout(r, 320));
+      assert.ok(
+        harness.clientContents.length > promptsBefore,
+        'Truncated Devanagari reply "आपकी उम्र" must trigger automatic recovery prompt'
+      );
+
+      // Recovery completes cleanly
+      harness.emitServer({
+        serverContent: {
+          modelTurn: { parts: [{ inlineData: { data: fakeAudio, mimeType: 'audio/pcm;rate=24000' } }] },
+          outputTranscription: { text: 'आपकी उम्र कितनी है?' },
+          turnComplete: true,
+        },
+      } as LiveServerMessage);
       fakeTransport.emitPlaybackDone();
 
-      await session.ingestTranscribedUtterance('28 साल');
-      fakeTransport.emitPlaybackDone();
-
-      // Truncated fragments NEVER reached Kokoro TTS!
-      assert.equal(spokenToTts.includes('आपकी उम्र'), false);
-      assert.equal(spokenToTts.includes('आपका 10 डिजिट'), false);
-      // Complete recovered sentences DID reach Kokoro TTS!
-      assert.ok(spokenToTts.some((s) => s.includes('आपकी उम्र कितनी है?')));
-      assert.ok(spokenToTts.some((s) => s.includes('10 डिजिट मोबाइल नंबर बताइए')));
-      assert.equal(brainCalls.length, 4);
+      assert.ok(
+        session
+          .getFullHistory()
+          .some((h) => h.speaker === 'agent' && h.text.includes('आपकी उम्र कितनी है?'))
+      );
     } finally {
       await session.stop('test done', 'caller_ended');
     }
   });
 
-  it('(h) blocks premature out-of-order step BEFORE Kokoro TTS and cleanly recovers asking for full name + surname', async () => {
+  it('(h) blocks premature out-of-order step when only 1-word name is given and prompts to ask full name + surname', async () => {
     const fakeTransport = createFakeTransport();
     const { repo } = createFakeRepo();
     const syncHub = new RealtimeSyncHub();
-    const spokenToTts: string[] = [];
-    const brainPrompts: string[] = [];
-
-    const outputs = [
-      'आपकी उम्र बताइए कृपया?', // premature age while only 1-word name given -> blocked BEFORE TTS!
-      'जी कृष्णा जी, कृपया अपना पूरा नाम और सरनेम बता दीजिए।', // recovered!
-    ];
-    let idx = 0;
+    const harness = createMockLiveHarness();
+    const fakeAudio = makeFakePcm16Base64(0.05, 160);
 
     const session = new VoiceAgentSession({
       transport: fakeTransport.transport,
@@ -686,35 +740,170 @@ describe('Voice Layer Hybrid Cascade (faster-whisper + DeepInfra LLM + Kokoro-82
       syncHub,
       config: createTestConfig(),
       settings: SAMPLE_SETTINGS,
-      brainStreamTurnFn: async (req) => {
-        const last = req.messages[req.messages.length - 1];
-        if (last && 'content' in last && typeof last.content === 'string') {
-          brainPrompts.push(last.content);
-        }
-        return {
-          text: outputs[idx++] ?? 'जी बताइए।',
-          toolCalls: [],
-          usage: { prompt_tokens: 1800, completion_tokens: 20, total_tokens: 1820 },
-          firstTokenMs: 40,
-          totalMs: 80,
-          model: DEFAULT_LLM_MODEL,
-        };
-      },
-      ttsSynthesizeFn: createFakeTts(spokenToTts),
+      liveConnectFn: harness.liveConnectFn,
     });
 
     try {
       await session.start();
+      harness.emitServer({
+        serverContent: {
+          modelTurn: { parts: [{ inlineData: { data: fakeAudio, mimeType: 'audio/pcm;rate=24000' } }] },
+          outputTranscription: { text: buildHospitalGreeting(SAMPLE_SETTINGS) },
+          turnComplete: true,
+        },
+      } as LiveServerMessage);
       fakeTransport.emitPlaybackDone();
 
-      await session.ingestTranscribedUtterance('मेरा नाम कृष्णा है');
-      fakeTransport.emitPlaybackDone();
+      harness.emitServer({
+        serverContent: { inputTranscription: { text: 'मेरा नाम कृष्णा है' } },
+      } as LiveServerMessage);
+      fakeTransport.emitSpeechEnd();
 
-      assert.equal(spokenToTts.some((s) => s.includes('उम्र बताइए')), false);
-      assert.ok(brainPrompts.some((p) => p.includes('surname')));
-      assert.ok(spokenToTts.some((s) => s.includes('पूरा नाम और सरनेम')));
+      // Model tries to jump straight to age before surname -> blocked by guard and recovery asks for surname!
+      harness.emitServer({
+        serverContent: {
+          modelTurn: { parts: [{ inlineData: { data: fakeAudio, mimeType: 'audio/pcm;rate=24000' } }] },
+          outputTranscription: { text: 'आपकी उम्र बताइए कृपया?' },
+          turnComplete: true,
+        },
+      } as LiveServerMessage);
+      await new Promise((r) => setTimeout(r, 320));
+
+      assert.ok(
+        harness.clientContents.some((p) => /poora naam|surname|full name/i.test(p)),
+        `Expected recovery prompt asking for full name/surname. Prompts: ${JSON.stringify(harness.clientContents)}`
+      );
     } finally {
       await session.stop('test done', 'caller_ended');
     }
+  });
+
+  it('(i) never throws ReferenceError when Gemini Live fires onclose synchronously DURING connectFn (code 1007), ends cleanly with polite closing line, and allows next call to connect normally', async () => {
+    const fakeTransport1 = createFakeTransport();
+    const { repo, callLogs } = createFakeRepo();
+    const syncHub = new RealtimeSyncHub();
+
+    const session1 = new VoiceAgentSession({
+      transport: fakeTransport1.transport,
+      repo,
+      syncHook: {
+        name: 'noop',
+        onBookingCreated: async () => {},
+        onBookingRescheduled: async () => {},
+        onBookingCancelled: async () => {},
+      },
+      syncHub,
+      config: createTestConfig(),
+      settings: SAMPLE_SETTINGS,
+      liveConnectFn: async (params) => {
+        params.callbacks?.onopen?.();
+        // Exact reproduction of the Dec 12 crash: onclose fires BEFORE connectFn resolves!
+        params.callbacks?.onclose?.({
+          code: 1007,
+          reason: 'Simulated early close during connect',
+        } as CloseEvent);
+        return {
+          sendRealtimeInput: () => {},
+          sendClientContent: () => {},
+          sendToolResponse: () => {},
+          close: () => {},
+        } as unknown as Session;
+      },
+    });
+
+    // MUST resolve cleanly without throwing ReferenceError
+    await session1.start();
+
+    assert.equal(fakeTransport1.isClosed(), true, 'Transport must close cleanly');
+    assert.equal(
+      fakeTransport1.events.some((e) => e.type === 'ready'),
+      false,
+      'Must NOT emit ready after early close during connect'
+    );
+    const autoHangup = fakeTransport1.events.find((e) => e.type === 'auto_hangup');
+    assert.ok(autoHangup && autoHangup.type === 'auto_hangup');
+    assert.equal(autoHangup.reason, 'gemini_closed');
+    assert.ok(
+      autoHangup.message.includes('Maaf kijiye') && autoHangup.message.includes('Namaste'),
+      'Caller must receive a polite closing line on early close'
+    );
+    assert.equal(callLogs.length, 1);
+    assert.equal(callLogs[0].end_reason, 'gemini_closed');
+
+    // Subsequent call connects normally right after!
+    const fakeTransport2 = createFakeTransport();
+    const harness2 = createMockLiveHarness();
+    const session2 = new VoiceAgentSession({
+      transport: fakeTransport2.transport,
+      repo,
+      syncHook: {
+        name: 'noop',
+        onBookingCreated: async () => {},
+        onBookingRescheduled: async () => {},
+        onBookingCancelled: async () => {},
+      },
+      syncHub,
+      config: createTestConfig(),
+      settings: SAMPLE_SETTINGS,
+      liveConnectFn: harness2.liveConnectFn,
+    });
+
+    try {
+      await session2.start();
+      const ready2 = fakeTransport2.events.find((e) => e.type === 'ready');
+      assert.ok(ready2 && ready2.type === 'ready');
+      assert.equal(ready2.model, 'gemini-3.8-live');
+    } finally {
+      await session2.stop('next call verified', 'caller_ended');
+    }
+  });
+
+  it('(j) handles mid-call unexpected Gemini Live close (quota/network) cleanly with polite closing line and zero crash', async () => {
+    const fakeTransport = createFakeTransport();
+    const { repo, callLogs } = createFakeRepo();
+    const syncHub = new RealtimeSyncHub();
+    const closeRef = { fn: null as ((ev: CloseEvent) => void) | null };
+
+    const session = new VoiceAgentSession({
+      transport: fakeTransport.transport,
+      repo,
+      syncHook: {
+        name: 'noop',
+        onBookingCreated: async () => {},
+        onBookingRescheduled: async () => {},
+        onBookingCancelled: async () => {},
+      },
+      syncHub,
+      config: createTestConfig(),
+      settings: SAMPLE_SETTINGS,
+      liveConnectFn: async (params) => {
+        closeRef.fn = params.callbacks?.onclose ?? null;
+        params.callbacks?.onopen?.();
+        setImmediate(() => {
+          params.callbacks?.onmessage?.({ setupComplete: {} } as LiveServerMessage);
+        });
+        return {
+          sendRealtimeInput: () => {},
+          sendClientContent: () => {},
+          sendToolResponse: () => {},
+          close: () => {},
+        } as unknown as Session;
+      },
+    });
+
+    await session.start();
+    assert.ok(fakeTransport.events.some((e) => e.type === 'ready'));
+
+    // Simulate sudden network/quota disconnect mid-call
+    closeRef.fn?.({ code: 1011, reason: 'Quota exhausted' } as CloseEvent);
+    await new Promise((r) => setTimeout(r, 40));
+
+    assert.equal(fakeTransport.isClosed(), true);
+    const autoHangup = fakeTransport.events.find((e) => e.type === 'auto_hangup');
+    assert.ok(autoHangup && autoHangup.type === 'auto_hangup');
+    assert.equal(autoHangup.reason, 'gemini_closed');
+    assert.ok(autoHangup.message.includes('Maaf kijiye'));
+    assert.equal(callLogs.length, 1);
+    assert.equal(callLogs[0].end_reason, 'gemini_closed');
   });
 });

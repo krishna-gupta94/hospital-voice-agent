@@ -137,7 +137,7 @@ const FIELD_DESCRIPTIONS: Record<IntakeFieldKey, string> = {
  *
  * Design principles:
  * - Single Live API session from start to finish with FULL conversation history
- *   (zero compaction, zero history trimming, zero prompt compression, zero thinkingConfig).
+ *   (zero compaction, zero history trimming, zero prompt compression).
  * - Native `sessionResumption` handle tracking so 15+ min calls seamlessly survive
  *   Live API connection lifetime limits without losing context or repeating the greeting.
  * - Patient Hindi VAD (`END_SENSITIVITY_LOW`, 1150ms silence duration) + noise-safe
@@ -371,7 +371,7 @@ export class VoiceAgentSession {
     const hospitalName = getSpokenHospitalName(this.settings);
 
     console.info(
-      `[VoiceSession ${this.sessionId}] Session start | model=${model} | voice=${voice} | hospital="${hospitalName}" | mode=${this.mode} | history=FULL (no compaction) | thinking=NONE | vad=LOW/${HINDI_PATIENT_SILENCE_DURATION_MS}ms | sessionResumption=ON`
+      `[VoiceSession ${this.sessionId}] Session start | model=${model} | voice=${voice} | hospital="${hospitalName}" | mode=${this.mode} | history=FULL (no compaction) | vad=LOW/${HINDI_PATIENT_SILENCE_DURATION_MS}ms | sessionResumption=ON`
     );
 
     this.unsubscribeDoctors = this.syncHub.onDoctorsChanged((docs) => {
@@ -396,11 +396,16 @@ export class VoiceAgentSession {
         `[VoiceSession ${this.sessionId}] Live connect error (${model}):`,
         err
       );
-      this.transport.sendEvent({
-        type: 'error',
-        message: `Could not connect to ${model}: ${msg}`,
-      });
+      this.emitPoliteClosingAndHangup(
+        `Could not connect to ${model}: ${msg}`,
+        'error'
+      );
       await this.stop(`Live connect failed: ${msg}`, 'error');
+      return;
+    }
+
+    // If Gemini Live closed during connect (e.g. 1007, quota, network), stop already ran cleanly.
+    if (this.stopped || !this.liveSession) {
       return;
     }
 
@@ -437,7 +442,6 @@ export class VoiceAgentSession {
           )
         : buildSystemInstruction(this.settings, this.activeDoctors);
 
-    // Standard blocking tool declarations — no nonBlocking flag needed without thinkingConfig
     const functionDeclarations = buildAgentFunctionDeclarations(
       this.settings,
       this.mode
@@ -456,44 +460,120 @@ export class VoiceAgentSession {
 
     const sessionNumber = this.liveSessionCount + 1;
     let setupResolve: (() => void) | null = null;
+    const resolveSetupOnce = () => {
+      if (setupResolve) {
+        const fn = setupResolve;
+        setupResolve = null;
+        fn();
+      }
+    };
     const setupReadyPromise = new Promise<void>((resolve) => {
       setupResolve = resolve;
     });
 
-    const session = await connectFn({
+    // Declare session holder BEFORE calling connectFn so onclose/onmessage/onerror can NEVER
+    // hit a Temporal Dead Zone ReferenceError even if Gemini closes synchronously during connect.
+    let liveSessionRef: Session | null = null;
+    let closedDuringConnect = false;
+    let earlyCloseCode = 0;
+    let earlyCloseReason = '';
+
+    const connectedSession = await connectFn({
       model,
       config: connectConfig,
       callbacks: {
         onopen: () => {
-          console.info(
-            `[VoiceSession ${this.sessionId}] Gemini Live connected (model=${model}, session=#${sessionNumber}${isResume ? ', resumed=true' : ''})`
-          );
+          try {
+            console.info(
+              `[VoiceSession ${this.sessionId}] Gemini Live connected (model=${model}, session=#${sessionNumber}${isResume ? ', resumed=true' : ''})`
+            );
+          } catch (err) {
+            console.error(
+              `[VoiceSession ${this.sessionId}] Error inside onopen callback:`,
+              err
+            );
+          }
         },
         onmessage: (message: LiveServerMessage) => {
-          if (message.setupComplete && setupResolve) {
-            setupResolve();
-            setupResolve = null;
+          try {
+            if (message.setupComplete) {
+              resolveSetupOnce();
+            }
+            this.handleGeminiMessage(message);
+          } catch (err) {
+            console.error(
+              `[VoiceSession ${this.sessionId}] Error inside onmessage callback:`,
+              err
+            );
           }
-          this.handleGeminiMessage(message);
         },
         onerror: (event) => {
-          console.error(
-            `[VoiceSession ${this.sessionId}] Gemini Live error:`,
-            event?.message ?? event
-          );
+          try {
+            console.error(
+              `[VoiceSession ${this.sessionId}] Gemini Live error:`,
+              event?.message ?? event
+            );
+            resolveSetupOnce();
+          } catch (err) {
+            console.error(
+              `[VoiceSession ${this.sessionId}] Error inside onerror callback:`,
+              err
+            );
+          }
         },
         onclose: (event) => {
-          const code = event?.code ?? 0;
-          const reason = event?.reason ?? '';
-          console.info(
-            `[VoiceSession ${this.sessionId}] Gemini Live closed (code=${code}${reason ? `, reason=${reason}` : ''})`
-          );
-          void this.handleLiveSessionClosed(session, code, reason);
+          try {
+            const code = event?.code ?? 0;
+            const reason = event?.reason ?? '';
+            console.info(
+              `[VoiceSession ${this.sessionId}] Gemini Live closed (code=${code}${reason ? `, reason=${reason}` : ''})`
+            );
+            resolveSetupOnce();
+            if (!liveSessionRef) {
+              closedDuringConnect = true;
+              earlyCloseCode = code;
+              earlyCloseReason = reason;
+              return;
+            }
+            void this.handleLiveSessionClosed(liveSessionRef, code, reason).catch(
+              (err) => {
+                console.error(
+                  `[VoiceSession ${this.sessionId}] Safe catch in handleLiveSessionClosed:`,
+                  err
+                );
+              }
+            );
+          } catch (err) {
+            console.error(
+              `[VoiceSession ${this.sessionId}] Error inside onclose callback:`,
+              err
+            );
+          }
         },
       },
     });
 
-    this.liveSession = session;
+    liveSessionRef = connectedSession;
+
+    if (closedDuringConnect) {
+      await this.handleLiveSessionClosed(
+        connectedSession,
+        earlyCloseCode,
+        earlyCloseReason
+      );
+      return;
+    }
+
+    if (this.stopped) {
+      try {
+        connectedSession.close();
+      } catch {
+        // Ignore already closed socket
+      }
+      return;
+    }
+
+    this.liveSession = connectedSession;
     this.liveSessionCount = sessionNumber;
 
     // Wait briefly for setupComplete if emitted asynchronously (max 3s)
@@ -503,46 +583,102 @@ export class VoiceAgentSession {
     ]);
   }
 
+  private buildPoliteTechnicalClosingLine(): string {
+    const callback = (this.settings.human_callback_number || '').trim();
+    if (callback) {
+      return `Maaf kijiye, abhi line mein takneeki samasya aa gayi hai. Kripya ${callback} par call kar lein ya thodi der baad dubara koshish karein. Namaste.`;
+    }
+    return 'Maaf kijiye, abhi line mein takneeki samasya aa gayi hai. Kripya thodi der baad dubara koshish karein. Namaste.';
+  }
+
+  private emitPoliteClosingAndHangup(
+    logReason: string,
+    endReason: 'gemini_closed' | 'error'
+  ): void {
+    if (this.stopped) return;
+    const politeLine = this.buildPoliteTechnicalClosingLine();
+    try {
+      const entry: TranscriptEntry = {
+        id: `agent-close-${crypto.randomBytes(3).toString('hex')}`,
+        speaker: 'agent',
+        text: politeLine,
+        timestamp: new Date().toISOString(),
+      };
+      this.transcript.push(entry);
+      this.fullHistory.record('agent', politeLine, this.controller.getCurrentField());
+      this.transport.sendEvent({ type: 'transcript', entry });
+    } catch {
+      // Best-effort transcript entry
+    }
+    try {
+      this.transport.sendEvent({
+        type: 'auto_hangup',
+        reason: endReason,
+        message: politeLine,
+      });
+    } catch (err) {
+      console.error(
+        `[VoiceSession ${this.sessionId}] Failed sending polite closing event (${logReason}):`,
+        err
+      );
+    }
+  }
+
   private async handleLiveSessionClosed(
-    closedSession: Session,
+    closedSession: Session | null,
     code: number,
     reason: string
   ): Promise<void> {
-    if (this.stopped) return;
-    if (this.liveSession && this.liveSession !== closedSession) {
-      // Stale session closing after a resumption reconnect — ignore safely.
-      return;
-    }
+    try {
+      if (this.stopped) return;
+      if (closedSession && this.liveSession && this.liveSession !== closedSession) {
+        // Stale session closing after a resumption reconnect — ignore safely.
+        return;
+      }
 
-    // If we have a valid sessionResumption handle and the call is still active,
-    // transparently resume with FULL history (zero compaction/summarization).
-    if (
-      this.resumptionHandle &&
-      !this.isResuming &&
-      this.resumptionReconnectCount < MAX_RESUMPTION_RECONNECTS
-    ) {
-      this.isResuming = true;
-      this.resumptionReconnectCount += 1;
-      console.info(
-        `[VoiceSession ${this.sessionId}] Resuming Live session via sessionResumption handle (attempt ${this.resumptionReconnectCount}/${MAX_RESUMPTION_RECONNECTS}, full history preserved)`
+      // Never attempt resumption on fatal protocol/argument rejection codes (1003/1007/1008)
+      const isNonResumableCode = code === 1003 || code === 1007 || code === 1008;
+
+      // If we have a valid sessionResumption handle and the call is still active,
+      // transparently resume with FULL history (zero compaction/summarization).
+      if (
+        !isNonResumableCode &&
+        this.resumptionHandle &&
+        !this.isResuming &&
+        this.resumptionReconnectCount < MAX_RESUMPTION_RECONNECTS
+      ) {
+        this.isResuming = true;
+        this.resumptionReconnectCount += 1;
+        console.info(
+          `[VoiceSession ${this.sessionId}] Resuming Live session via sessionResumption handle (attempt ${this.resumptionReconnectCount}/${MAX_RESUMPTION_RECONNECTS}, full history preserved)`
+        );
+        try {
+          await this.openLiveSession(true);
+          this.isResuming = false;
+          return;
+        } catch (err) {
+          this.isResuming = false;
+          console.error(
+            `[VoiceSession ${this.sessionId}] Session resumption failed:`,
+            err
+          );
+        }
+      }
+
+      const closeSummary = `Gemini Live session closed (code=${code}${reason ? `: ${reason}` : ''})`;
+      this.emitPoliteClosingAndHangup(closeSummary, 'gemini_closed');
+      await this.stop(closeSummary, 'gemini_closed');
+    } catch (err) {
+      console.error(
+        `[VoiceSession ${this.sessionId}] Fatal error prevented during close handling:`,
+        err
       );
       try {
-        await this.openLiveSession(true);
-        this.isResuming = false;
-        return;
-      } catch (err) {
-        this.isResuming = false;
-        console.error(
-          `[VoiceSession ${this.sessionId}] Session resumption failed:`,
-          err
-        );
+        await this.stop('Gemini Live session closed unexpectedly', 'gemini_closed');
+      } catch {
+        // Never allow close cleanup to crash the server process
       }
     }
-
-    await this.stop(
-      `Gemini Live session closed (code=${code}${reason ? `: ${reason}` : ''})`,
-      'gemini_closed'
-    );
   }
 
   private triggerOpeningGreeting(): void {
@@ -1267,11 +1403,12 @@ export class VoiceAgentSession {
     // Close out the suppressed controller turn cleanly BEFORE starting recovery
     this.controller.onGeminiTurnComplete('');
 
-    if (pending) {
+    if (pending && this.recoveryAttemptsThisTurn < MAX_RECOVERY_ATTEMPTS_PER_TURN) {
       // ALWAYS speak one clean replacement line when the guard blocks a line — NEVER dead air!
       this.triggerGuardRecovery(pending.reason, pending.replacement);
     } else {
       this.awaitingPostToolAudio = false;
+      this.awaitingModelReplyGuardUntilMs = 0;
       this.clearBridgingTimer();
       this.clearTurnStallTimer();
       this.controller.abortSuppressedTurnToWaiting();
@@ -2116,6 +2253,7 @@ export class VoiceAgentSession {
           text_input_tokens: usage.text_input_tokens,
           text_output_tokens: usage.text_output_tokens,
           thinking_tokens: usage.thinking_tokens,
+          gemini_cost_usd: usage.gemini_cost_usd,
           gemini_cost_inr: usage.gemini_cost_inr,
         });
         if (this.repo.listCallLogs) {

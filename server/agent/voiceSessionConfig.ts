@@ -1,22 +1,21 @@
 import {
-  DEFAULT_KOKORO_VOICE,
-  DEFAULT_LLM_MODEL,
-  DEFAULT_WHISPER_MODEL,
+  EndSensitivity,
+  Modality,
+  StartSensitivity,
+  type FunctionDeclaration,
+  type LiveConnectConfig,
+} from '@google/genai';
+import {
+  DEFAULT_GEMINI_LIVE_MODEL,
+  DEFAULT_GEMINI_LIVE_VOICE,
 } from '../config/env.ts';
 
-export const DEFAULT_VOICE_MODEL = DEFAULT_LLM_MODEL;
-export const DEFAULT_VOICE_NAME = DEFAULT_KOKORO_VOICE;
-export const DEFAULT_STT_MODEL = DEFAULT_WHISPER_MODEL;
+export const DEFAULT_VOICE_MODEL = DEFAULT_GEMINI_LIVE_MODEL;
+export const DEFAULT_VOICE_NAME = DEFAULT_GEMINI_LIVE_VOICE;
 
 /**
- * VAD endpointing silence threshold (~700ms within 600-800ms cascade target) for
- * finalizing caller utterances before sending to faster-whisper STT.
- */
-export const VAD_ENDPOINT_SILENCE_MS = 700;
-
-/**
- * Patient Hindi VAD silence window (1150ms) retained for CallerPauseTracker tests
- * and telephony mid-sentence breathing tolerance.
+ * Patient Hindi VAD silence window (1150ms) so Hindi callers pausing mid-sentence
+ * are never cut off prematurely.
  */
 export const HINDI_PATIENT_SILENCE_DURATION_MS = 1_150;
 
@@ -34,6 +33,56 @@ export const BARGE_IN_SUSTAINED_MS = 220;
 
 /** Post-playback echo guard window (ms) after agent audio stops. */
 export const AGENT_POST_PLAYBACK_ECHO_GUARD_MS = 350;
+
+export interface BuildLiveConnectConfigOptions {
+  voiceName?: string;
+  systemInstruction: string;
+  functionDeclarations?: FunctionDeclaration[];
+  resumptionHandle?: string | null;
+}
+
+/**
+ * Builds the pure Gemini Live (`gemini-3.8-live`) BidiGenerateContent session config:
+ *   - AUDIO modality with configured voice (default `Kore`)
+ *   - No `thinkingConfig` / `thinkingLevel` (`gemini-3.8-live` rejects thinking levels with 1007)
+ *   - Patient Hindi VAD (`START_SENSITIVITY_LOW`, `END_SENSITIVITY_LOW`, `1150ms`)
+ *   - Native `sessionResumption` with ZERO context compaction / trimming
+ *   - Both input & output audio transcriptions enabled
+ */
+export function buildLiveConnectConfig(
+  options: BuildLiveConnectConfigOptions
+): LiveConnectConfig {
+  const voiceName = (options.voiceName || DEFAULT_VOICE_NAME).trim() || DEFAULT_VOICE_NAME;
+  const config: LiveConnectConfig = {
+    responseModalities: [Modality.AUDIO],
+    speechConfig: {
+      voiceConfig: {
+        prebuiltVoiceConfig: {
+          voiceName,
+        },
+      },
+    },
+    systemInstruction: options.systemInstruction,
+    inputAudioTranscription: {},
+    outputAudioTranscription: {},
+    realtimeInputConfig: {
+      automaticActivityDetection: {
+        startOfSpeechSensitivity: StartSensitivity.START_SENSITIVITY_LOW,
+        endOfSpeechSensitivity: EndSensitivity.END_SENSITIVITY_LOW,
+        silenceDurationMs: HINDI_PATIENT_SILENCE_DURATION_MS,
+      },
+    },
+    sessionResumption: options.resumptionHandle
+      ? { handle: options.resumptionHandle }
+      : {},
+  };
+
+  if (options.functionDeclarations && options.functionDeclarations.length > 0) {
+    config.tools = [{ functionDeclarations: options.functionDeclarations }];
+  }
+
+  return config;
+}
 
 /**
  * Computes normalized RMS (0..1) of a base64-encoded PCM16LE mono audio frame.

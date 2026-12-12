@@ -283,6 +283,10 @@ describe('Combined Hallucination Fix (CALL-A8B82C48 & 17:09 IST)', () => {
       assert.ok(!summary.includes('Dr. Meera Deshmukh'));
       assert.ok(!summary.includes('9410453210'));
 
+      // Caller explicitly confirms summary before save_booking
+      collected.ingestCallerUtterance('Haan, bilkul sahi hai.', 'confirm', TEST_DOCTORS, fixedNow);
+      ctrl.syncDetails(collected.getDetails());
+
       // Save succeeds with ONLY this call's details
       const saveRes = await executeAgentTool(
         'save_booking',
@@ -756,7 +760,8 @@ describe('Combined Hallucination Fix (CALL-A8B82C48 & 17:09 IST)', () => {
     assert.equal(oldPhoneSave.response.blocked_reason, 'phone_mismatch');
     assert.equal(bookings.length, 0);
 
-    // 6. Saving with the confirmed phone stores exact "9410460640"
+    // 6. Caller explicitly confirms summary, then saving with the confirmed phone stores exact "9410460640"
+    state.ingestCallerUtterance('Haan, bilkul sahi hai.', 'confirm', TEST_DOCTORS, fixedNow);
     const exactSave = await executeAgentTool(
       'save_booking',
       {

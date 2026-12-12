@@ -283,12 +283,17 @@ describe('Problem 4 — Instant clean Collected Details panel & exact doctor ali
     state.clearUnconfirmedDoctor();
     assert.equal(state.getDetails().doctor_name, '');
 
-    // Agent discusses Dr. Meera Deshmukh specifically -> panel aligns to Dr. Meera Deshmukh!
+    // Agent suggests Dr. Meera Deshmukh -> stored as suggestion ONLY (NOT silently committed before caller says yes!)
     const changed = state.ingestAgentUtterance(
       'Dr. Meera Deshmukh kal subah 11 baje available hain. Kya main unke saath book kar doon?',
       LIVE_HOSPITAL_DOCTORS
     );
     assert.equal(changed, true);
+    assert.equal(state.getSuggestedDoctorName(), 'Dr. Meera Deshmukh');
+    assert.equal(state.getDetails().doctor_name, '');
+
+    // Once caller explicitly says yes, doctor_name commits & locks cleanly!
+    state.ingestCallerUtterance('Haan, book kar dijiye.', 'doctor', LIVE_HOSPITAL_DOCTORS);
     assert.equal(state.getDetails().doctor_name, 'Dr. Meera Deshmukh');
   });
 });

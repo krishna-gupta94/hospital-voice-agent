@@ -1,38 +1,44 @@
 export interface ToolLatencyRecord {
   name: string;
   ms: number;
-  cached?: boolean;
+  cached: boolean;
 }
 
 export interface TurnLatencyEntry {
-  turnIndex: number;
+  turnNumber: number;
   label: string;
-  turnGapMs: number | null;
-  firstAudioAtMs: number | null;
+  turnGapMs: number;
+  sttMs: number | null;
+  brainFirstTokenMs: number | null;
+  ttsFirstAudioMs: number | null;
   tools: ToolLatencyRecord[];
   contextTokens: number | null;
-  bridgingLineSpoken: boolean;
+  recordedAt: string;
 }
 
 /**
- * Pure per-turn latency tracker for Gemini Live voice sessions.
- * Measures:
- * - `turn_gap_ms`: caller speech end / turn handoff -> first model audio chunk out
- * - `tool_name` + `tool_ms`: exact execution time of every tool call in the turn
- * - `context_tokens`: current turn's total context/text-input token count from `usageMetadata`
+ * Tracks per-turn response latency for a voice session:
+ *   - turn_gap_ms: caller speech end -> first model/TTS audio chunk
+ *   - stt_ms: faster-whisper transcription latency
+ *   - brain_first_token_ms: DeepInfra/LLM time-to-first-token
+ *   - tts_first_audio_ms: Kokoro-82M time-to-first-24kHz-PCM chunk
+ *   - tool=<name>=<ms>ms(cache|db) for every tool executed during the turn
+ *   - context_tokens=<prompt_tokens>
  */
 export class SessionLatencyTracker {
   private readonly sessionId: string;
   private readonly logFn: (line: string) => void;
-  private turnCounter = 0;
-  private callerTurnEndedAtMs: number | null = null;
-  private activeTurnLabel = 'turn';
-  private activeTurnGapMs: number | null = null;
-  private activeFirstAudioAtMs: number | null = null;
-  private activeTools: ToolLatencyRecord[] = [];
-  private activeContextTokens: number | null = null;
-  private activeBridgingSpoken = false;
   private readonly history: TurnLatencyEntry[] = [];
+
+  private turnCounter = 0;
+  private pendingTurnEndMs: number | null = null;
+  private pendingLabel = 'turn';
+  private pendingFirstAudioMs: number | null = null;
+  private pendingSttMs: number | null = null;
+  private pendingBrainFirstTokenMs: number | null = null;
+  private pendingTtsFirstAudioMs: number | null = null;
+  private pendingTools: ToolLatencyRecord[] = [];
+  private latestContextTokens: number | null = null;
 
   constructor(
     sessionId: string,
@@ -42,121 +48,104 @@ export class SessionLatencyTracker {
     this.logFn = logFn;
   }
 
-  /** Called when caller stops speaking (activity end / turn submitted to Gemini). */
-  markCallerTurnEnded(label = 'caller_turn', nowMs: number = Date.now()): void {
-    // If a previous turn had recorded tools or audio and wasn't flushed yet, flush it cleanly first.
-    if (
-      this.callerTurnEndedAtMs !== null &&
-      (this.activeFirstAudioAtMs !== null || this.activeTools.length > 0)
-    ) {
-      this.flushTurn({ force: true });
-    }
-    this.callerTurnEndedAtMs = nowMs;
-    this.activeTurnLabel = label;
-    this.activeTurnGapMs = null;
-    this.activeFirstAudioAtMs = null;
-    this.activeTools = [];
-    this.activeContextTokens = null;
-    this.activeBridgingSpoken = false;
+  markCallerTurnEnded(label = 'turn', nowMs = Date.now()): void {
+    this.pendingTurnEndMs = nowMs;
+    this.pendingLabel = label;
+    this.pendingFirstAudioMs = null;
+    this.pendingSttMs = null;
+    this.pendingBrainFirstTokenMs = null;
+    this.pendingTtsFirstAudioMs = null;
+    this.pendingTools = [];
   }
 
-  /** Called on every outgoing model audio chunk; captures ONLY the first chunk per turn. */
-  markFirstModelAudio(nowMs: number = Date.now()): number | null {
-    if (this.activeTurnGapMs !== null) {
-      return this.activeTurnGapMs;
-    }
-    if (this.callerTurnEndedAtMs === null) {
-      return null;
-    }
-    const gap = Math.max(0, Math.round(nowMs - this.callerTurnEndedAtMs));
-    this.activeTurnGapMs = gap;
-    this.activeFirstAudioAtMs = nowMs;
-    return gap;
+  recordSttMs(ms: number): void {
+    this.pendingSttMs = Math.max(0, Math.round(ms));
   }
 
-  /** Records a tool invocation duration in ms. */
-  recordToolCall(name: string, ms: number, cached?: boolean): void {
-    this.activeTools.push({
+  recordBrainFirstTokenMs(ms: number): void {
+    if (this.pendingBrainFirstTokenMs === null) {
+      this.pendingBrainFirstTokenMs = Math.max(0, Math.round(ms));
+    }
+  }
+
+  recordTtsFirstAudioMs(ms: number): void {
+    if (this.pendingTtsFirstAudioMs === null) {
+      this.pendingTtsFirstAudioMs = Math.max(0, Math.round(ms));
+    }
+  }
+
+  recordToolCall(name: string, durationMs: number, cached: boolean): void {
+    this.pendingTools.push({
       name,
-      ms: Math.max(0, Math.round(ms)),
+      ms: Math.max(0, Math.round(durationMs)),
       cached,
     });
   }
 
-  /** Marks that the 800ms bridging line was spoken during a slow tool wait. */
-  markBridgingLineSpoken(): void {
-    this.activeBridgingSpoken = true;
-  }
-
-  /** Records context/prompt token size from Gemini's `usageMetadata`. */
-  recordContextTokens(promptTokenCount: number | undefined | null): void {
-    const n = Number(promptTokenCount);
-    if (Number.isFinite(n) && n > 0) {
-      this.activeContextTokens = Math.round(n);
+  recordContextTokens(promptTokenCount: number): void {
+    if (Number.isFinite(promptTokenCount) && promptTokenCount > 0) {
+      this.latestContextTokens = Math.round(promptTokenCount);
     }
   }
 
-  /**
-   * Finalizes the current turn, prints the `[Latency]` log line, and resets per-turn state.
-   * When `force` is false (default), ignores intermediate tool-only `turnComplete` frames
-   * where no model audio has arrived yet so `turn_gap_ms` spans caller end -> tool -> first audio.
-   */
-  flushTurn(options?: {
-    force?: boolean;
-    overrideLabel?: string;
-  }): TurnLatencyEntry | null {
-    if (
-      this.callerTurnEndedAtMs === null &&
-      this.activeTools.length === 0 &&
-      this.activeContextTokens === null
-    ) {
+  markFirstModelAudio(nowMs = Date.now()): number | null {
+    if (this.pendingTurnEndMs === null || this.pendingFirstAudioMs !== null) {
       return null;
     }
+    this.pendingFirstAudioMs = Math.max(0, Math.round(nowMs - this.pendingTurnEndMs));
+    return this.pendingFirstAudioMs;
+  }
 
-    if (!options?.force && this.activeFirstAudioAtMs === null) {
+  flushTurn(): TurnLatencyEntry | null {
+    if (this.pendingTurnEndMs === null || this.pendingFirstAudioMs === null) {
       return null;
     }
 
     this.turnCounter += 1;
     const entry: TurnLatencyEntry = {
-      turnIndex: this.turnCounter,
-      label: options?.overrideLabel || this.activeTurnLabel,
-      turnGapMs: this.activeTurnGapMs,
-      firstAudioAtMs: this.activeFirstAudioAtMs,
-      tools: [...this.activeTools],
-      contextTokens: this.activeContextTokens,
-      bridgingLineSpoken: this.activeBridgingSpoken,
+      turnNumber: this.turnCounter,
+      label: this.pendingLabel,
+      turnGapMs: this.pendingFirstAudioMs,
+      sttMs: this.pendingSttMs,
+      brainFirstTokenMs: this.pendingBrainFirstTokenMs,
+      ttsFirstAudioMs: this.pendingTtsFirstAudioMs,
+      tools: [...this.pendingTools],
+      contextTokens: this.latestContextTokens,
+      recordedAt: new Date().toISOString(),
     };
-
     this.history.push(entry);
 
-    const toolPart =
+    const toolSummary =
       entry.tools.length > 0
-        ? entry.tools
-            .map(
-              (t) =>
-                `${t.name}=${t.ms}ms${t.cached === true ? '(cache)' : t.cached === false ? '(db)' : ''}`
-            )
-            .join(',')
-        : 'none';
-    const gapPart =
-      entry.turnGapMs !== null ? `${entry.turnGapMs}ms` : 'n/a';
-    const ctxPart =
-      entry.contextTokens !== null ? String(entry.contextTokens) : 'n/a';
-    const bridgePart = entry.bridgingLineSpoken ? ' bridging=yes' : '';
+        ? ` tool=${entry.tools
+            .map((t) => `${t.name}=${t.ms}ms(${t.cached ? 'cache' : 'db'})`)
+            .join(',')}`
+        : '';
+    const tokenSummary =
+      entry.contextTokens !== null
+        ? ` context_tokens=${entry.contextTokens}`
+        : '';
+    const cascadeParts: string[] = [];
+    if (entry.sttMs !== null) cascadeParts.push(`stt_ms=${entry.sttMs}ms`);
+    if (entry.brainFirstTokenMs !== null) {
+      cascadeParts.push(`brain_first_token_ms=${entry.brainFirstTokenMs}ms`);
+    }
+    if (entry.ttsFirstAudioMs !== null) {
+      cascadeParts.push(`tts_first_audio_ms=${entry.ttsFirstAudioMs}ms`);
+    }
+    const cascadeSummary =
+      cascadeParts.length > 0 ? ` ${cascadeParts.join(' ')}` : '';
 
     this.logFn(
-      `[Latency] session=${this.sessionId} turn=${entry.turnIndex} (${entry.label}) turn_gap_ms=${gapPart} tool=${toolPart} context_tokens=${ctxPart}${bridgePart}`
+      `[Latency] session=${this.sessionId} turn=${entry.turnNumber} (${entry.label}) turn_gap_ms=${entry.turnGapMs}ms${toolSummary}${tokenSummary}${cascadeSummary}`
     );
 
-    this.callerTurnEndedAtMs = null;
-    this.activeTurnLabel = 'turn';
-    this.activeTurnGapMs = null;
-    this.activeFirstAudioAtMs = null;
-    this.activeTools = [];
-    this.activeContextTokens = null;
-    this.activeBridgingSpoken = false;
-
+    this.pendingTurnEndMs = null;
+    this.pendingFirstAudioMs = null;
+    this.pendingSttMs = null;
+    this.pendingBrainFirstTokenMs = null;
+    this.pendingTtsFirstAudioMs = null;
+    this.pendingTools = [];
     return entry;
   }
 

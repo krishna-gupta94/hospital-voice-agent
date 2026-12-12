@@ -18,7 +18,7 @@ import { AdminPortalView } from './components/portal/AdminPortalView';
 interface HealthStatus {
   model: string;
   voice: string;
-  geminiConfigured: boolean;
+  llmConfigured: boolean;
   mongoConnected: boolean;
   mongoError: string | null;
 }
@@ -37,9 +37,9 @@ export default function App() {
     null
   );
   const [health, setHealth] = useState<HealthStatus>({
-    model: 'gemini-4-live',
-    voice: 'Kore',
-    geminiConfigured: true,
+    model: 'meta-llama/Meta-Llama-3.1-8B-Instruct-Turbo',
+    voice: 'hf_alpha',
+    llmConfigured: true,
     mongoConnected: true,
     mongoError: null,
   });
@@ -51,15 +51,15 @@ export default function App() {
       const data = (await res.json()) as {
         model?: string;
         voice?: string;
-        geminiConfigured?: boolean;
+        llmConfigured?: boolean;
         mongoConnected?: boolean;
         mongoError?: string | null;
       };
       const connected = Boolean(data.mongoConnected);
       setHealth({
-        model: data.model || 'gemini-4-live',
-        voice: data.voice || 'Kore',
-        geminiConfigured: Boolean(data.geminiConfigured),
+        model: data.model || 'meta-llama/Meta-Llama-3.1-8B-Instruct-Turbo',
+        voice: data.voice || 'hf_alpha',
+        llmConfigured: Boolean(data.llmConfigured),
         mongoConnected: connected,
         mongoError: data.mongoError ?? null,
       });
@@ -194,7 +194,7 @@ export default function App() {
                   transcript={voice.transcript}
                   modelName={health.model}
                   voiceName={health.voice}
-                  geminiConfigured={health.geminiConfigured}
+                  llmConfigured={health.llmConfigured}
                   mongoConnected={health.mongoConnected}
                   activeCallMode={voice.sessionMeta?.mode ?? 'inbound'}
                   settings={settings}

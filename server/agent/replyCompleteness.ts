@@ -112,6 +112,9 @@ const DANGLING_END_WORDS = new Set([
   'kar',
   'karwa',
   'bata',
+  'kripya',
+  'patient',
+  'ji',
   // English connectors & articles that never validly end a sentence
   'and',
   'or',
@@ -142,8 +145,9 @@ const DANGLING_END_WORDS = new Set([
 const DANGLING_PHRASE_PATTERNS: RegExp[] = [
   /(?:\.{3}|…)\s*$/,
   /[,;:\-–—]\s*$/,
-  /\b(?:pareshani\s+ki\s+baat|bahut\s+badhiya\.?\s+ab|dhanyavaad\.?\s+aapka|thank\s+you\.?\s+your|main\s+aapki|main\s+aapka|aap\s+apna|aap\s+apni|kripya\s+apna|kripya\s+apni|ek\s+second|ek\s+minute)\s*$/i,
-  /\b(?:ab|aapka|aapki|aapke|mein|ki\s+baat|ke\s+liye|aur|ya|toh|lekin|your|the|for|with|and|or)\s*$/i,
+  /\b(?:pareshani\s+ki\s+baat|bahut\s+badhiya\.?\s+ab|dhanyavaad\.?\s+aapka|thank\s+you\.?\s+your|main\s+aapki|main\s+aapka|aap\s+apna|aap\s+apni|ji,?\s*kripya\s+apna|ji,?\s*kripya\s+apni|kripya\s+apna|kripya\s+apni|kripya\s+aapka|kripya\s+aapki|kripya\s+patient\s+k(?:i|a|e)|patient\s+k(?:i|a|e)|ek\s+second|ek\s+minute)\s*$/i,
+  /\b(?:ab|aapka|aapki|aapke|apna|apni|apne|mein|ki\s+baat|ke\s+liye|aur|ya|toh|lekin|your|the|for|with|and|or)\s*$/i,
+  /^(?:ji,?\s*)?(?:kripya\s+)?(?:aapki\s+umar|apni\s+umar|aapka\s+naam|apna\s+naam|aapka\s+number|apna\s+number|kis\s+tareekh|kis\s+samay)\s*\.?\s*$/i,
 ];
 
 const COMPLETE_SHORT_REPLIES =
@@ -391,7 +395,39 @@ export function hasCrossTurnDuplicateSentence(
 }
 
 const CONFIRMATION_SUMMARY_REQUEST_PATTERN =
-  /\b(saari\s+details|sari\s+details|sab\s+sahi\s+hai|sabhi\s+jaankari|details\s+sahi\s+hain|confirm\s+kar\s+(?:doon|dun|duun)|book\s+kar\s+(?:doon|dun|duun)|is\s+all\s+this\s+correct|confirm\s+these\s+details|shall\s+i\s+(?:book|confirm)|please\s+confirm\s+(?:your|the|these)\s+(?:appointment|booking|details)|ek\s+baar\s+confirm\s+kar\s+dijiye)\b|(?:सभी\s+जानकारी|सारी\s+डिटेल्स|कन्फर्म\s+कर\s+(?:दूँ|दूं|दें|करूँ|करूं)|बुक\s+कर\s+(?:दूँ|दूं|दें|करूँ|करूं)|क्या\s+(?:यह|ये)\s+(?:सब\s+)?(?:सही|ठीक)\s+(?:है|हैं)|सब\s+(?:सही|ठीक)\s+(?:है|हैं)|डिटेल्स\s+(?:सही|ठीक)\s+(?:है|हैं)|एक\s+बार\s+कन्फर्म\s+कर\s+(?:दीजिए|दें))/iu;
+  /\b(saari\s+details|sari\s+details|sab\s+sahi\s+hai|jaankari\s+sahi\s+hai|jankari\s+sahi\s+hai|sabhi\s+jaankari|details\s+sahi\s+hain|confirm\s+kar\s+(?:doon|dun|duun)|book\s+kar\s+(?:doon|dun|duun)|is\s+all\s+this\s+correct|confirm\s+these\s+details|shall\s+i\s+(?:book|confirm)|please\s+confirm\s+(?:your|the|these)\s+(?:appointment|booking|details)|ek\s+baar\s+confirm\s+kar\s+dijiye)\b|(?:सभी\s+जानकारी|सारी\s+डिटेल्स|जानकारी\s+सही\s+है|कन्फर्म\s+कर\s+(?:दूँ|दूं|दें|करूँ|करूं)|बुक\s+कर\s+(?:दूँ|दूं|दें|करूँ|करूं)|क्या\s+(?:यह|ये)\s+(?:सब\s+)?(?:सही|ठीक)\s+(?:है|हैं)|सब\s+(?:सही|ठीक)\s+(?:है|हैं)|डिटेल्स\s+(?:सही|ठीक)\s+(?:है|हैं)|एक\s+बार\s+कन्फर्म\s+कर\s+(?:दीजिए|दें))/iu;
+
+const EXPLICIT_SUMMARY_CHECK_CUE =
+  /\b(saari\s+details|sari\s+details|sab\s+sahi\s+hai|jaankari\s+sahi\s+hai|jankari\s+sahi\s+hai|sabhi\s+jaankari|details\s+sahi\s+hain|is\s+all\s+this\s+correct|confirm\s+these\s+details|ek\s+baar\s+confirm\s+kar\s+dijiye)\b|(?:सभी\s+जानकारी|सारी\s+डिटेल्स|जानकारी\s+सही\s+है|डिटेल्स\s+(?:सही|ठीक))/iu;
+
+/**
+ * Matches a doctor-selection permission question ("Dr. Vikram Patel ... available hain.
+ * Kya main unke saath book kar doon?" / "Kya main Dr. Meera ke saath book kar doon?")
+ * so it is classified as step `doctor` instead of premature final `confirm`.
+ */
+function isDoctorSelectionPermissionQuestion(text: string): boolean {
+  if (EXPLICIT_SUMMARY_CHECK_CUE.test(text)) return false;
+  // Never misclassify a completed booking confirmation ("Dr. X ke saath ... book ho gayi hai") as a doctor question
+  if (
+    /\b(?:book|confirm|reschedule)\s+ho\s+(?:gayi|gaya|gai)\s+hai\b|\b(?:book|confirm)\s+kar\s+(?:di|diya)\s+hai\b|(?:बुक|कन्फर्म)\s+हो\s+(?:गई|गया)\s+है/iu.test(
+      text
+    )
+  ) {
+    return false;
+  }
+  const mentionsDoctor = /\b(?:dr\.?|doctor)\b|डॉक्टर/iu.test(text);
+  if (!mentionsDoctor) return false;
+  const hasQuestionCue =
+    /[?]|(?:\b(?:kya|kar\s+(?:doon|dun|duun)|chahenge|pasand\s+karenge|should\s+i|shall\s+i|would\s+you)\b|क्या)/iu.test(
+      text
+    );
+  if (!hasQuestionCue) return false;
+  const asksToBookWithDoctor =
+    /\b(?:unke\s+saath|inke\s+saath|unse|inse|dr\.?[^?.!।]{1,40}ke\s+saath|doctor[^?.!।]{0,30}ke\s+saath)\b/iu.test(
+      text
+    ) && /\b(?:book|appointment|milna|dikhana|confirm|kar\s+(?:doon|dun|duun)|chahenge)\b|बुक|मिलना|दिखाना/iu.test(text);
+  return asksToBookWithDoctor;
+}
 
 /**
  * Returns true if the agent utterance is asking the caller to confirm the
@@ -400,6 +436,7 @@ const CONFIRMATION_SUMMARY_REQUEST_PATTERN =
 export function isConfirmationSummaryRequest(rawText: string): boolean {
   const text = sanitizeAgentUtterance(rawText).toLowerCase();
   if (!text) return false;
+  if (isDoctorSelectionPermissionQuestion(text)) return false;
   return CONFIRMATION_SUMMARY_REQUEST_PATTERN.test(text);
 }
 
@@ -421,6 +458,12 @@ export function detectAskedFieldInAgentText(
         text
       );
     if (!mentionsField) return null;
+  }
+
+  // Doctor suggestion permission ("Dr. X available hain. Kya main unke saath book kar doon?")
+  // is asking for doctor choice, NOT final booking confirmation.
+  if (isDoctorSelectionPermissionQuestion(text)) {
+    return 'doctor';
   }
 
   // Confirmation summary asks whether all details are correct

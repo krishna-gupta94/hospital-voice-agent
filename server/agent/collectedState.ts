@@ -199,7 +199,68 @@ const NON_NAME_WORDS = new Set([
   'parchi',
   'lagana',
   'lagwana',
-  // Devanagari non-name words
+  'hello',
+  'helo',
+  'hlo',
+  'hallo',
+  'aap',
+  'pooch',
+  'puch',
+  'poochh',
+  'rahi',
+  'rahe',
+  'raha',
+  'hain',
+  'bol',
+  'bolo',
+  'boliye',
+  'kaha',
+  'sunai',
+  'diya',
+  'samajh',
+  'whatsapp',
+  'sms',
+  'message',
+  // Devanagari non-name words (including greetings, questions, pronouns & verbs)
+  'हेलो',
+  'हैलो',
+  'हलो',
+  'नमस्ते',
+  'नमस्कार',
+  'आप',
+  'आपका',
+  'आपकी',
+  'क्या',
+  'क्यों',
+  'कैसे',
+  'कहां',
+  'कहाँ',
+  'कौन',
+  'कब',
+  'पूछ',
+  'पूछना',
+  'पूछते',
+  'रही',
+  'रहे',
+  'रहा',
+  'हैं',
+  'है',
+  'बताइए',
+  'बताएं',
+  'बोलिए',
+  'सुन',
+  'सुनाई',
+  'आवाज',
+  'आवाज़',
+  'कॉल',
+  'दोबारा',
+  'फिर',
+  'हिंदी',
+  'हिन्दी',
+  'समझ',
+  'मदद',
+  'व्हाट्सऐप',
+  'व्हाट्सएप',
   'पर्चा',
   'पर्ची',
   'लगाना',
@@ -879,18 +940,27 @@ export function resolveDateFromSpeech(
     }
   }
 
-  // Weekday resolution ("Monday", "Somvar", etc.) -> next upcoming occurrence
+  // Weekday resolution (English, Hinglish, and Devanagari) -> next upcoming occurrence
   const weekdays: Record<string, number> = {
-    sunday: 0, ravivar: 0,
-    monday: 1, somvar: 1, somwar: 1,
-    tuesday: 2, mangalvar: 2, mangalwar: 2,
-    wednesday: 3, budhvar: 3, budhwar: 3,
-    thursday: 4, guruvar: 4, guruwar: 4,
-    friday: 5, shukravar: 5, shukrawar: 5,
-    saturday: 6, shanivar: 6, shaniwar: 6,
+    sunday: 0, sun: 0, ravivar: 0, raviwar: 0, itvaar: 0, itwar: 0,
+    'संडे': 0, 'रविवार': 0, 'इतवार': 0,
+    monday: 1, mon: 1, somvar: 1, somwar: 1,
+    'मंडे': 1, 'सोमवार': 1,
+    tuesday: 2, tues: 2, tue: 2, mangalvar: 2, mangalwar: 2,
+    'ट्यूजडे': 2, 'ट्यूज़डे': 2, 'मंगलवार': 2,
+    wednesday: 3, wed: 3, budhvar: 3, budhwar: 3,
+    'वेडनेसडे': 3, 'बुधवार': 3,
+    thursday: 4, thurs: 4, thu: 4, guruvar: 4, guruwar: 4, brihaspativar: 4, brihaspatiwar: 4, veervar: 4, veerwar: 4,
+    'थर्सडे': 4, 'गुरुवार': 4, 'गुरूवार': 4, 'बृहस्पतिवार': 4, 'वीरवार': 4,
+    friday: 5, fri: 5, shukravar: 5, shukrawar: 5,
+    'फ्राइडे': 5, 'शुक्रवार': 5,
+    saturday: 6, sat: 6, shanivar: 6, shaniwar: 6,
+    'सैटरडे': 6, 'शनिवार': 6,
   };
   for (const [name, targetDay] of Object.entries(weekdays)) {
-    if (new RegExp(`\\b${name}\\b`, 'i').test(low)) {
+    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(`(?:^|[\\s,.;:!?।()/-])${escaped}(?:$|[\\s,.;:!?।()/-])`, 'iu');
+    if (re.test(low)) {
       const base = new Date(now.getFullYear(), now.getMonth(), now.getDate());
       const diff = (targetDay - base.getDay() + 7) % 7 || 7;
       base.setDate(base.getDate() + diff);
@@ -988,6 +1058,7 @@ export class CallCollectedState {
   private readonly lockedFields = new Set<LockableField>();
   private pendingPhoneFragment = '';
   private lastCallerInvalidPhoneDigits = '';
+  private suggestedDoctorName = '';
   private reconfirmationRequired = false;
   private pendingFieldChange: PendingFieldChange | null = null;
 
@@ -1043,6 +1114,43 @@ export class CallCollectedState {
 
   getLastCallerInvalidPhoneDigits(): string {
     return this.lastCallerInvalidPhoneDigits;
+  }
+
+  getSuggestedDoctorName(): string {
+    return this.suggestedDoctorName;
+  }
+
+  setSuggestedDoctorName(doctorName: string): void {
+    const trimmed = String(doctorName || '').trim();
+    if (!trimmed || this.lockedFields.has('doctor_name')) return;
+    this.suggestedDoctorName = trimmed;
+  }
+
+  clearSuggestedDoctor(): void {
+    this.suggestedDoctorName = '';
+  }
+
+  /**
+   * If `details.date` is still empty when the agent speaks a date readback,
+   * checks whether that spoken date matches what the caller just said
+   * (e.g. caller said "Thursday" / "थर्सडे" and agent reads back "17 December").
+   * If it matches, captures it into `details.date` immediately instead of blocking.
+   */
+  captureDateFromCallerIfMatch(
+    agentSpokenDateIso: string,
+    recentCallerText: string,
+    now: Date = new Date()
+  ): boolean {
+    if (this.details.date.trim() || !agentSpokenDateIso || !recentCallerText.trim()) {
+      return false;
+    }
+    const callerResolved = resolveDateFromSpeech(recentCallerText, now);
+    if (callerResolved && callerResolved === agentSpokenDateIso) {
+      this.details.date = callerResolved;
+      this.lockedFields.add('date');
+      return true;
+    }
+    return false;
   }
 
   /**
@@ -1297,10 +1405,16 @@ export class CallCollectedState {
       }
     }
 
-    // 2. Full Name (Latin + Devanagari; never capture intent sentences like "मुझे एक पर्चा लगाना है।")
+    // 2. Full Name (Latin + Devanagari; never capture intent sentences or caller questions like "हेलो आप क्या पूछ रही हैं?")
+    const isQuestionOrMetaSentence =
+      /[?？]/.test(text) ||
+      /\b(?:hello|helo|hlo|hallo|aap\s+kya|kya\s+pooch|kya\s+puch|pooch\s+rahi|pooch\s+rahe|sunai|samajh|whatsapp|dobara|phir\s+se|kya\s+hua|are\s+you\s+there|can\s+you\s+hear)\b|(?:हेलो|हैलो|हलो|आप\s+क्या|क्या\s+पूछ|पूछ\s+रही|पूछ\s+रहे|क्या\s+हुआ|सुनाई|दोबारा|व्हाट्सऐप|व्हाट्सएप|हिंदी\s+में\s+बताइए)/iu.test(
+        text
+      );
     if (
-      !this.lockedFields.has('name') ||
-      ((isCorrection || scheduleChangeCue) && /naam|name|नाम/iu.test(text))
+      !isQuestionOrMetaSentence &&
+      (!this.lockedFields.has('name') ||
+        ((isCorrection || scheduleChangeCue) && /naam|name|नाम/iu.test(text)))
     ) {
       const hasNameIntro =
         /\b(?:mera\s+(?:poora\s+|pura\s+)?naam|my\s+(?:full\s+)?name|i\s+am|i'm|this\s+is|naam\s+hai)\b|(?:मेरा\s+(?:पूरा\s+)?नाम|नाम\s+है)/iu.test(
@@ -1420,10 +1534,30 @@ export class CallCollectedState {
       }
     }
 
-    // 5. Doctor explicitly chosen/mentioned by caller
+    // Shared caller acknowledgement & meta-question detectors
+    const isConfirmationOrAck =
+      /^(?:(?:ji|haan|han|ha|yes|yeah|yep|ok|okay|bilkul|ekdum|sahi|correct|right|theek|thik|accha|achha|confirm|book|kar\s+dijiye|kar\s+do|kar\s+doon|hai|hain|saari|sari|details|jaankari|jankari|sab|sabhi|जी|हाँ|हां|बिल्कुल|सही|ठीक|है|हैं|कन्फर्म|बुक|कर\s+दीजिए|कर\s+दो|जानकारी|सब)[,.\s!?।]*)+$/iu.test(
+        text
+      );
+    const isDoctorConfirmationCue =
+      isConfirmationOrAck ||
+      /\b(?:haan|han|yes|ji\s+haan|theek\s+hai|thik\s+hai|sahi\s+hai|ok|okay|book\s+kar|kar\s+dijiye|unke\s+saath|unse\s+milna|chalega|chaliye)\b|(?:हाँ|हां|जी\s+हाँ|जी\s+हां|ठीक\s+है|सही\s+है|बुक\s+कर|कर\s+दीजिए|उनके\s+साथ|उनसे\s+मिलना|चलेगा)/iu.test(
+        text
+      );
+    const isExplicitDecline =
+      /\b(?:nahi|nahin|no|nope|mat|dusre|doosre|kisi\s+aur|other\s+doctor)\b|(?:नहीं|नही|मत|दूसरे|किसी\s+और)/iu.test(
+        text
+      );
+    const isLineCheckOrMetaQuestion =
+      /\b(?:hello|helo|hlo|hallo|are\s+you\s+there|can\s+you\s+hear|what\s+happened|call\s+cut|dropped|disconnected|repeat\s+please|speak\s+in\s+hindi)\b|(?:हेलो|हैलो|हलो|क्या\s+हुआ|कॉल\s+कट|आवाज\s+आ\s+रही|आवाज़\s+आ\s+रही|सुन\s+रहे|सुन\s+पा\s+रहे|रुक\s+क्यों|अटक\s+गए|बोल\s+नहीं\s+रहे|दोबारा\s+बोलिए|फिर\s+से\s+बताइए|हिंदी\s+में\s+बताइए|आप\s+क्या\s+पूछ)/iu.test(
+        text
+      );
+
+    // 5. Doctor explicitly chosen/confirmed by caller
     const mentionedDoctors = findMentionedActiveDoctors(text, activeDoctors);
     if (mentionedDoctors.length === 1) {
       const nextDoc = mentionedDoctors[0].doctor_name;
+      this.suggestedDoctorName = '';
       if (this.details.doctor_name !== nextDoc) {
         const prev = this.details.doctor_name;
         const changedAfterLock = Boolean(
@@ -1442,20 +1576,26 @@ export class CallCollectedState {
       } else if (shouldLock) {
         this.lockedFields.add('doctor_name');
       }
+    } else if (
+      !this.details.doctor_name &&
+      this.suggestedDoctorName &&
+      (currentField === 'doctor' || currentField === 'service') &&
+      isDoctorConfirmationCue &&
+      !isExplicitDecline &&
+      !isQuestionOrMetaSentence
+    ) {
+      // Caller explicitly said yes to the agent's suggested doctor — commit & lock NOW!
+      this.details.doctor_name = this.suggestedDoctorName;
+      this.suggestedDoctorName = '';
+      lockIfAllowed('doctor_name');
+      newlyCaptured.push('doctor_name');
     }
 
-    // 6. Service / Problem (NEVER mistake confirmations or line check-ins like "हेलो हेलो क्या हुआ?" for a health concern!)
-    const isConfirmationOrAck =
-      /^(?:(?:ji|haan|han|ha|yes|yeah|yep|ok|okay|bilkul|ekdum|sahi|correct|right|theek|thik|accha|achha|confirm|kar\s+dijiye|kar\s+do|hai|hain|saari|sari|details|sabhi|जी|हाँ|हां|बिल्कुल|सही|ठीक|है|हैं|कन्फर्म)[,.\s!?।]*)+$/iu.test(
-        text
-      );
-    const isLineCheckOrMetaQuestion =
-      /\b(?:hello|helo|hlo|hallo|are\s+you\s+there|can\s+you\s+hear|what\s+happened|call\s+cut|dropped|disconnected|repeat\s+please|speak\s+in\s+hindi)\b|(?:हेलो|हैलो|हलो|क्या\s+हुआ|कॉल\s+कट|आवाज\s+आ\s+रही|आवाज़\s+आ\s+रही|सुन\s+रहे|सुन\s+पा\s+रहे|रुक\s+क्यों|अटक\s+गए|बोल\s+नहीं\s+रहे|दोबारा\s+बोलिए|फिर\s+से\s+बताइए|हिंदी\s+में\s+बताइए)/iu.test(
-        text
-      );
+    // 6. Service / Problem (keep BOTH problems when caller mentions two; NEVER mistake confirmations or line checks for a health concern!)
     const hasSymptomCue = SYMPTOM_OR_SERVICE_CUE.test(text);
     const isLikelyServiceAnswer =
       !isConfirmationOrAck &&
+      !isQuestionOrMetaSentence &&
       (hasSymptomCue ||
         (!isLineCheckOrMetaQuestion &&
           currentField === 'service' &&
@@ -1471,8 +1611,20 @@ export class CallCollectedState {
         .replace(/\s+(?:karana\s+hai|karwana\s+hai|chahiye|hai|कराना\s+है|करवाना\s+है|है)[.!?।]*$/iu, '')
         .trim();
       if (cleanedService.length >= 3) {
-        const prev = this.details.service;
-        const nextSvc = cleanedService.slice(0, 140);
+        const prev = this.details.service.trim();
+        let nextSvc = cleanedService.slice(0, 220);
+        // If caller already named one problem and adds a second problem without rejecting the first,
+        // keep BOTH in `details.service` instead of dropping either half!
+        if (
+          prev &&
+          !isCorrection &&
+          !isExplicitDecline &&
+          !prev.toLowerCase().includes(nextSvc.toLowerCase()) &&
+          !nextSvc.toLowerCase().includes(prev.toLowerCase()) &&
+          currentField !== 'confirm'
+        ) {
+          nextSvc = `${prev}; ${nextSvc}`.slice(0, 220);
+        }
         const changedAfterLock = Boolean(
           prev && prev !== nextSvc && this.lockedFields.has('service')
         );
@@ -1593,10 +1745,10 @@ export class CallCollectedState {
   }
 
   /**
-   * Synchronizes the currently discussed active doctor from the agent's spoken reply
-   * ONLY while the caller has not yet locked their doctor choice.
-   * NEVER copies phone numbers or overwrites a caller-selected doctor from agent speech
-   * (prevents old-booking data bleed or hallucinated phone readbacks from mutating state).
+   * Records a doctor suggested by the agent WITHOUT silently setting/locking
+   * `details.doctor_name` — the caller MUST say yes or explicitly choose the
+   * doctor before `details.doctor_name` is committed.
+   * NEVER copies phone numbers or overwrites a caller-selected doctor from agent speech.
    */
   ingestAgentUtterance(
     agentText: string,
@@ -1604,7 +1756,6 @@ export class CallCollectedState {
   ): boolean {
     const text = String(agentText || '').trim();
     if (!text) return false;
-    const before = JSON.stringify(this.details);
 
     // Once the caller explicitly chose a doctor in THIS call, NEVER overwrite it from agent speech!
     if (this.lockedFields.has('doctor_name')) {
@@ -1613,20 +1764,27 @@ export class CallCollectedState {
 
     const mentioned = findMentionedActiveDoctors(text, activeDoctors);
     if (mentioned.length === 1) {
-      this.details.doctor_name = mentioned[0].doctor_name;
+      const prevSuggested = this.suggestedDoctorName;
+      this.suggestedDoctorName = mentioned[0].doctor_name;
+      return prevSuggested !== this.suggestedDoctorName;
     } else if (mentioned.length >= 2) {
+      const hadAny = Boolean(this.suggestedDoctorName || this.details.doctor_name);
+      this.suggestedDoctorName = '';
       this.details.doctor_name = '';
+      return hadAny;
     }
 
-    return JSON.stringify(this.details) !== before;
+    return false;
   }
 
-  /** Clears stale doctor_name when multiple doctors are offered and caller hasn't chosen yet. */
+  /** Clears stale unconfirmed doctor_name and suggestion when multiple doctors are offered. */
   clearUnconfirmedDoctor(): boolean {
-    if (this.lockedFields.has('doctor_name') || !this.details.doctor_name) {
+    if (this.lockedFields.has('doctor_name')) {
       return false;
     }
+    const hadAny = Boolean(this.details.doctor_name || this.suggestedDoctorName);
     this.details.doctor_name = '';
-    return true;
+    this.suggestedDoctorName = '';
+    return hadAny;
   }
 }

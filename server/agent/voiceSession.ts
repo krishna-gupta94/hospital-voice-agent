@@ -45,10 +45,12 @@ import { SessionLatencyTracker } from './latencyTracker.ts';
 import {
   buildConfirmationSummary,
   CallCollectedState,
+  resolveDateFromSpeech,
 } from './collectedState.ts';
 import {
   deduplicateReplySentences,
   evaluateReplyCompleteness,
+  isConfirmationSummaryRequest,
   isFalseBookingConfirmationReply,
   isRepeatedGreetingUtterance,
   isUnexpectedCancellationReply,
@@ -56,11 +58,16 @@ import {
 } from './replyCompleteness.ts';
 import {
   CLARIFICATION_LINE,
+  getNextMissingStep,
+  pickCleanStepReplacement,
   PLAIN_STEP_QUESTION,
+  SHORT_STEP_QUESTION,
   SILENCE_BRIDGE_DELAY_MS,
   SILENCE_BRIDGE_LINE,
   validateOutboundSpeech,
+  WAITING_FOR_AGENT_WATCHDOG_MS,
 } from './outboundSpeechGuard.ts';
+import { formatReadableCalendarDate } from './detailExtractor.ts';
 import {
   AGENT_POST_PLAYBACK_ECHO_GUARD_MS,
   buildLiveConnectConfig,
@@ -95,22 +102,28 @@ export interface VoiceAgentSessionOptions {
   followupAppointment?: BookingRecord | null;
   /** Optional injectable Live connect function for deterministic tests. */
   liveConnectFn?: LiveConnectFn;
+  /** Optional 3-second waiting watchdog override (defaults to 3000ms). */
+  waitingWatchdogMs?: number;
+  /** Optional caller utterance settle delay override (defaults to 900ms). */
+  callerSettleMs?: number;
+  /** Optional reference clock for deterministic calendar/weekday resolution in tests. */
+  now?: Date;
 }
 
 const CALLER_UTTERANCE_SETTLE_MS = 900;
-const MAX_RECOVERY_ATTEMPTS_PER_TURN = 2;
+const MAX_RECOVERY_ATTEMPTS_PER_TURN = 3;
 const VOICE_AUDIO_NOTIFY_THROTTLE_MS = 250;
-const TURN_STALL_NUDGE_MS = 9_500;
-const POST_BRIDGE_STALL_NUDGE_MS = 4_500;
+const TURN_STALL_NUDGE_MS = WAITING_FOR_AGENT_WATCHDOG_MS;
+const POST_BRIDGE_STALL_NUDGE_MS = WAITING_FOR_AGENT_WATCHDOG_MS;
 const MAX_RESUMPTION_RECONNECTS = 3;
-const PENDING_RECOVERY_FLUSH_MS = 1_200;
+const PENDING_RECOVERY_FLUSH_MS = 250;
 const INTERRUPTED_RECOVERY_GRACE_MS = 260;
 const MODEL_REPLY_START_ECHO_GUARD_MS = 1_400;
 
 const FIELD_DESCRIPTIONS: Record<IntakeFieldKey, string> = {
   greeting: 'how you can assist them today',
-  name: "the patient's full name",
-  age: "the patient's age",
+  name: "the caller's full name",
+  age: "the caller's age (in second person: Aapki umar kitni hai?)",
   phone: 'their 10-digit mobile number',
   service: 'which health concern or service they need an appointment for',
   doctor: 'which matched doctor they want to book with',
@@ -145,6 +158,10 @@ export class VoiceAgentSession {
   private readonly followupTask: FollowupCallTask | null;
   private readonly followupAppointment: BookingRecord | null;
   private readonly liveConnectFn: LiveConnectFn | null;
+  private readonly waitingWatchdogMs: number;
+  private readonly callerSettleMs: number;
+  private readonly referenceNow: Date | null;
+  private lastCallerSpeechEndedAt = 0;
 
   private readonly controller: ConversationController;
   private readonly startedAt = new Date().toISOString();
@@ -171,6 +188,10 @@ export class VoiceAgentSession {
   private callerLanguage: CallerLanguagePreference = 'hinglish';
   private allowRepeatExplainThisTurn = false;
   private matchedBookingId: string | null = null;
+  private recentCallerUtterances: string[] = [];
+  private summarySpokenForCurrentState = false;
+  private nonYesConfirmAttempts = 0;
+  private finalBookingConfirmationSpoken = false;
 
   private activeCallerDraftId: string | null = null;
   private activeCallerDraft = '';
@@ -219,6 +240,10 @@ export class VoiceAgentSession {
     this.followupTask = options.followupTask ?? null;
     this.followupAppointment = options.followupAppointment ?? null;
     this.liveConnectFn = options.liveConnectFn ?? null;
+    this.waitingWatchdogMs =
+      options.waitingWatchdogMs ?? WAITING_FOR_AGENT_WATCHDOG_MS;
+    this.callerSettleMs = options.callerSettleMs ?? CALLER_UTTERANCE_SETTLE_MS;
+    this.referenceNow = options.now ?? null;
 
     this.latency = new SessionLatencyTracker(this.sessionId, (line) =>
       console.info(line)
@@ -584,7 +609,8 @@ export class VoiceAgentSession {
           !agentSpeaking &&
           this.controller.getState() === 'CALLER_SPEAKING'
         ) {
-          this.scheduleCallerDraftSettle(CALLER_UTTERANCE_SETTLE_MS);
+          this.lastCallerSpeechEndedAt = nowMs;
+          this.scheduleCallerDraftSettle(this.callerSettleMs);
         }
       }
 
@@ -627,9 +653,10 @@ export class VoiceAgentSession {
 
     this.transport.onCallerSpeechEnd(() => {
       if (this.stopped) return;
+      this.lastCallerSpeechEndedAt = Date.now();
       if (this.controller.getState() === 'CALLER_SPEAKING') {
         // Respect patient Hindi pause window before marking caller turn complete
-        this.scheduleCallerDraftSettle(CALLER_UTTERANCE_SETTLE_MS);
+        this.scheduleCallerDraftSettle(this.callerSettleMs);
       }
     });
 
@@ -891,7 +918,7 @@ export class VoiceAgentSession {
       },
     });
 
-    this.scheduleCallerDraftSettle(CALLER_UTTERANCE_SETTLE_MS);
+    this.scheduleCallerDraftSettle(this.callerSettleMs);
   }
 
   private scheduleCallerDraftSettle(delayMs: number): void {
@@ -937,10 +964,15 @@ export class VoiceAgentSession {
     this.processSettledCallerUtterance(draft);
   }
 
+  private getNowDate(): Date {
+    return this.referenceNow ?? new Date();
+  }
+
   private processSettledCallerUtterance(utterance: string): void {
     const preField = this.controller.getCurrentField();
     this.callerLanguage = detectCallerLanguage(utterance, this.callerLanguage);
     const isRepeatOrTranslate = isCallerRepeatOrLanguageRequest(utterance);
+    this.recentCallerUtterances = [...this.recentCallerUtterances.slice(-4), utterance];
 
     // Handle 5-second post-completion CLOSING state first
     if (this.controller.getState() === 'CLOSING') {
@@ -950,17 +982,22 @@ export class VoiceAgentSession {
       }
     }
 
-    // Instant state capture (Devanagari + trailing-"hai" cleanup, forward-only locks,
-    // and caller-volunteered single-field change detection)
+    // Instant state capture BEFORE any outbound speech guard runs
+    // (Devanagari + weekday date resolution, name question guard, doctor confirmation, multi-problem preservation)
     const capture = this.collectedState.ingestCallerUtterance(
       utterance,
       preField,
-      this.activeDoctors
+      this.activeDoctors,
+      this.getNowDate()
     );
 
     const pendingChange = this.collectedState.getPendingFieldChange();
-    if (pendingChange && this.controller.isConfirmationLocked()) {
-      this.controller.unlockForSingleFieldChange(pendingChange.field);
+    if (pendingChange) {
+      this.summarySpokenForCurrentState = false;
+      this.nonYesConfirmAttempts = 0;
+      if (this.controller.isConfirmationLocked()) {
+        this.controller.unlockForSingleFieldChange(pendingChange.field);
+      }
     }
 
     // If caller confirmed at confirm step (or confirmed single-field change), lock confirmation
@@ -969,6 +1006,7 @@ export class VoiceAgentSession {
       this.collectedState.getDetails().confirmed &&
       !this.slotConflictActive
     ) {
+      this.nonYesConfirmAttempts = 0;
       this.collectedState.markConfirmedByCaller();
       if (this.controller.getPendingChangeField() !== null) {
         this.controller.confirmSingleFieldChange();
@@ -1014,7 +1052,7 @@ export class VoiceAgentSession {
     }
 
     // Caller finished a genuine meaningful turn — cancel any stale interrupted-turn recovery,
-    // start latency measurement, and arm bridging/anti-stall timers
+    // start latency measurement, and arm 3-second waiting watchdog
     this.clearInterruptedRecoveryTimer();
     this.currentTurnInterruptedByServer = false;
     this.allowRepeatExplainThisTurn = isRepeatOrTranslate;
@@ -1024,8 +1062,42 @@ export class VoiceAgentSession {
     this.pauseTracker.resetTurn();
     this.latency.markCallerTurnEnded(this.controller.getCurrentField());
     this.controller.onCallerSpeechEnded();
+
+    // Non-yes / unrelated reply after summary was spoken (e.g. "WhatsApp hai"):
+    // NEVER save — ask once more ("Kya ye jaankari sahi hai?"), then offer callback!
+    if (
+      preField === 'confirm' &&
+      this.summarySpokenForCurrentState &&
+      !this.savedBooking &&
+      !updatedDetails.confirmed &&
+      !pendingChange &&
+      !capture.changed
+    ) {
+      this.nonYesConfirmAttempts += 1;
+      const callbackNum = this.settings.human_callback_number.trim();
+      const callbackOffer = callbackNum
+        ? `Koi baat nahi, hamari reception team aapko ${callbackNum} se callback kar legi. Dhanyavaad!`
+        : 'Koi baat nahi, hamari reception team aapko thodi der mein callback kar legi. Dhanyavaad!';
+      const nextPrompt =
+        this.nonYesConfirmAttempts === 1
+          ? `The caller did NOT confirm the summary (they said "${utterance}"). Do NOT call save_booking. Ask ONLY this short confirmation question once more verbatim: "Kya ye jaankari sahi hai?" ${this.getLanguageDirective()}`
+          : `The caller still did not confirm the booking. Do NOT call save_booking. Politely offer a reception callback by speaking ONLY this line verbatim: "${callbackOffer}" ${this.getLanguageDirective()}`;
+      this.controller.beginForcedCleanStepLineTurn();
+      this.sendClientContent(nextPrompt, true);
+      this.armTurnStallTimer(this.waitingWatchdogMs);
+      return;
+    }
+
     this.armBridgingTimer();
-    this.armTurnStallTimer(TURN_STALL_NUDGE_MS);
+    const elapsedSinceSpeechEnd =
+      this.lastCallerSpeechEndedAt > 0
+        ? Math.max(0, Date.now() - this.lastCallerSpeechEndedAt)
+        : 0;
+    const remainingWatchdogMs =
+      elapsedSinceSpeechEnd > 0 && elapsedSinceSpeechEnd < this.waitingWatchdogMs
+        ? Math.max(400, this.waitingWatchdogMs - elapsedSinceSpeechEnd - 100)
+        : Math.max(400, this.waitingWatchdogMs - 100);
+    this.armTurnStallTimer(remainingWatchdogMs);
   }
 
   private handleOutputTranscriptionChunk(chunk: string): void {
@@ -1073,8 +1145,38 @@ export class VoiceAgentSession {
       return;
     }
 
-    // Run ConversationController + Fix #5 OutboundSpeechGuard checks
-    const check = this.controller.checkModelUtteranceText(sanitized);
+    // Run ConversationController + Fix #5 / Dec 12 OutboundSpeechGuard checks
+    let check = this.controller.checkModelUtteranceText(sanitized);
+
+    // Fix 3 safeguard: if `invented_date_readback` fired because `state.date` was empty
+    // while the agent spoke a date matching what the caller JUST said (e.g. "Thursday" -> "17 Dec"),
+    // capture it into `collectedState.date` immediately and ALLOW the readback instead of blocking into silence!
+    if (
+      check.suppress &&
+      check.reason === 'invented_date_readback' &&
+      !details.date.trim()
+    ) {
+      const spokenIso = resolveDateFromSpeech(sanitized, this.getNowDate());
+      const recentCallerJoined = this.recentCallerUtterances.slice(-2).join(' ');
+      if (
+        spokenIso &&
+        this.collectedState.captureDateFromCallerIfMatch(
+          spokenIso,
+          recentCallerJoined,
+          this.getNowDate()
+        )
+      ) {
+        const nextDetails = this.collectedState.getDetails();
+        this.controller.syncDetails(nextDetails);
+        this.syncControllerGuardContext();
+        this.transport.sendEvent({ type: 'details', details: nextDetails });
+        this.syncHub.notifyCallDetailsUpdated(this.buildActiveCallSnapshot());
+        // Reset dropped turn flag and re-check with updated state
+        this.controller.beginForcedCleanStepLineTurn();
+        check = this.controller.checkModelUtteranceText(sanitized);
+      }
+    }
+
     if (check.suppress) {
       if (
         check.reason === 'turn_already_dropped' ||
@@ -1116,7 +1218,10 @@ export class VoiceAgentSession {
       reason === 'unexpected_cancellation_branch' ||
       reason === 'false_booking_confirmation' ||
       reason === 'invented_phone_readback' ||
-      reason === 'mismatched_phone_readback';
+      reason === 'mismatched_phone_readback' ||
+      reason === 'third_person_address' ||
+      reason === 'invented_doctor_praise' ||
+      reason === 'unsent_confirmation_promise';
 
     // Never cut off audio mid-sentence into dead silence once recovery budget is exhausted
     // for non-critical conversational guards.
@@ -1130,7 +1235,15 @@ export class VoiceAgentSession {
     this.suppressCurrentTurnUntilComplete = true;
     this.agentAudioActuallyPlaying = false;
     this.transport.sendEvent({ type: 'interrupted' });
-    this.pendingRecoveryTrigger = { reason, replacement };
+    const safeReplacement =
+      replacement ||
+      pickCleanStepReplacement(
+        this.controller.getCurrentField(),
+        this.collectedState.getDetails(),
+        this.controller.getClarificationUsedForStep(),
+        false
+      );
+    this.pendingRecoveryTrigger = { reason, replacement: safeReplacement };
     this.clearPendingRecoveryFlushTimer();
     this.pendingRecoveryFlushTimer = setTimeout(() => {
       this.pendingRecoveryFlushTimer = null;
@@ -1154,11 +1267,10 @@ export class VoiceAgentSession {
     // Close out the suppressed controller turn cleanly BEFORE starting recovery
     this.controller.onGeminiTurnComplete('');
 
-    if (pending && this.recoveryAttemptsThisTurn < MAX_RECOVERY_ATTEMPTS_PER_TURN) {
+    if (pending) {
+      // ALWAYS speak one clean replacement line when the guard blocks a line — NEVER dead air!
       this.triggerGuardRecovery(pending.reason, pending.replacement);
     } else {
-      // Recovery budget exhausted or no pending trigger: exit AGENT_SPEAKING cleanly
-      // so the caller's mic is NEVER muted and "हेलो-हेलो" / "क्या हुआ?" is heard immediately!
       this.awaitingPostToolAudio = false;
       this.clearBridgingTimer();
       this.clearTurnStallTimer();
@@ -1277,7 +1389,9 @@ export class VoiceAgentSession {
         hospitalCallbackNumber: this.settings.human_callback_number,
         isSlotConflictTurn: this.isSlotConflictTurn,
         lastCallerInvalidPhoneDigits: this.collectedState.getLastCallerInvalidPhoneDigits(),
+        clarificationUsedForStep: this.controller.getClarificationUsedForStep(),
         isStreaming: false,
+        now: this.getNowDate(),
       });
       if (
         !verdict.allowed &&
@@ -1299,6 +1413,24 @@ export class VoiceAgentSession {
 
     const finalClean = deduplicateReplySentences(rawDraft).cleaned;
     if (!done.wasSuppressed && finalClean) {
+      // Record suggested doctor (WITHOUT auto-locking details.doctor_name) so caller's "yes" locks it
+      this.collectedState.ingestAgentUtterance(finalClean, this.activeDoctors);
+
+      // Track when the confirmation summary has been spoken to the caller
+      if (
+        currentField === 'confirm' &&
+        !this.savedBooking &&
+        (isConfirmationSummaryRequest(finalClean) ||
+          /jaankari\s+sahi|sab\s+sahi|जानकारी\s+सही|सब\s+सही/iu.test(finalClean))
+      ) {
+        this.summarySpokenForCurrentState = true;
+      }
+
+      // Track that final booking confirmation was spoken once
+      if (this.savedBooking && !this.finalBookingConfirmationSpoken) {
+        this.finalBookingConfirmationSpoken = true;
+      }
+
       const entryId =
         this.activeAgentDraftId ||
         `agent-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -1392,6 +1524,16 @@ export class VoiceAgentSession {
           }
         } else if (isScheduleOrAvailabilityLookup) {
           this.isSlotConflictTurn = true;
+          if (
+            toolName === 'get_doctors_for_problem' &&
+            typeof result.response.suggested_doctor === 'string' &&
+            result.response.suggested_doctor.trim()
+          ) {
+            // Store suggested doctor WITHOUT setting/locking details.doctor_name until caller says yes!
+            this.collectedState.setSuggestedDoctorName(
+              result.response.suggested_doctor.trim()
+            );
+          }
         }
 
         if (result.foundBookings) {
@@ -1504,7 +1646,7 @@ export class VoiceAgentSession {
 
     try {
       this.liveSession.sendToolResponse({ functionResponses });
-      this.armTurnStallTimer(TURN_STALL_NUDGE_MS);
+      this.armTurnStallTimer(this.waitingWatchdogMs);
     } catch (err) {
       console.error(
         `[VoiceSession ${this.sessionId}] sendToolResponse error:`,
@@ -1534,14 +1676,42 @@ export class VoiceAgentSession {
     return `The caller wants to RESCHEDULE an existing appointment (do NOT ask age or problem, and NEVER call save_booking to create a new booking). Ask for their registered phone number or name if not checked yet, call find_booking to list ALL active appointments, confirm which one to move plus the new date/time, and call update_booking. ${langRule}`;
   }
 
+  private buildCleanLineForCurrentStep(
+    field: IntakeFieldKey,
+    details: CollectedDetails,
+    preferredReplacement?: string
+  ): string {
+    if (this.savedBooking) {
+      const readableDate = formatReadableCalendarDate(
+        this.savedBooking.appointment_date
+      );
+      return `Aapki appointment ${this.savedBooking.doctor_name || getSpokenHospitalName(this.settings)} ke saath ${readableDate} ko ${this.savedBooking.appointment_time} par book ho gayi hai. Dhanyavaad!`;
+    }
+    if (
+      preferredReplacement &&
+      preferredReplacement.trim() &&
+      !(
+        preferredReplacement === CLARIFICATION_LINE &&
+        this.controller.hasClarificationBeenUsed(field)
+      )
+    ) {
+      return preferredReplacement.trim();
+    }
+    const targetStep = getNextMissingStep(details, field);
+    if (targetStep === 'confirm') {
+      return `${buildConfirmationSummary(details)} — Kya ye jaankari sahi hai?`;
+    }
+    return SHORT_STEP_QUESTION[targetStep] || PLAIN_STEP_QUESTION[targetStep];
+  }
+
   private triggerIncompleteReplyRecovery(
     partialText: string,
     field: IntakeFieldKey
   ): void {
     this.recoveryAttemptsThisTurn += 1;
-    this.controller.beginRecoveryTurn();
+    this.controller.beginForcedCleanStepLineTurn();
     const details = this.collectedState.getDetails();
-    const stepQuestion = PLAIN_STEP_QUESTION[field];
+    const cleanStepLine = this.buildCleanLineForCurrentStep(field, details);
     const langRule = this.getLanguageDirective();
     const isExistingFlow =
       details.intent === 'reschedule' ||
@@ -1551,25 +1721,19 @@ export class VoiceAgentSession {
       ? `Your previous reply ("${partialText}") cut off mid-sentence. Clearly and politely finish explaining the unavailable slot for ${details.doctor_name || 'the doctor'} and ask the caller for an alternative date or time in ONE complete natural sentence. ${langRule}`
       : isExistingFlow
         ? `Your previous reply ("${partialText}") cut off mid-sentence. Finish your reply cleanly in 1-2 complete natural sentences. ${this.buildExistingBookingGuidance(details)}`
-        : field === 'confirm'
-          ? `Your previous reply ("${partialText}") cut off mid-sentence. Speak a complete, clear 1-sentence confirmation summary using ONLY these captured details: ${buildConfirmationSummary(details)} and ask "Kya ye sab sahi hai?" ${langRule}`
-          : `Your previous reply ("${partialText}") cut off mid-sentence. Speak ONE complete, natural sentence for the current step (${FIELD_DESCRIPTIONS[field]}), for example: "${stepQuestion}". ${langRule}`;
+        : `Your previous reply ("${partialText}") was incomplete and discarded. Speak ONLY this complete, natural second-person sentence verbatim: "${cleanStepLine}". ${langRule}`;
     this.sendClientContent(prompt, true);
-    this.armTurnStallTimer(POST_BRIDGE_STALL_NUDGE_MS);
+    this.armTurnStallTimer(this.waitingWatchdogMs);
   }
 
   private triggerGuardRecovery(reason: string, replacement?: string): void {
-    if (this.recoveryAttemptsThisTurn >= MAX_RECOVERY_ATTEMPTS_PER_TURN) {
-      this.awaitingPostToolAudio = false;
-      this.clearBridgingTimer();
-      this.clearTurnStallTimer();
-      this.controller.abortSuppressedTurnToWaiting();
-      return;
-    }
     this.recoveryAttemptsThisTurn += 1;
     this.activeAgentDraft = '';
     this.activeAgentDraftId = null;
-    this.controller.beginRecoveryTurn();
+
+    // ALWAYS unlock a server-mandated forced clean step line turn so the replacement
+    // line is spoken cleanly and NEVER re-blocked into silent dead air!
+    this.controller.beginForcedCleanStepLineTurn();
 
     const field = this.controller.getCurrentField();
     const details = this.collectedState.getDetails();
@@ -1579,27 +1743,27 @@ export class VoiceAgentSession {
       details.intent === 'cancel' ||
       details.intent === 'inquiry';
 
-    if (reason === 'step_question_already_asked') {
-      const line = replacement || CLARIFICATION_LINE;
-      this.sendClientContent(
-        `That question was already asked once. Speak ONLY this short polite clarification line verbatim and finish the complete sentence: "${line}". ${langRule}`,
-        true
-      );
-      this.armTurnStallTimer(POST_BRIDGE_STALL_NUDGE_MS);
-      return;
-    }
-
-    if (
+    const cleanReplacement =
       !isExistingFlow &&
       reason === 'out_of_order_step' &&
       field === 'name' &&
       !details.name
+        ? 'Ji, kripya apna poora naam aur surname bata dijiye.'
+        : this.buildCleanLineForCurrentStep(field, details, replacement);
+
+    if (
+      reason === 'step_question_already_asked' ||
+      reason === 'locked_field_reask' ||
+      reason === 'out_of_order_step' ||
+      reason === 'third_person_address' ||
+      reason === 'invented_doctor_praise' ||
+      reason === 'unsent_confirmation_promise'
     ) {
       this.sendClientContent(
-        `The patient's full name (first name and surname) has not been captured yet. Do NOT ask age yet — warmly ask for their full name (including surname) in ONE complete natural sentence, for example: "Ji, kripya apna poora naam aur surname bata dijiye." ${langRule}`,
+        `Your previous line was blocked (${reason}). Immediately speak ONLY this single clean, complete second-person sentence verbatim: "${cleanReplacement}". ${langRule}`,
         true
       );
-      this.armTurnStallTimer(POST_BRIDGE_STALL_NUDGE_MS);
+      this.armTurnStallTimer(this.waitingWatchdogMs);
       return;
     }
 
@@ -1614,14 +1778,13 @@ export class VoiceAgentSession {
       reason === 'mismatched_time_readback'
     ) {
       const safePhone = details.phone || '(not captured yet)';
-      const stepContext = isExistingFlow
-        ? this.buildExistingBookingGuidance(details)
-        : `Now respond cleanly for ${FIELD_DESCRIPTIONS[field]} in ONE complete short sentence. ${langRule}`;
       this.sendClientContent(
-        `Correction: NEVER invent or alter digits, dates, or times. Use ONLY verified captured state or find_booking results: name="${details.name}", age="${details.age}", phone="${safePhone}", problem="${details.service}", doctor="${details.doctor_name}", date="${details.date}", time="${details.time}". ${stepContext}`,
+        isExistingFlow
+          ? `Correction: NEVER invent or alter digits, dates, or times. ${this.buildExistingBookingGuidance(details)}`
+          : `Correction: NEVER invent or alter digits, dates, or times (verified state: name="${details.name}", age="${details.age}", phone="${safePhone}", problem="${details.service}", doctor="${details.doctor_name}", date="${details.date}", time="${details.time}"). Immediately speak ONLY this clean single line verbatim: "${cleanReplacement}". ${langRule}`,
         true
       );
-      this.armTurnStallTimer(POST_BRIDGE_STALL_NUDGE_MS);
+      this.armTurnStallTimer(this.waitingWatchdogMs);
       return;
     }
 
@@ -1631,22 +1794,31 @@ export class VoiceAgentSession {
     ) {
       this.sendClientContent(
         isExistingFlow
-          ? `Your phrasing repeated your previous turn. Acknowledge the caller's latest response freshly in DIFFERENT words. ${this.buildExistingBookingGuidance(details)}`
-          : `Your phrasing repeated your previous turn. Acknowledge the caller's latest response freshly in DIFFERENT words and advance smoothly to ${FIELD_DESCRIPTIONS[field]} in ONE complete short sentence. ${langRule}`,
+          ? `Your phrasing repeated your previous turn. Respond freshly in DIFFERENT words. ${this.buildExistingBookingGuidance(details)}`
+          : `Speak ONLY this clean, complete short line for the current step verbatim: "${cleanReplacement}". ${langRule}`,
         true
       );
-      this.armTurnStallTimer(POST_BRIDGE_STALL_NUDGE_MS);
+      this.armTurnStallTimer(this.waitingWatchdogMs);
       return;
     }
 
     if (reason === 'confirmation_already_locked') {
+      if (this.savedBooking && this.finalBookingConfirmationSpoken) {
+        this.awaitingPostToolAudio = false;
+        this.clearBridgingTimer();
+        this.clearTurnStallTimer();
+        this.controller.abortSuppressedTurnToWaiting();
+        return;
+      }
       this.sendClientContent(
         isExistingFlow
-          ? `The caller has ALREADY confirmed. Immediately call ${details.intent === 'cancel' ? 'cancel_booking' : 'update_booking'} if not yet saved, or briefly confirm the updated appointment. ${langRule}`
-          : `The caller has ALREADY confirmed. Do NOT repeat the summary or ask to confirm again. Immediately call save_booking if not yet saved, or briefly confirm the saved appointment and ask if they need anything else. ${langRule}`,
+          ? `The caller has ALREADY confirmed. Immediately call ${details.intent === 'cancel' ? 'cancel_booking' : 'update_booking'} if not yet saved, or briefly confirm the updated appointment once. ${langRule}`
+          : this.savedBooking
+            ? `Speak the final booking confirmation ONCE verbatim: "${cleanReplacement}". ${langRule}`
+            : `The caller has ALREADY confirmed. Do NOT repeat the summary. Immediately call save_booking now. ${langRule}`,
         true
       );
-      this.armTurnStallTimer(POST_BRIDGE_STALL_NUDGE_MS);
+      this.armTurnStallTimer(this.waitingWatchdogMs);
       return;
     }
 
@@ -1654,12 +1826,10 @@ export class VoiceAgentSession {
       ? `The previously requested slot is unavailable. Politely inform the caller and ask for an alternative available date or time in ONE complete short sentence. ${langRule}`
       : isExistingFlow
         ? this.buildExistingBookingGuidance(details)
-        : field === 'confirm'
-          ? `Read the exact captured summary ONCE (${buildConfirmationSummary(details)}) and ask "Kya ye sab sahi hai?" ${langRule}`
-          : `Continue smoothly on the current step (${FIELD_DESCRIPTIONS[field]}) in ONE complete natural sentence without repeating the greeting or mentioning cancellation. Example: "${PLAIN_STEP_QUESTION[field]}". ${langRule}`;
+        : `Speak ONLY this clean, complete second-person line verbatim: "${cleanReplacement}". ${langRule}`;
 
     this.sendClientContent(guidance, true);
-    this.armTurnStallTimer(POST_BRIDGE_STALL_NUDGE_MS);
+    this.armTurnStallTimer(this.waitingWatchdogMs);
   }
 
   private armBridgingTimer(): void {
@@ -1667,12 +1837,15 @@ export class VoiceAgentSession {
     this.bridgingTimer = setTimeout(() => {
       this.bridgingTimer = null;
       if (this.stopped || this.currentTurnHadAudio) return;
+      // Only use the slow bridging line when a DB tool is actively in flight;
+      // normal waiting is handled by the 3-second waiting watchdog!
+      if (!this.pendingToolCallInFlight) return;
       if (!this.controller.allowBridgingOutput()) return;
       this.sendClientContent(
         `Speak ONLY this single short bridging line naturally: "${SILENCE_BRIDGE_LINE}"`,
         true
       );
-      this.armTurnStallTimer(POST_BRIDGE_STALL_NUDGE_MS);
+      this.armTurnStallTimer(this.waitingWatchdogMs);
     }, SILENCE_BRIDGE_DELAY_MS);
   }
 
@@ -1683,6 +1856,12 @@ export class VoiceAgentSession {
     }
   }
 
+  /**
+   * 3-second waiting watchdog:
+   * If no agent audio has played for `waitingWatchdogMs` (default 3,000 ms) after
+   * the caller's turn ended or a guard recovery was queued, speak the current step's
+   * clean short question ONCE so the caller NEVER experiences dead air > 3 seconds.
+   */
   private armTurnStallTimer(delayMs: number): void {
     this.clearTurnStallTimer();
     this.turnStallTimer = setTimeout(() => {
@@ -1692,7 +1871,6 @@ export class VoiceAgentSession {
       }
       this.stallNudgesThisTurn += 1;
       if (this.stallNudgesThisTurn > 2) {
-        // Bounded stall recovery: never leave AGENT_SPEAKING stuck if Gemini stays silent
         this.awaitingPostToolAudio = false;
         this.controller.abortSuppressedTurnToWaiting();
         return;
@@ -1703,14 +1881,15 @@ export class VoiceAgentSession {
         details.intent === 'reschedule' ||
         details.intent === 'cancel' ||
         details.intent === 'inquiry';
-      this.controller.beginRecoveryTurn();
+      const shortLine = this.buildCleanLineForCurrentStep(field, details);
+      this.controller.beginForcedCleanStepLineTurn();
       this.sendClientContent(
         isExistingFlow
-          ? `The caller is waiting for your reply. ${this.buildExistingBookingGuidance(details)}`
-          : `The caller is waiting for your reply. Respond naturally in 1 complete short sentence for the current step (${FIELD_DESCRIPTIONS[field]}). ${this.getLanguageDirective()}`,
+          ? `The caller has been waiting 3 seconds. Immediately respond in 1 short natural sentence. ${this.buildExistingBookingGuidance(details)}`
+          : `The caller has been waiting 3 seconds with no audio. Immediately speak ONLY this clean short second-person line verbatim: "${shortLine}". ${this.getLanguageDirective()}`,
         true
       );
-      this.armTurnStallTimer(POST_BRIDGE_STALL_NUDGE_MS);
+      this.armTurnStallTimer(this.waitingWatchdogMs);
     }, delayMs);
   }
 
@@ -1724,16 +1903,60 @@ export class VoiceAgentSession {
   private handleSilenceAction(action: SilenceAction): void {
     if (this.stopped) return;
     if (action.kind === 'reminder') {
+      const field = action.field;
+      // On confirm step after summary, ask "Kya ye jaankari sahi hai?" once more (never save on silence!)
+      if (field === 'confirm' && this.summarySpokenForCurrentState && !this.savedBooking) {
+        this.nonYesConfirmAttempts += 1;
+        this.sendClientContent(
+          `The caller has been silent after the summary. Do NOT save the booking. Ask ONLY this line verbatim: "Kya ye jaankari sahi hai?"`,
+          true
+        );
+        return;
+      }
+      // Cap "Sorry, sunai nahi diya" to at most ONCE per step; after that ask short step question directly!
+      const line = !this.controller.hasClarificationBeenUsed(field)
+        ? CLARIFICATION_LINE
+        : SHORT_STEP_QUESTION[field] || PLAIN_STEP_QUESTION[field];
       this.sendClientContent(
-        `The caller has been silent for 10 seconds. Gently speak ONLY this short check-in: "${CLARIFICATION_LINE}"`,
+        `The caller has been silent for 10 seconds. Gently speak ONLY this short check-in verbatim: "${line}"`,
         true
       );
     } else if (action.kind === 'wait_notice') {
+      if (
+        action.field === 'confirm' &&
+        this.summarySpokenForCurrentState &&
+        !this.savedBooking
+      ) {
+        const callbackNum = this.settings.human_callback_number.trim();
+        const callbackOffer = callbackNum
+          ? `Koi baat nahi, hamari reception team aapko ${callbackNum} se callback kar legi. Dhanyavaad!`
+          : 'Koi baat nahi, hamari reception team aapko thodi der mein callback kar legi. Dhanyavaad!';
+        this.sendClientContent(
+          `The caller still did not confirm. Do NOT save the booking. Politely speak ONLY this callback line verbatim: "${callbackOffer}"`,
+          true
+        );
+        return;
+      }
       this.sendClientContent(
         `The caller is still silent. Say politely in 1 short sentence: "Main line par hoon, jab aap ready hon tab batayein."`,
         true
       );
     } else if (action.kind === 'inactivity_warning') {
+      if (
+        action.field === 'confirm' &&
+        this.summarySpokenForCurrentState &&
+        !this.savedBooking
+      ) {
+        const callbackNum = this.settings.human_callback_number.trim();
+        const callbackOffer = callbackNum
+          ? `Koi baat nahi, hamari reception team aapko ${callbackNum} se callback kar legi. Dhanyavaad!`
+          : 'Koi baat nahi, hamari reception team aapko thodi der mein callback kar legi. Dhanyavaad!';
+        this.sendClientContent(
+          `The caller did not confirm the summary. Do NOT save the booking. Speak ONLY this callback line verbatim: "${callbackOffer}"`,
+          true
+        );
+        return;
+      }
       this.sendClientContent(
         `Speak this polite inactivity warning verbatim: "${action.warningLine}"`,
         true
@@ -1808,6 +2031,7 @@ export class VoiceAgentSession {
       isSlotConflictTurn: this.isSlotConflictTurn,
       lastCallerInvalidPhoneDigits:
         this.collectedState.getLastCallerInvalidPhoneDigits(),
+      now: this.getNowDate(),
     });
   }
 

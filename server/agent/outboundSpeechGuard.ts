@@ -2,7 +2,12 @@ import type { BookingRecord, CollectedDetails } from '../../shared/types.ts';
 import type { IntakeFieldKey } from './conversationController.ts';
 import type { LockableField } from './collectedState.ts';
 import { resolveDateFromSpeech } from './collectedState.ts';
-import { normalizePhoneDigits } from './detailExtractor.ts';
+import {
+  isFullName,
+  isValidPhone,
+  normalizePhoneDigits,
+  parseAge,
+} from './detailExtractor.ts';
 import {
   detectAskedFieldInAgentText,
   isConfirmationSummaryRequest,
@@ -15,8 +20,11 @@ export const CLARIFICATION_LINE =
 
 export const SILENCE_BRIDGE_LINE = 'Ek second, check kar rahi hoon…';
 
-/** Delay before emitting the single allowed bridging line when response/tool takes long (6-8s). */
+/** Delay before emitting the single allowed bridging line when a DB tool takes long. */
 export const SILENCE_BRIDGE_DELAY_MS = 6_500;
+
+/** Max waiting silence before the server speaks the current step's short question once. */
+export const WAITING_FOR_AGENT_WATCHDOG_MS = 3_000;
 
 export const STRICT_STEP_ORDER: readonly IntakeFieldKey[] = [
   'name',
@@ -32,13 +40,25 @@ export const STRICT_STEP_ORDER: readonly IntakeFieldKey[] = [
 export const PLAIN_STEP_QUESTION: Record<IntakeFieldKey, string> = {
   greeting: 'Namaste, main aapki kya madad kar sakti hoon?',
   name: 'Kripya apna poora naam batayein.',
-  age: 'Kripya patient ki umar batayein.',
+  age: 'Aapki umar kitni hai?',
   phone: 'Kripya apna 10-digit mobile number batayein.',
   service: 'Aapko kis pareshani ya problem ke liye appointment chahiye?',
   doctor: 'Aap kis doctor se milna chahenge?',
   date: 'Aapko kis tareekh ya din ki appointment chahiye?',
   time: 'Aapko kis samay ka slot chahiye?',
-  confirm: 'Kya ye saari details sahi hain? Kya main appointment confirm kar doon?',
+  confirm: 'Kya ye jaankari sahi hai?',
+};
+
+export const SHORT_STEP_QUESTION: Record<IntakeFieldKey, string> = {
+  greeting: 'Namaste, main aapki kya madad kar sakti hoon?',
+  name: 'Kripya apna poora naam batayein.',
+  age: 'Aapki umar kitni hai?',
+  phone: 'Aapka 10-digit mobile number batayein.',
+  service: 'Aapko kya pareshani hai?',
+  doctor: 'Aap kis doctor se milna chahenge?',
+  date: 'Kis tareekh ko aana chahenge?',
+  time: 'Kis samay aana chahenge?',
+  confirm: 'Kya ye jaankari sahi hai?',
 };
 
 export type OutboundGuardViolationReason =
@@ -52,7 +72,10 @@ export type OutboundGuardViolationReason =
   | 'single_field_reconfirm_only'
   | 'locked_field_reask'
   | 'out_of_order_step'
-  | 'step_question_already_asked';
+  | 'step_question_already_asked'
+  | 'third_person_address'
+  | 'invented_doctor_praise'
+  | 'unsent_confirmation_promise';
 
 export interface OutboundSpeechGuardInput {
   text: string;
@@ -71,6 +94,8 @@ export interface OutboundSpeechGuardInput {
   isStreaming?: boolean;
   /** Raw 6-12 digit invalid phone sequence the caller just spoke (e.g. accidental 9 digits). */
   lastCallerInvalidPhoneDigits?: string;
+  /** Steps for which "Sorry, sunai nahi diya" has already been spoken once (max 1 per step). */
+  clarificationUsedForStep?: ReadonlySet<IntakeFieldKey>;
   now?: Date;
 }
 
@@ -81,6 +106,80 @@ export interface OutboundSpeechGuardResult {
   replacement?: string;
   detail?: string;
 }
+
+export function isFieldValidlyCaptured(
+  details: CollectedDetails,
+  field: IntakeFieldKey
+): boolean {
+  switch (field) {
+    case 'greeting':
+      return true;
+    case 'name':
+      return isFullName(details.name);
+    case 'age':
+      return parseAge(details.age) !== null;
+    case 'phone':
+      return isValidPhone(details.phone);
+    case 'service':
+      return details.service.trim().length > 0;
+    case 'doctor':
+      return details.doctor_name.trim().length > 0;
+    case 'date':
+      return /^\d{4}-\d{2}-\d{2}$/.test(details.date.trim());
+    case 'time':
+      return details.time.trim().length > 0;
+    case 'confirm':
+      return Boolean(details.confirmed);
+    default:
+      return false;
+  }
+}
+
+export function getNextMissingStep(
+  details: CollectedDetails,
+  fallback: IntakeFieldKey = 'name'
+): IntakeFieldKey {
+  for (const step of STRICT_STEP_ORDER) {
+    if (!isFieldValidlyCaptured(details, step)) {
+      return step;
+    }
+  }
+  return fallback;
+}
+
+/**
+ * Always returns one clean, complete, second-person Hindi line for the caller.
+ * Caps "Sorry, sunai nahi diya" to at most ONCE per step; after that, asks the
+ * short step question directly.
+ */
+export function pickCleanStepReplacement(
+  currentStep: IntakeFieldKey,
+  details: CollectedDetails,
+  clarificationUsedForStep?: ReadonlySet<IntakeFieldKey>,
+  preferClarification = false
+): string {
+  const targetStep = isFieldValidlyCaptured(details, currentStep)
+    ? getNextMissingStep(details, currentStep)
+    : currentStep;
+
+  if (
+    preferClarification &&
+    targetStep === currentStep &&
+    !clarificationUsedForStep?.has(currentStep)
+  ) {
+    return CLARIFICATION_LINE;
+  }
+  return SHORT_STEP_QUESTION[targetStep] || PLAIN_STEP_QUESTION[targetStep];
+}
+
+const THIRD_PERSON_CALLER_ADDRESS_CUE =
+  /\b(?:patient\s+k(?:i|a|e)\s+(?:umar|umr|age|naam|name|number|mobile|phone|pareshani|problem|samasya))\b|पेशेंट\s+क(?:ी|ा|े)\s+(?:उम्र|उमर|नाम|नंबर|मोबाइल|परेशानी|समस्या)/iu;
+
+const INVENTED_DOCTOR_PRAISE_CUE =
+  /\b(?:best\s+hain|sabse\s+(?:acche|achhe|badiya|badhiya|best)\s+(?:doctor|dr|hain)|top\s+doctor|highly\s+recommended|number\s+(?:1|one)\s+doctor|best\s+doctor)\b|सबसे\s+अच्छे\s+(?:डॉक्टर|हैं)|बेस्ट\s+(?:डॉक्टर|हैं)/iu;
+
+const UNSENT_CONFIRMATION_PROMISE_CUE =
+  /\b(?:(?:whatsapp|sms|message|msg|text)\s+(?:par|pe|mein|me|bhi)?\s*(?:confirmation|confirm|details|detail|bhej\s+(?:diya|denge|dungi|doongi|di)|aa\s+jayega|mil\s+jayega|send\s+kar)|confirmation\s+(?:message|sms|whatsapp)\s+(?:bhej|aa|mil|send))\b|(?:व्हाट्सऐप|व्हाट्सएप|एसएमएस|मैसेज)\s+(?:पर|पे|में)\s*(?:कन्फर्मेशन|मैसेज|डिटेल|भेज|आ\s+जाएगा|मिल\s+जाएगा)/iu;
 
 const DEVANAGARI_DIGITS: Record<string, string> = {
   '०': '0',
@@ -127,12 +226,19 @@ export function extractPhoneDigitSequences(
   const ascii = toAsciiDigits(rawText);
   if (!ascii) return [];
 
-  // Strip unambiguous non-phone tokens before scanning digit runs
+  // Strip unambiguous non-phone tokens (booking IDs, ISO dates, times, fees, ages) before scanning digit runs
   const scrubbed = ascii
     .replace(/\bAPT-[A-Z0-9]+\b/gi, ' ')
     .replace(/\b20\d{2}-\d{2}-\d{2}\b/g, ' ')
     .replace(/\b\d{1,2}:\d{2}\s*(?:a\.?m\.?|p\.?m\.?)\b/gi, ' ')
-    .replace(/(?:rs\.?|₹|inr)\s*\d[\d,]*/gi, ' ');
+    .replace(/(?:rs\.?|₹|inr)\s*\d[\d,]*/gi, ' ')
+    .replace(
+      /(?:umar|umr|age|उम्र|उमर)\s*:?\s*\d{1,3}(?:\s*(?:saal|sal|years?|yrs?|साल|वर्ष))?/giu,
+      ' '
+    )
+    .replace(/\b\d{1,3}\s*(?:saal|sal|years?|yrs?|साल|वर्ष)\b/giu, ' ')
+    // Never bridge across a comma into a standalone 6+ digit phone run (e.g. "29, 9876543210")
+    .replace(/,\s*(?=\+?\d{6,})/g, ' | ');
 
   const allowedCallback = normalizePhoneDigits(toAsciiDigits(hospitalCallbackNumber));
   const rawCallbackDigits = toAsciiDigits(hospitalCallbackNumber).replace(/\D/g, '');
@@ -352,6 +458,47 @@ export function validateOutboundSpeech(
     }
   }
 
+  // ── RULE 0: TONE, DB-FACTS ONLY & NO UNSENT SMS/WHATSAPP PROMISES ──
+  if (THIRD_PERSON_CALLER_ADDRESS_CUE.test(text)) {
+    return {
+      allowed: false,
+      reason: 'third_person_address',
+      askedStep,
+      replacement: SHORT_STEP_QUESTION[input.currentStep] || PLAIN_STEP_QUESTION[input.currentStep],
+      detail: 'Spoke in third person ("patient ki umar/naam") instead of second person ("Aapki...")',
+    };
+  }
+
+  if (INVENTED_DOCTOR_PRAISE_CUE.test(text)) {
+    return {
+      allowed: false,
+      reason: 'invented_doctor_praise',
+      askedStep,
+      replacement: pickCleanStepReplacement(
+        input.currentStep,
+        input.details,
+        input.clarificationUsedForStep,
+        false
+      ),
+      detail: 'Invented subjective doctor praise ("best hain" / "sabse acche") not present in DB',
+    };
+  }
+
+  if (UNSENT_CONFIRMATION_PROMISE_CUE.test(text)) {
+    return {
+      allowed: false,
+      reason: 'unsent_confirmation_promise',
+      askedStep,
+      replacement: pickCleanStepReplacement(
+        input.currentStep,
+        input.details,
+        input.clarificationUsedForStep,
+        false
+      ),
+      detail: 'Promised SMS/WhatsApp confirmation message that is not actually sent',
+    };
+  }
+
   // ── RULE 2: NO INVENTED / MISMATCHED READBACK (Phone, Date, Time) ──
   // 2a. Phone digit sequences
   const isPhoneValidationReply =
@@ -370,9 +517,12 @@ export function validateOutboundSpeech(
   );
   if (spokenPhoneSeqs.length > 0) {
     if (allowedPhones.size === 0) {
-      const replacement = input.stepQuestionsEmitted.has('phone')
-        ? CLARIFICATION_LINE
-        : PLAIN_STEP_QUESTION.phone;
+      const replacement = pickCleanStepReplacement(
+        'phone',
+        input.details,
+        input.clarificationUsedForStep,
+        input.stepQuestionsEmitted.has('phone')
+      );
       return {
         allowed: false,
         reason: 'invented_phone_readback',
@@ -414,6 +564,12 @@ export function validateOutboundSpeech(
         allowed: false,
         reason: 'mismatched_phone_readback',
         askedStep,
+        replacement: pickCleanStepReplacement(
+          input.currentStep,
+          input.details,
+          input.clarificationUsedForStep,
+          false
+        ),
         detail: `Spoke phone "${mismatch}" instead of captured "${expectedPhone || Array.from(allowedPhones).join('/')}"`,
       };
     }
@@ -428,9 +584,12 @@ export function validateOutboundSpeech(
     const mentionedDate = resolveDateFromSpeech(text, now);
     if (mentionedDate && READBACK_CONTEXT_CUE.test(text)) {
       if (allowedDates.size === 0) {
-        const replacement = input.stepQuestionsEmitted.has(input.currentStep)
-          ? CLARIFICATION_LINE
-          : PLAIN_STEP_QUESTION[input.currentStep];
+        const replacement = pickCleanStepReplacement(
+          input.currentStep,
+          input.details,
+          input.clarificationUsedForStep,
+          false
+        );
         return {
           allowed: false,
           reason: 'invented_date_readback',
@@ -444,6 +603,12 @@ export function validateOutboundSpeech(
           allowed: false,
           reason: 'mismatched_date_readback',
           askedStep,
+          replacement: pickCleanStepReplacement(
+            input.currentStep,
+            input.details,
+            input.clarificationUsedForStep,
+            false
+          ),
           detail: `Spoke date "${mentionedDate}" instead of captured "${expectedDate || Array.from(allowedDates).join('/')}"`,
         };
       }
@@ -455,9 +620,12 @@ export function validateOutboundSpeech(
     const mentionedTimes = extractMentionedAppointmentTimes(text);
     if (mentionedTimes.length > 0 && READBACK_CONTEXT_CUE.test(text)) {
       if (allowedTimes.size === 0) {
-        const replacement = input.stepQuestionsEmitted.has(input.currentStep)
-          ? CLARIFICATION_LINE
-          : PLAIN_STEP_QUESTION[input.currentStep];
+        const replacement = pickCleanStepReplacement(
+          input.currentStep,
+          input.details,
+          input.clarificationUsedForStep,
+          false
+        );
         return {
           allowed: false,
           reason: 'invented_time_readback',
@@ -472,6 +640,12 @@ export function validateOutboundSpeech(
           allowed: false,
           reason: 'mismatched_time_readback',
           askedStep,
+          replacement: pickCleanStepReplacement(
+            input.currentStep,
+            input.details,
+            input.clarificationUsedForStep,
+            false
+          ),
           detail: `Spoke time "${mismatchTime}" instead of captured "${expectedTime || Array.from(allowedTimes).join('/')}"`,
         };
       }
@@ -505,6 +679,7 @@ export function validateOutboundSpeech(
         allowed: false,
         reason: 'single_field_reconfirm_only',
         askedStep,
+        replacement: SHORT_STEP_QUESTION[pendingStep] || PLAIN_STEP_QUESTION[pendingStep],
         detail: `Asked "${askedStep}" during single-field change for "${pendingStep}"`,
       };
     }
@@ -516,6 +691,7 @@ export function validateOutboundSpeech(
         allowed: false,
         reason: 'single_field_reconfirm_only',
         askedStep,
+        replacement: SHORT_STEP_QUESTION[pendingStep] || PLAIN_STEP_QUESTION[pendingStep],
         detail: `Recited full multi-field confirmation summary instead of single changed field "${pendingStep}"`,
       };
     }
@@ -526,6 +702,7 @@ export function validateOutboundSpeech(
         allowed: false,
         reason: 'confirmation_already_locked',
         askedStep: 'confirm',
+        replacement: 'Dhanyavaad, main aapki appointment save kar rahi hoon.',
         detail: 'Confirmation already locked — second confirmation request blocked',
       };
     }
@@ -534,6 +711,7 @@ export function validateOutboundSpeech(
         allowed: false,
         reason: 'locked_field_reask',
         askedStep,
+        replacement: 'Dhanyavaad, aapki saari jaankari darj ho chuki hai.',
         detail: `Cannot re-ask "${askedStep}" after confirmation is locked`,
       };
     }
@@ -549,9 +727,12 @@ export function validateOutboundSpeech(
     const currentIdx = STRICT_STEP_ORDER.indexOf(input.currentStep);
     const askedIdx = STRICT_STEP_ORDER.indexOf(askedStep);
     if (currentIdx >= 0 && askedIdx > currentIdx) {
-      const replacement = input.stepQuestionsEmitted.has(input.currentStep)
-        ? CLARIFICATION_LINE
-        : PLAIN_STEP_QUESTION[input.currentStep];
+      const replacement = pickCleanStepReplacement(
+        input.currentStep,
+        input.details,
+        input.clarificationUsedForStep,
+        false
+      );
       return {
         allowed: false,
         reason: 'out_of_order_step',
@@ -566,9 +747,8 @@ export function validateOutboundSpeech(
   if (askedStep && askedStep !== pendingStep) {
     const lockable = mapIntakeStepToLockableField(askedStep);
     if (lockable && input.lockedFields.has(lockable)) {
-      const replacement = input.stepQuestionsEmitted.has(input.currentStep)
-        ? CLARIFICATION_LINE
-        : PLAIN_STEP_QUESTION[input.currentStep];
+      const nextStep = getNextMissingStep(input.details, input.currentStep);
+      const replacement = SHORT_STEP_QUESTION[nextStep] || PLAIN_STEP_QUESTION[nextStep];
       return {
         allowed: false,
         reason: 'locked_field_reask',
@@ -579,22 +759,24 @@ export function validateOutboundSpeech(
     }
   }
 
-  // ── RULE 1: EACH QUESTION EXACTLY ONCE (Step Lock) ──
-  // Allow an explicit digit-count validation reply on the phone step (e.g. caller spoke
-  // 9 digits and agent politely asks for the full 10-digit number).
+  // ── RULE 1: STEP QUESTION REPEAT GUARD (ONLY when a valid answer is ALREADY captured!) ──
+  // If the field is still missing or invalid (e.g. age heard as fragment "sale" or date not yet
+  // captured), re-asking in short form MUST be allowed — never trap the call in silence.
   if (
     askedStep &&
     askedStep !== 'greeting' &&
     askedStep !== pendingStep &&
     !(askedStep === 'phone' && isPhoneValidationReply) &&
-    input.stepQuestionsEmitted.has(askedStep)
+    input.stepQuestionsEmitted.has(askedStep) &&
+    isFieldValidlyCaptured(input.details, askedStep)
   ) {
+    const nextStep = getNextMissingStep(input.details, input.currentStep);
     return {
       allowed: false,
       reason: 'step_question_already_asked',
       askedStep,
-      replacement: CLARIFICATION_LINE,
-      detail: `Full question for step "${askedStep}" was already emitted once — use clarification line instead`,
+      replacement: SHORT_STEP_QUESTION[nextStep] || PLAIN_STEP_QUESTION[nextStep],
+      detail: `Step "${askedStep}" is already validly captured — moving forward to "${nextStep}"`,
     };
   }
 

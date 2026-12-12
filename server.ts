@@ -300,7 +300,7 @@ async function bootstrap() {
       `[ClinicVoice] Server running on http://localhost:${config.port}`
     );
     console.info(
-      `[ClinicVoice] Model: ${config.voiceModel} | Voice: ${config.geminiLiveVoice} | History: FULL (no compaction) | Thinking: NONE | Env: ${config.nodeEnv}`
+      `[ClinicVoice] Pipeline: faster-whisper(${config.whisperModel}) + ${config.llmProvider}(${config.llmModel}) + kokoro(${config.kokoroVoice}) | History: FULL (no compaction) | Env: ${config.nodeEnv}`
     );
     void initMongo();
   });

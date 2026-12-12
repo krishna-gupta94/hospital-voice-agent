@@ -140,6 +140,14 @@ describe('Regression Fix (CALL-D83791F2): Flow Progression, Cancellation Guard &
       ctrl.syncDetails(collected.getDetails());
       assert.equal(ctrl.getCurrentField(), 'confirm');
 
+      collected.ingestCallerUtterance(
+        'Haan, bilkul sahi hai.',
+        'confirm',
+        TEST_DOCTORS,
+        new Date('2026-12-06T10:00:00Z')
+      );
+      ctrl.syncDetails(collected.getDetails());
+
       const saveRes = await executeAgentTool(
         'save_booking',
         {

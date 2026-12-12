@@ -1,3 +1,4 @@
+import os from 'node:os';
 import { Router } from 'express';
 import type { BookingStatus } from '../../shared/types.ts';
 import type { AppConfig } from '../config/env.ts';
@@ -8,6 +9,8 @@ import {
   isMongoConnected,
   requireMongoMiddleware,
 } from '../db/mongooseConnection.ts';
+import { WhisperSttClient } from '../agent/whisperSttClient.ts';
+import { KokoroTtsClient } from '../agent/kokoroTtsClient.ts';
 
 const VALID_STATUSES: ReadonlySet<string> = new Set<BookingStatus>([
   'booked',
@@ -22,16 +25,26 @@ export function createBookingsRouter(
   config: AppConfig
 ): Router {
   const router = Router();
+  const whisperClient = new WhisperSttClient({ baseUrl: config.whisperUrl });
+  const kokoroClient = new KokoroTtsClient({
+    baseUrl: config.kokoroUrl,
+    voice: config.kokoroVoice,
+  });
 
   router.get('/health', async (_req, res) => {
-    const hasApiKey =
-      Boolean(config.geminiApiKey) &&
-      config.geminiApiKey !== 'MY_GEMINI_API_KEY';
-
+    const llmConfigured =
+      config.llmProvider === 'cloudflare'
+        ? Boolean(config.llmApiKey && config.llmBaseUrl)
+        : Boolean(config.llmApiKey);
     const mongoConnected = isMongoConnected();
     let bookingCount = 0;
     let activeDoctorCount = 0;
     let hospitalName = '';
+
+    const [whisperHealth, kokoroHealth] = await Promise.all([
+      whisperClient.checkHealth(600),
+      kokoroClient.checkHealth(600),
+    ]);
 
     if (mongoConnected) {
       try {
@@ -48,18 +61,27 @@ export function createBookingsRouter(
       }
     }
 
+    const freeMemoryMb = Math.round(os.freemem() / (1024 * 1024));
+    const totalMemoryMb = Math.round(os.totalmem() / (1024 * 1024));
+
     res.json({
       ok: mongoConnected,
-      phase: 1,
+      phase: 2,
       storage: 'mongodb',
       mongoConnected,
       mongoError: getMongoError(),
-      model: config.geminiLiveModel,
-      voice: config.geminiLiveVoice,
-      thinkingLevel: config.geminiThinkingLevel,
+      model: config.llmModel,
+      voice: config.kokoroVoice,
+      llmProvider: config.llmProvider,
+      llmModel: config.llmModel,
+      llmConfigured,
+      whisperModel: config.whisperModel,
+      whisperLoaded: whisperHealth.loaded,
+      kokoroLoaded: kokoroHealth.loaded,
+      freeMemoryMb,
+      totalMemoryMb,
       inactivityTimeoutSeconds: config.inactivityTimeoutSeconds,
       maxCallDurationSeconds: config.maxCallDurationSeconds,
-      geminiConfigured: hasApiKey,
       bookingCount,
       activeDoctorCount,
       hospitalName,

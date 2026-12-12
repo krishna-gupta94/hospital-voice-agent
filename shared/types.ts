@@ -154,10 +154,25 @@ export type CallEndReason =
   | 'gemini_closed'
   | 'error';
 
+export interface CallTurnUsage {
+  turn_index: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  neurons_used?: number | null;
+  cost_usd: number;
+  cost_inr: number;
+  model: string;
+  latency_ms: number | null;
+  timestamp: string;
+}
+
 export interface CallLogRecord {
   session_id: string;
   mode: CallMode;
   model_name: string;
+  llm_provider?: string;
+  is_test_provider?: boolean;
   patient_name: string | null;
   started_at: string;
   ended_at: string;
@@ -166,12 +181,20 @@ export interface CallLogRecord {
   end_message: string;
   transcript_count: number;
   matched_booking_id: string | null;
+  input_tokens?: number | null;
+  output_tokens?: number | null;
+  neurons_used?: number | null;
+  brain_cost_usd?: number | null;
+  brain_cost_inr?: number | null;
+  stt_cost_inr?: number;
+  tts_cost_inr?: number;
+  per_turn_usage?: CallTurnUsage[];
+  /** Legacy fields preserved for backward compatibility with older records. */
   audio_input_tokens: number | null;
   audio_output_tokens: number | null;
   text_input_tokens: number | null;
   text_output_tokens: number | null;
   thinking_tokens?: number | null;
-  thinking_level?: string;
   gemini_cost_inr: number | null;
 }
 
@@ -179,9 +202,11 @@ export interface CallCostSummary {
   today_calls: number;
   today_metered_calls: number;
   today_cost_inr: number;
+  today_neurons: number;
   month_calls: number;
   month_metered_calls: number;
   month_cost_inr: number;
+  month_neurons: number;
   avg_cost_per_call_inr: number | null;
   total_calls: number;
   total_metered_calls: number;
@@ -194,7 +219,7 @@ export type ServerWsEvent =
       sessionId: string;
       model: string;
       voice: string;
-      thinkingLevel?: string;
+      provider?: string;
       hospitalName: string;
       mode: CallMode;
       followupId: string | null;

@@ -33,6 +33,7 @@ import type { LockableField } from './collectedState.ts';
 import {
   CLARIFICATION_LINE,
   mapLockableFieldToIntakeStep,
+  SHORT_STEP_QUESTION,
   validateOutboundSpeech,
 } from './outboundSpeechGuard.ts';
 
@@ -311,6 +312,8 @@ export class ConversationController {
   private currentField: IntakeFieldKey = 'greeting';
   private askedCountByField = new Map<IntakeFieldKey, number>();
   private stepQuestionsEmitted = new Set<IntakeFieldKey>();
+  private clarificationUsedForStep = new Set<IntakeFieldKey>();
+  private forcedCleanStepLineTurn = false;
   private confirmationLocked = false;
   private pendingChangeField: LockableField | null = null;
   private nonBridgingResponseEmittedSinceCallerTurn = false;
@@ -499,6 +502,18 @@ export class ConversationController {
     return new Set(this.stepQuestionsEmitted);
   }
 
+  hasClarificationBeenUsed(step: IntakeFieldKey): boolean {
+    return this.clarificationUsedForStep.has(step);
+  }
+
+  markClarificationUsed(step: IntakeFieldKey): void {
+    this.clarificationUsedForStep.add(step);
+  }
+
+  getClarificationUsedForStep(): ReadonlySet<IntakeFieldKey> {
+    return new Set(this.clarificationUsedForStep);
+  }
+
   isConfirmationLocked(): boolean {
     return this.confirmationLocked;
   }
@@ -564,10 +579,23 @@ export class ConversationController {
     this.geminiTurnStreaming = false;
     this.dropCurrentGeminiTurn = false;
     this.currentTurnHadAudio = false;
+    this.forcedCleanStepLineTurn = false;
     this.allowModelOutput = true;
     this.currentTurnKind = 'recovery';
     this.setState('AGENT_SPEAKING');
     this.armAgentSpeakingNoAudioTimer();
+  }
+
+  /**
+   * Unlocks model output for a server-authored clean replacement step line
+   * (after a guard block, half-line cutoff, or 3-second waiting watchdog) so
+   * the replacement line is spoken cleanly and NEVER re-blocked into silence.
+   */
+  beginForcedCleanStepLineTurn(): void {
+    this.beginRecoveryTurn();
+    if (!this.disposed && this.watchdogClosingReason === null) {
+      this.forcedCleanStepLineTurn = true;
+    }
   }
 
   /**
@@ -1259,7 +1287,7 @@ export class ConversationController {
       return { suppress: true, reason: 'duplicate_utterance_guard' };
     }
 
-    // 3. Fix Prompt #5 Server-Side Outbound Speech Guard:
+    // 3. Fix Prompt #5 + Dec 12 Server-Side Outbound Speech Guard:
     //    Runs on both 'reply' and 'recovery' turns (never on initial 'greeting')!
     if (this.currentTurnKind !== 'greeting') {
       if (this.guardContext) {
@@ -1276,10 +1304,18 @@ export class ConversationController {
           hospitalCallbackNumber: this.guardContext.hospitalCallbackNumber,
           isSlotConflictTurn: this.guardContext.isSlotConflictTurn,
           lastCallerInvalidPhoneDigits: this.guardContext.lastCallerInvalidPhoneDigits,
+          clarificationUsedForStep: this.clarificationUsedForStep,
           isStreaming: true,
           now: this.guardContext.now,
         });
-        if (!verdict.allowed) {
+        // On a server-authored forced clean step line turn, NEVER re-block on conversational
+        // repeat guards so a guard recovery or 3s watchdog line can NEVER collapse into dead air!
+        const bypassForForcedStepLine =
+          this.forcedCleanStepLineTurn &&
+          (verdict.reason === 'step_question_already_asked' ||
+            verdict.reason === 'out_of_order_step' ||
+            verdict.reason === 'locked_field_reask');
+        if (!verdict.allowed && !bypassForForcedStepLine) {
           this.dropCurrentGeminiTurn = true;
           return {
             suppress: true,
@@ -1297,25 +1333,38 @@ export class ConversationController {
             isConfirmationSummaryRequest(sanitizedCandidate)
           ) {
             this.dropCurrentGeminiTurn = true;
-            return { suppress: true, reason: 'confirmation_already_locked' };
+            return {
+              suppress: true,
+              reason: 'confirmation_already_locked',
+              replacement: 'Dhanyavaad, main aapki appointment save kar rahi hoon.',
+            };
           }
           if (candidateAskedField && candidateAskedField !== 'greeting') {
             this.dropCurrentGeminiTurn = true;
-            return { suppress: true, reason: 'locked_field_reask' };
+            return {
+              suppress: true,
+              reason: 'locked_field_reask',
+              replacement: 'Dhanyavaad, aapki saari jaankari darj ho chuki hai.',
+            };
           }
         }
         if (
+          !this.forcedCleanStepLineTurn &&
           this.callerSpokeSinceLastAgent &&
           candidateAskedField &&
           candidateAskedField !== 'greeting' &&
           candidateAskedField !== pendingStep &&
+          candidateAskedField !== this.currentField &&
           this.stepQuestionsEmitted.has(candidateAskedField)
         ) {
           this.dropCurrentGeminiTurn = true;
+          const replacement = !this.clarificationUsedForStep.has(this.currentField)
+            ? CLARIFICATION_LINE
+            : SHORT_STEP_QUESTION[this.currentField];
           return {
             suppress: true,
             reason: 'step_question_already_asked',
-            replacement: CLARIFICATION_LINE,
+            replacement,
           };
         }
       }
@@ -1324,17 +1373,23 @@ export class ConversationController {
     // 4. Consecutive Reply Cross-Turn Deduplication Guard:
     //    Even after caller input, never speak the exact same sentence or
     //    empathy+question block from the immediately preceding agent reply.
-    //    Skip during post-tool turns (e.g., find_booking returning 0 matches and asking
-    //    for the registered mobile number, or slot-conflict follow-ups).
+    //    Skip during post-tool turns, recovery turns, forced clean step lines, or when
+    //    re-asking an uncaptured current field (so missing fields can be cleanly re-asked!).
     if (
       this.currentTurnKind !== 'recovery' &&
+      !this.forcedCleanStepLineTurn &&
       !this.isPostToolTurn &&
       this.callerSpokeSinceLastAgent &&
       this.lastAgentUtterance &&
+      candidateAskedField !== this.currentField &&
       hasCrossTurnDuplicateSentence(this.lastAgentUtterance, sanitizedCandidate)
     ) {
       this.dropCurrentGeminiTurn = true;
-      return { suppress: true, reason: 'cross_turn_repeat_guard' };
+      return {
+        suppress: true,
+        reason: 'cross_turn_repeat_guard',
+        replacement: SHORT_STEP_QUESTION[this.currentField],
+      };
     }
 
     return { suppress: false };
@@ -1360,6 +1415,7 @@ export class ConversationController {
     this.dropCurrentGeminiTurn = false;
     this.intraTurnDedupTriggered = false;
     this.isPostToolTurn = false;
+    this.forcedCleanStepLineTurn = false;
     this.currentTurnHadAudio = false;
     this.clearAgentSpeakingNoAudioTimer();
 
@@ -1373,10 +1429,15 @@ export class ConversationController {
     if (trimmed) {
       this.lastAgentUtterance = trimmed;
       this.lastAgentField = this.currentField;
+      if (
+        /\bsunai\s+nahi\s+diya\b|सुनाई\s+नहीं\s+दिया/iu.test(trimmed)
+      ) {
+        this.clarificationUsedForStep.add(this.currentField);
+      }
       const asked = detectAskedFieldInAgentText(trimmed);
       if (asked) {
         this.lastAgentAskedField = asked;
-        // Rule 1 (Step Lock): mark this step's full question emitted so it can NEVER be emitted again!
+        // Mark this step's question emitted (used by guard when the step IS validly captured)
         if (
           this.currentTurnKind === 'reply' ||
           this.currentTurnKind === 'recovery'

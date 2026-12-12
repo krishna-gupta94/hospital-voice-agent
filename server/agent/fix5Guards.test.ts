@@ -157,7 +157,7 @@ function syncControllerWithState(
 }
 
 describe('Fix Prompt #5 — Server-Side Outbound Speech, Step Lock, Confirmation Lock, Order & Silence Guards', () => {
-  it('(a) emits the phone question AT MOST ONCE even when caller replies unclearly twice — uses clarification line instead', () => {
+  it('(a) allows re-asking an uncaptured field in short form, blocks repeating an already-captured step, and caps clarification to once per step', () => {
     const collected = new CallCollectedState();
     const ctrl = new ConversationController({ onSilenceAction: () => {} });
     const now = new Date('2026-12-06T12:00:00Z');
@@ -188,34 +188,35 @@ describe('Fix Prompt #5 — Server-Side Outbound Speech, Step Lock, Confirmation
       ctrl.onAgentPlaybackDone(ctrl.getCurrentResponseId());
       assert.equal(ctrl.hasStepQuestionBeenEmitted('phone'), true);
 
-      // Caller replies unclearly #1 (phone still empty) -> model tries to emit phone question a 2nd time -> BLOCKED!
+      // Caller replies unclearly (phone STILL empty) -> short re-ask MUST be ALLOWED (never deadlock into silence!)
       ctrl.onCallerTranscript('Hello haan sunai de raha hai');
       ctrl.shouldForwardModelAudio();
-      const secondPhoneAttempt = ctrl.checkModelUtteranceText(
-        'Kripya apna 10-digit mobile number batayein.'
+      const reaskWhileMissing = ctrl.checkModelUtteranceText(
+        'Aapka 10-digit mobile number batayein.'
       );
-      assert.equal(secondPhoneAttempt.suppress, true);
-      assert.equal(secondPhoneAttempt.reason, 'step_question_already_asked');
-      assert.equal(secondPhoneAttempt.replacement, CLARIFICATION_LINE);
-      ctrl.onGeminiTurnComplete('Kripya apna 10-digit mobile number batayein.');
-
-      // Recovery emits the short clarification line instead -> ALLOWED!
-      ctrl.beginRecoveryTurn();
-      ctrl.shouldForwardModelAudio();
-      const clarify1 = ctrl.checkModelUtteranceText(CLARIFICATION_LINE);
-      assert.equal(clarify1.suppress, false);
-      ctrl.onGeminiTurnComplete(CLARIFICATION_LINE);
+      assert.equal(reaskWhileMissing.suppress, false);
+      ctrl.onGeminiTurnComplete('Aapka 10-digit mobile number batayein.');
       ctrl.onAgentPlaybackDone(ctrl.getCurrentResponseId());
 
-      // Caller replies unclearly #2 -> model tries a differently worded phone question a 3rd time -> STILL BLOCKED!
-      ctrl.onCallerTranscript('Dobara boliye');
+      // Now caller provides a valid 10-digit phone -> phone IS captured & locked -> repeating phone question MUST BE BLOCKED!
+      collected.ingestCallerUtterance('9876543210', 'phone', TEST_DOCTORS, now);
+      syncControllerWithState(ctrl, collected, null, now);
+      assert.equal(ctrl.getCurrentField(), 'service');
+
+      ctrl.onCallerTranscript('9876543210');
       ctrl.shouldForwardModelAudio();
-      const thirdPhoneAttempt = ctrl.checkModelUtteranceText(
-        'Aapka phone number kya hai, kripya share karein?'
+      const repeatAfterCaptured = ctrl.checkModelUtteranceText(
+        'Kripya apna 10-digit mobile number batayein.'
       );
-      assert.equal(thirdPhoneAttempt.suppress, true);
-      assert.equal(thirdPhoneAttempt.reason, 'step_question_already_asked');
-      assert.equal(thirdPhoneAttempt.replacement, CLARIFICATION_LINE);
+      assert.equal(repeatAfterCaptured.suppress, true);
+      assert.ok(
+        repeatAfterCaptured.reason === 'locked_field_reask' ||
+          repeatAfterCaptured.reason === 'step_question_already_asked'
+      );
+      assert.ok(
+        repeatAfterCaptured.replacement && repeatAfterCaptured.replacement.length > 0,
+        'Blocked line must always produce a clean non-empty replacement line'
+      );
     } finally {
       ctrl.dispose();
     }

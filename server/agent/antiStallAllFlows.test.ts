@@ -1,6 +1,5 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import type { LiveServerMessage, Session } from '@google/genai';
 import type {
   BookingRecord,
   DoctorRecord,
@@ -8,12 +7,13 @@ import type {
 } from '../../shared/types.ts';
 import type { ClinicDataStore } from '../db/clinicRepository.ts';
 import type { AudioTransport } from '../integrations/telephony/transport.ts';
-import type { AppConfig } from '../config/env.ts';
+import { DEFAULT_KOKORO_VOICE, DEFAULT_LLM_MODEL, loadConfig, type AppConfig } from '../config/env.ts';
 import { RealtimeSyncHub } from '../realtime/syncHub.ts';
 import { filterAndSortAppointments } from '../storage/appointmentMatcher.ts';
 import { CallCollectedState } from './collectedState.ts';
 import { isIncompleteHindiAgentReply } from './voiceSessionConfig.ts';
 import { VoiceAgentSession } from './voiceSession.ts';
+import type { BrainTurnResult } from './llmBrainClient.ts';
 
 const SAMPLE_SETTINGS: HospitalSettings = {
   hospital_name: 'Sunrise Health Hospital',
@@ -127,23 +127,14 @@ function createFakeTransport() {
 
 function createTestConfig(): AppConfig {
   return {
-    port: 3000,
-    geminiApiKey: 'test-key',
-    voiceModel: 'gemini-3.8-live',
-    geminiLiveModel: 'gemini-3.8-live',
-    geminiLiveVoice: 'Kore',
-    mongodbUri: 'mongodb://localhost/test',
-    adminPortalPassword: 'test',
+    ...loadConfig(),
+    llmProvider: 'deepinfra',
+    llmApiKey: 'test-key',
+    llmModel: DEFAULT_LLM_MODEL,
+    kokoroVoice: DEFAULT_KOKORO_VOICE,
     inactivityTimeoutSeconds: 30,
     maxCallDurationSeconds: 600,
-    geminiPricing: {
-      usdToInr: 85,
-      textInputPer1MUsd: 0.5,
-      textOutputPer1MUsd: 2.0,
-      audioInputPer1MUsd: 3.0,
-      audioOutputPer1MUsd: 12.0,
-    },
-  } as unknown as AppConfig;
+  };
 }
 
 function makePcm16Base64(amplitude: number, samples = 160): string {
@@ -156,48 +147,21 @@ function makePcm16Base64(amplitude: number, samples = 160): string {
 
 describe('Anti-Stall & Complete Speech Across All 4 Flows (Registration, Booking, Cancel, Reschedule)', () => {
   it('structural Hindi cutoff detector catches "आपके नाम से कोई एक्टिव" and all mid-sentence Devanagari cutoffs without false positives on complete Hindi sentences', () => {
-    // Cut-off replies across all 4 flows MUST be flagged incomplete
-    assert.equal(
-      isIncompleteHindiAgentReply('आपके नाम से कोई एक्टिव').incomplete,
-      true,
-      'Exact reported bug ("आपके नाम से कोई एक्टिव") must trigger recovery'
-    );
-    assert.equal(
-      isIncompleteHindiAgentReply('जी बिल्कुल, आपकी अपॉइंटमेंट डॉक्टर विक्रम').incomplete,
-      true
-    );
-    assert.equal(
-      isIncompleteHindiAgentReply('कृपया अपना रजिस्टर्ड').incomplete,
-      true
-    );
-    assert.equal(
-      isIncompleteHindiAgentReply('आपके नाम से कोई एक्टिव अपॉइंटमेंट नहीं').incomplete,
-      true
-    );
-    assert.equal(
-      isIncompleteHindiAgentReply('आपकी उम्र').incomplete,
-      true
-    );
-    assert.equal(
-      isIncompleteHindiAgentReply('आपका 10 डिजिट').incomplete,
-      true
-    );
+    assert.equal(isIncompleteHindiAgentReply('आपके नाम से कोई एक्टिव').incomplete, true);
+    assert.equal(isIncompleteHindiAgentReply('जी बिल्कुल, आपकी अपॉइंटमेंट डॉक्टर विक्रम').incomplete, true);
+    assert.equal(isIncompleteHindiAgentReply('कृपया अपना रजिस्टर्ड').incomplete, true);
+    assert.equal(isIncompleteHindiAgentReply('आपके नाम से कोई एक्टिव अपॉइंटमेंट नहीं').incomplete, true);
+    assert.equal(isIncompleteHindiAgentReply('आपकी उम्र').incomplete, true);
+    assert.equal(isIncompleteHindiAgentReply('आपका 10 डिजिट').incomplete, true);
 
-    // Complete Hindi sentences MUST NOT trigger false recovery
     assert.equal(
       isIncompleteHindiAgentReply(
         'आपके नाम से कोई एक्टिव अपॉइंटमेंट नहीं मिल रही है। कृपया अपना रजिस्टर्ड मोबाइल नंबर बताइए।'
       ).incomplete,
       false
     );
-    assert.equal(
-      isIncompleteHindiAgentReply('कृपया अपना पूरा नाम बताइए').incomplete,
-      false
-    );
-    assert.equal(
-      isIncompleteHindiAgentReply('आपकी अपॉइंटमेंट कन्फर्म हो गई है').incomplete,
-      false
-    );
+    assert.equal(isIncompleteHindiAgentReply('कृपया अपना पूरा नाम बताइए').incomplete, false);
+    assert.equal(isIncompleteHindiAgentReply('आपकी अपॉइंटमेंट कन्फर्म हो गई है').incomplete, false);
     assert.equal(
       isIncompleteHindiAgentReply('क्या आप इस अपॉइंटमेंट को कैंसिल करना चाहेंगे?').incomplete,
       false
@@ -222,14 +186,57 @@ describe('Anti-Stall & Complete Speech Across All 4 Flows (Registration, Booking
     assert.equal(sCheck.getDetails().intent, 'inquiry');
   });
 
-  it('Cancel & Lookup flow: post-find_booking "आपके नाम से कोई एक्टिव अपॉइंटमेंट नहीं मिल रही है, कृपया अपना रजिस्टर्ड मोबाइल नंबर बताइए" NEVER gets chopped off, and cut-off recovery works even with stray noise', async () => {
+  it('Cancel & Lookup flow: post-find_booking "आपके नाम से कोई एक्टिव अपॉइंटमेंट नहीं मिल रही है..." NEVER gets chopped off, and cut-off fragment auto-recovers BEFORE TTS', async () => {
     const fakeTransport = createFakeTransport();
     const { repo } = createRepo([]);
     const syncHub = new RealtimeSyncHub();
-    const emitServerMsg = { fn: null as ((msg: LiveServerMessage) => void) | null };
-    const clientPrompts: string[] = [];
-    let forwardedMicFrames = 0;
     const fakeAudio24k = makePcm16Base64(0.05);
+    const spokenLines: string[] = [];
+
+    const brainScript: BrainTurnResult[] = [
+      {
+        text: 'जी बिल्कुल। कृपया अपना रजिस्टर्ड मोबाइल नंबर या पूरा नाम बताइए।',
+        toolCalls: [],
+        usage: { prompt_tokens: 1800, completion_tokens: 20, total_tokens: 1820 },
+        firstTokenMs: 40,
+        totalMs: 75,
+        model: DEFAULT_LLM_MODEL,
+      },
+      {
+        text: '',
+        toolCalls: [{ id: 'fc-find-zero', name: 'find_booking', args: { name: 'कृष्णा कनक' } }],
+        usage: { prompt_tokens: 1900, completion_tokens: 18, total_tokens: 1918 },
+        firstTokenMs: 35,
+        totalMs: 70,
+        model: DEFAULT_LLM_MODEL,
+      },
+      {
+        text: 'आपके नाम से कोई एक्टिव अपॉइंटमेंट नहीं मिल रही है। कृपया अपना रजिस्टर्ड मोबाइल नंबर बताइए।',
+        toolCalls: [],
+        usage: { prompt_tokens: 2100, completion_tokens: 30, total_tokens: 2130 },
+        firstTokenMs: 45,
+        totalMs: 90,
+        model: DEFAULT_LLM_MODEL,
+      },
+      // Simulate Brain outputting truncated "आपके नाम से कोई एक्टिव" -> must auto-recover BEFORE TTS!
+      {
+        text: 'आपके नाम से कोई एक्टिव',
+        toolCalls: [],
+        usage: { prompt_tokens: 2200, completion_tokens: 10, total_tokens: 2210 },
+        firstTokenMs: 30,
+        totalMs: 60,
+        model: DEFAULT_LLM_MODEL,
+      },
+      {
+        text: 'आपके नाम से कोई एक्टिव अपॉइंटमेंट नहीं मिली है, कृपया अपना 10 डिजिट रजिस्टर्ड मोबाइल नंबर बताइए।',
+        toolCalls: [],
+        usage: { prompt_tokens: 2300, completion_tokens: 28, total_tokens: 2328 },
+        firstTokenMs: 40,
+        totalMs: 85,
+        model: DEFAULT_LLM_MODEL,
+      },
+    ];
+    let step = 0;
 
     const session = new VoiceAgentSession({
       transport: fakeTransport.transport,
@@ -243,103 +250,23 @@ describe('Anti-Stall & Complete Speech Across All 4 Flows (Registration, Booking
       syncHub,
       config: createTestConfig(),
       settings: SAMPLE_SETTINGS,
-      liveConnectFn: async (params) => {
-        emitServerMsg.fn = params.callbacks?.onmessage ?? null;
-        params.callbacks?.onopen?.();
-        setImmediate(() => {
-          emitServerMsg.fn?.({ setupComplete: {} } as LiveServerMessage);
-        });
-        return {
-          sendRealtimeInput: () => {
-            forwardedMicFrames += 1;
-          },
-          sendClientContent: (payload: {
-            turns?: Array<{ parts?: Array<{ text?: string }> }>;
-          }) => {
-            const text = payload.turns?.[0]?.parts?.[0]?.text || '';
-            clientPrompts.push(text);
-          },
-          sendToolResponse: () => {},
-          close: () => {},
-        } as unknown as Session;
+      brainStreamTurnFn: async () => brainScript[step++] ?? brainScript[brainScript.length - 1],
+      ttsSynthesizeFn: async (text, opts) => {
+        spokenLines.push(text);
+        opts.onChunk(fakeAudio24k);
+        return { chunksSent: 1, firstAudioMs: 10, totalMs: 15 };
       },
     });
 
     try {
       await session.start();
-      // Greeting
-      emitServerMsg.fn?.({
-        serverContent: {
-          modelTurn: {
-            parts: [{ inlineData: { data: fakeAudio24k, mimeType: 'audio/pcm;rate=24000' } }],
-          },
-          outputTranscription: {
-            text: 'Namaste, Sunrise Health Hospital me aapka swagat hai. Main aapki kya madad kar sakti hoon?',
-          },
-          turnComplete: true,
-        },
-      } as LiveServerMessage);
       fakeTransport.emitPlaybackDone();
 
-      // Caller says "कैंसिल" -> agent asks for name or registered mobile number
-      emitServerMsg.fn?.({
-        serverContent: {
-          inputTranscription: { text: 'मुझे मेरी अपॉइंटमेंट कैंसिल करनी है।' },
-        },
-      } as LiveServerMessage);
-      emitServerMsg.fn?.({
-        serverContent: {
-          modelTurn: {
-            parts: [{ inlineData: { data: fakeAudio24k, mimeType: 'audio/pcm;rate=24000' } }],
-          },
-          outputTranscription: {
-            text: 'जी बिल्कुल। कृपया अपना रजिस्टर्ड मोबाइल नंबर या पूरा नाम बताइए।',
-          },
-          turnComplete: true,
-        },
-      } as LiveServerMessage);
+      await session.ingestTranscribedUtterance('मुझे मेरी अपॉइंटमेंट कैंसिल करनी है।');
       fakeTransport.emitPlaybackDone();
-
       assert.equal(session.getCollectedDetails().intent, 'cancel');
 
-      // Caller gives name -> Gemini calls find_booking (0 matches)
-      emitServerMsg.fn?.({
-        serverContent: {
-          inputTranscription: { text: 'मेरा नाम कृष्णा कनक है।' },
-        },
-      } as LiveServerMessage);
-
-      const micBeforeTool = forwardedMicFrames;
-      emitServerMsg.fn?.({
-        toolCall: {
-          functionCalls: [
-            { id: 'fc-find-zero', name: 'find_booking', args: { name: 'कृष्णा कनक' } },
-          ],
-        },
-      } as unknown as LiveServerMessage);
-      // Ambient noise mic frame during tool / post-tool window MUST NOT be forwarded to Gemini!
-      fakeTransport.emitMicFrame(makePcm16Base64(0.03));
-      await new Promise((r) => setTimeout(r, 30));
-      fakeTransport.emitMicFrame(makePcm16Base64(0.03));
-      assert.equal(
-        forwardedMicFrames,
-        micBeforeTool,
-        'Ambient room noise during tool execution and post-tool reply startup must be gated from Gemini'
-      );
-
-      // Post-tool reply shares 0 active matches and asks for registered mobile number (similar tail to previous turn!)
-      // MUST NOT be interrupted by cross_turn_repeat_guard or out_of_order_step!
-      emitServerMsg.fn?.({
-        serverContent: {
-          modelTurn: {
-            parts: [{ inlineData: { data: fakeAudio24k, mimeType: 'audio/pcm;rate=24000' } }],
-          },
-          outputTranscription: {
-            text: 'आपके नाम से कोई एक्टिव अपॉइंटमेंट नहीं मिल रही है। कृपया अपना रजिस्टर्ड मोबाइल नंबर बताइए।',
-          },
-          turnComplete: true,
-        },
-      } as LiveServerMessage);
+      await session.ingestTranscribedUtterance('मेरा नाम कृष्णा कनक है।');
       fakeTransport.emitPlaybackDone();
 
       assert.equal(
@@ -347,44 +274,31 @@ describe('Anti-Stall & Complete Speech Across All 4 Flows (Registration, Booking
         0,
         'Post-tool reply asking for registered mobile number MUST NOT be chopped mid-sentence'
       );
-
-      // Now simulate Gemini actually stopping early at "आपके नाम से कोई एक्टिव" with interrupted:true + stray noise
-      const promptsBeforeCutoff = clientPrompts.length;
-      emitServerMsg.fn?.({
-        serverContent: {
-          inputTranscription: { text: 'अरे मेरा नंबर चेक करो।' },
-        },
-      } as LiveServerMessage);
-      emitServerMsg.fn?.({
-        serverContent: {
-          modelTurn: {
-            parts: [{ inlineData: { data: fakeAudio24k, mimeType: 'audio/pcm;rate=24000' } }],
-          },
-          outputTranscription: { text: 'आपके नाम से कोई एक्टिव' },
-          interrupted: true,
-        },
-      } as LiveServerMessage);
-      // Stray noise chunk arrives right after interrupted — MUST NOT kill recovery!
-      emitServerMsg.fn?.({
-        serverContent: { inputTranscription: { text: '...' } },
-      } as LiveServerMessage);
-
-      await new Promise((r) => setTimeout(r, 450));
       assert.ok(
-        clientPrompts.length > promptsBeforeCutoff,
-        'Cut-off "आपके नाम से कोई एक्टिव" MUST auto-recover even when stray noise follows interrupted:true'
+        spokenLines.some((s) =>
+          s.includes('आपके नाम से कोई एक्टिव अपॉइंटमेंट नहीं मिल रही है')
+        )
+      );
+
+      // Next turn: truncated "आपके नाम से कोई एक्टिव" is caught BEFORE TTS and recovered completely!
+      await session.ingestTranscribedUtterance('अरे मेरा नंबर चेक करो।');
+      fakeTransport.emitPlaybackDone();
+
+      assert.equal(spokenLines.includes('आपके नाम से कोई एक्टिव'), false);
+      assert.ok(
+        spokenLines.some((s) => s.includes('10 डिजिट रजिस्टर्ड मोबाइल नंबर बताइए'))
       );
     } finally {
       await session.stop('test done', 'caller_ended');
     }
   });
 
-  it('Registration & Booking flow: merges paused Hindi caller speech cleanly and intra-turn repeat drops ONLY tail without chopping first sentence audio', async () => {
+  it('Registration & Booking flow: captures full Hindi name and deduplicates repeated intra-turn tail cleanly without sending interrupted', async () => {
     const fakeTransport = createFakeTransport();
     const { repo } = createRepo([]);
     const syncHub = new RealtimeSyncHub();
-    const emitServerMsg = { fn: null as ((msg: LiveServerMessage) => void) | null };
     const fakeAudio24k = makePcm16Base64(0.05);
+    const spokenLines: string[] = [];
 
     const session = new VoiceAgentSession({
       transport: fakeTransport.transport,
@@ -398,72 +312,38 @@ describe('Anti-Stall & Complete Speech Across All 4 Flows (Registration, Booking
       syncHub,
       config: createTestConfig(),
       settings: SAMPLE_SETTINGS,
-      liveConnectFn: async (params) => {
-        emitServerMsg.fn = params.callbacks?.onmessage ?? null;
-        params.callbacks?.onopen?.();
-        setImmediate(() => {
-          emitServerMsg.fn?.({ setupComplete: {} } as LiveServerMessage);
-        });
-        return {
-          sendRealtimeInput: () => {},
-          sendClientContent: () => {},
-          sendToolResponse: () => {},
-          close: () => {},
-        } as unknown as Session;
+      brainStreamTurnFn: async () => ({
+        text: 'धन्यवाद कृष्णा जी, आपकी उम्र कितनी है? आपकी उम्र कितनी है?',
+        toolCalls: [],
+        usage: { prompt_tokens: 1800, completion_tokens: 25, total_tokens: 1825 },
+        firstTokenMs: 40,
+        totalMs: 80,
+        model: DEFAULT_LLM_MODEL,
+      }),
+      ttsSynthesizeFn: async (text, opts) => {
+        spokenLines.push(text);
+        opts.onChunk(fakeAudio24k);
+        return { chunksSent: 1, firstAudioMs: 10, totalMs: 15 };
       },
     });
 
     try {
       await session.start();
-      emitServerMsg.fn?.({
-        serverContent: {
-          modelTurn: {
-            parts: [{ inlineData: { data: fakeAudio24k, mimeType: 'audio/pcm;rate=24000' } }],
-          },
-          outputTranscription: {
-            text: 'Namaste, Sunrise Health Hospital me aapka swagat hai. Main aapki kya madad kar sakti hoon?',
-          },
-          turnComplete: true,
-        },
-      } as LiveServerMessage);
       fakeTransport.emitPlaybackDone();
 
-      // Caller starts booking with a 500ms mid-sentence pause ("मुझे अपॉइंटमेंट..." + "...बुक करनी है।")
-      emitServerMsg.fn?.({
-        serverContent: { inputTranscription: { text: 'मुझे अपॉइंटमेंट' } },
-      } as LiveServerMessage);
-      await new Promise((r) => setTimeout(r, 450));
-      emitServerMsg.fn?.({
-        serverContent: { inputTranscription: { text: ' बुक करनी है। मेरा नाम कृष्णा' } },
-      } as LiveServerMessage);
-      await new Promise((r) => setTimeout(r, 450));
-      emitServerMsg.fn?.({
-        serverContent: { inputTranscription: { text: ' शर्मा है।' } },
-      } as LiveServerMessage);
-
-      // Agent replies with a repeated tail sentence -> intra_turn_repeat_guard MUST NOT emit { type: 'interrupted' }!
-      emitServerMsg.fn?.({
-        serverContent: {
-          modelTurn: {
-            parts: [{ inlineData: { data: fakeAudio24k, mimeType: 'audio/pcm;rate=24000' } }],
-          },
-          outputTranscription: {
-            text: 'धन्यवाद कृष्णा जी, आपकी उम्र कितनी है? आपकी उम्र कितनी है?',
-          },
-          turnComplete: true,
-        },
-      } as LiveServerMessage);
-      fakeTransport.emitPlaybackDone();
-
-      assert.equal(
-        session.getCollectedDetails().name,
-        'कृष्णा शर्मा',
-        'Multi-pause Hindi name across 450ms pauses must be captured in full without premature flush'
+      await session.ingestTranscribedUtterance(
+        'मुझे अपॉइंटमेंट बुक करनी है। मेरा नाम कृष्णा शर्मा है।'
       );
+      fakeTransport.emitPlaybackDone();
+
+      assert.equal(session.getCollectedDetails().name, 'कृष्णा शर्मा');
       assert.equal(
         fakeTransport.events.filter((e) => e.type === 'interrupted').length,
         0,
-        'intra_turn_repeat_guard MUST NOT send interrupted event that chops off clean first sentence playback'
+        'intra_turn_repeat_guard MUST NOT send interrupted event that chops off clean first sentence'
+      );
+      assert.ok(
+        spokenLines.some((s) => s.includes('आपकी उम्र कितनी है?'))
       );
     } finally {
       await session.stop('test done', 'caller_ended');

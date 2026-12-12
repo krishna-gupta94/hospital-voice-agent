@@ -304,10 +304,11 @@ export async function executeAgentTool(
       }
 
       const activeDoctors = await ctx.repo.listDoctors({ activeOnly: true });
-      const { doctors: matches, problemGroups } = matchActiveDoctorsByProblems(
-        activeDoctors,
-        problem
-      );
+      const {
+        doctors: matches,
+        problemGroups,
+        unmatchedProblems,
+      } = matchActiveDoctorsByProblems(activeDoctors, problem);
 
       if (matches.length === 0) {
         return {
@@ -316,6 +317,7 @@ export async function executeAgentTool(
             matched_count: 0,
             doctors: [],
             problem_groups: [],
+            unmatched_problems: unmatchedProblems,
             instruction: `No active match for "${problem}". Offer callback from ${hospitalName}${callbackHint}.`,
           },
           summary: `Doctor directory lookup for "${problem}": no active match`,
@@ -324,19 +326,17 @@ export async function executeAgentTool(
         };
       }
 
-      if (matches.length === 1) {
-        ctx.setDetails(
-          mergeCollectedDetails(ctx.getDetails(), {
-            doctor_name: matches[0].doctor_name,
-          })
-        );
-      }
-
+      // NEVER auto-set/lock `doctor_name` here — the caller MUST say yes or choose first!
       const bookedSlots = cachedRepo
         ? matches.flatMap((d) =>
             cachedRepo.getBookedSlotsTodayAndTomorrow(d.doctor_name)
           )
         : [];
+
+      const unmatchedNote =
+        unmatchedProblems.length > 0
+          ? ` Also clearly address the second problem (${unmatchedProblems.join(', ')}) by telling the caller no specialist is listed for it right now and offering a reception callback${callbackHint} — never ignore or drop it.`
+          : '';
 
       let instruction: string;
       if (problemGroups.length > 1) {
@@ -346,22 +346,24 @@ export async function executeAgentTool(
               `${g.problem}: ${g.doctors.map((d) => d.doctor_name).join(' & ')}`
           )
           .join('; ');
-        instruction = `Name ALL matched doctors (${summaryLines}) and ask which problem/doctor to book first.`;
+        instruction = `Name ALL matched doctors using ONLY database facts (${summaryLines}) — no invented praise ("best hain"). Address BOTH problems clearly, ask which problem/doctor to book first, and WAIT for the caller's explicit yes/choice before asking for date/time.${unmatchedNote}`;
       } else if (matches.length > 1) {
         const names = matches.map((d) => d.doctor_name).join(' & ');
-        instruction = `Name ALL ${matches.length} matched doctors (${names}) and let caller choose.`;
+        instruction = `Name ALL ${matches.length} matched doctors using ONLY database facts (${names}) — no invented praise ("best hain"). Let the caller choose and WAIT for their explicit choice before asking for date/time.${unmatchedNote}`;
       } else {
-        instruction = `Match: ${matches[0].doctor_name}. Share name, days & timings.`;
+        instruction = `Suggest ${matches[0].doctor_name} using ONLY database facts (name, days & timings — NEVER say "best hain" or invent praise). Ask if they would like to book with ${matches[0].doctor_name} and WAIT for their explicit yes before asking for date/time.${unmatchedNote}`;
       }
 
       return {
         response: {
           ok: true,
           matched_count: matches.length,
+          suggested_doctor: matches.length === 1 ? matches[0].doctor_name : null,
           problem_groups: problemGroups.map((g) => ({
             problem: g.problem,
             doctors: g.doctors.map((d) => d.doctor_name),
           })),
+          unmatched_problems: unmatchedProblems,
           doctors: matches.map((d) => ({
             doctor_name: d.doctor_name,
             specializations: d.specializations_text,
@@ -402,15 +404,7 @@ export async function executeAgentTool(
           };
         }
 
-        // Only populate doctor_name if NOT already chosen by the caller in THIS call!
-        // Never let a stray schedule lookup overwrite the doctor the caller chose in THIS call.
-        if (!chosenInCall) {
-          ctx.setDetails(
-            mergeCollectedDetails(currentDetails, {
-              doctor_name: doc.doctor_name,
-            })
-          );
-        }
+        // NEVER auto-set `doctor_name` on a schedule lookup — wait for the caller's explicit choice/yes!
 
         const bookedSlots = cachedRepo
           ? cachedRepo.getBookedSlotsTodayAndTomorrow(doc.doctor_name)
@@ -660,6 +654,22 @@ export async function executeAgentTool(
             cached: true,
           };
         }
+
+        // HARD GATE: NEVER save a booking before the caller explicitly confirms "yes" after hearing the summary!
+        if (!captured.confirmed) {
+          return {
+            response: {
+              ok: false,
+              do_not_confirm: true,
+              blocked_reason: 'caller_confirmation_required',
+              summary_to_confirm: summaryToConfirm,
+              error: `SAVE BLOCKED: Caller has NOT explicitly confirmed yet! First read the full summary (${summaryToConfirm}), ask "Kya ye jaankari sahi hai?", and WAIT for the caller's explicit "yes"/"haan" before calling save_booking.`,
+            },
+            summary: `Blocked save_booking: caller explicit confirmation required before saving (${summaryToConfirm})`,
+            bookingsChanged: false,
+            cached: true,
+          };
+        }
       }
 
       if (!isFullName(name)) {
@@ -804,7 +814,7 @@ export async function executeAgentTool(
             readable_date: readableDate,
             appointment_time: created.appointment_time,
           },
-          instruction: `Booking SAVED (${created.id}). Read back EXACTLY these saved details once: ${created.patient_name}, ${created.doctor_name || hospitalName}, ${readableDate} at ${created.appointment_time}. Then thank the caller and stop.`,
+          instruction: `Booking SAVED (${created.id}). Speak the final confirmation EXACTLY ONCE from these saved details only: ${created.patient_name}, ${created.doctor_name || hospitalName}, ${readableDate} at ${created.appointment_time}. Do NOT promise any SMS or WhatsApp confirmation message. Then thank the caller and stop.`,
         },
         summary: `Saved booking ${created.id} for ${created.patient_name} (${created.appointment_date} at ${created.appointment_time})`,
         booking: created,

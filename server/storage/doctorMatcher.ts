@@ -387,6 +387,7 @@ export interface ProblemDoctorGroup {
 export interface MultiProblemMatchResult {
   doctors: DoctorRecord[];
   problemGroups: ProblemDoctorGroup[];
+  unmatchedProblems: string[];
 }
 
 const SPECIALTY_LABELS: Record<string, string> = {
@@ -410,6 +411,8 @@ const SPECIALTY_LABELS: Record<string, string> = {
  * Example: "Mujhe daant ka ilaaj karana hai aur pair mein chot hai"
  * -> matches BOTH Dental doctors (Dr. Meera Deshmukh, Dr. Rohan Kulkarni)
  *    AND Orthopedics doctor (Dr. Vikram Patel), grouped cleanly per problem.
+ * If one of the caller's problems has no matching active doctor, reports it in
+ * `unmatchedProblems` so the agent addresses it explicitly (e.g. callback) and never drops it.
  */
 export function matchActiveDoctorsByProblems(
   doctors: DoctorRecord[],
@@ -418,17 +421,24 @@ export function matchActiveDoctorsByProblems(
   const activeDoctors = doctors.filter((d) => d.active);
   const cleaned = String(problemOrSpecialization || '').trim();
   if (!cleaned || activeDoctors.length === 0) {
-    return { doctors: [], problemGroups: [] };
+    return {
+      doctors: [],
+      problemGroups: [],
+      unmatchedProblems: cleaned ? [cleaned] : [],
+    };
   }
 
-  // Split multi-problem phrases ("daant ka ilaaj aur pair mein chot", "dental and foot injury", etc.)
+  // Split multi-problem phrases ("daant ka ilaaj aur pair mein chot", "दांत में दर्द और पैर में चोट", etc.)
   const clauses = cleaned
-    .split(/\b(?:aur|and|plus|also|saath\s+hi|saath\s+mein|saath\s+me)\b|[,;&/+]/i)
+    .split(
+      /\b(?:aur|and|plus|also|saath\s+hi|saath\s+mein|saath\s+me)\b|(?:^|\s)(?:और|तथा|साथ\s+ही|साथ\s+में)(?:\s|$)|[,;&/+]/iu
+    )
     .map((c) => c.trim())
     .filter((c) => c.length >= 2);
 
   const detectedGroupsAll = detectSpecialtyGroups(cleaned);
   const problemGroups: ProblemDoctorGroup[] = [];
+  const unmatchedProblems: string[] = [];
   const seenDoctorIds = new Set<string>();
   const combinedDoctors: DoctorRecord[] = [];
 
@@ -469,11 +479,17 @@ export function matchActiveDoctorsByProblems(
         )
         .map((e) => e.doctor);
 
-      addGroup(SPECIALTY_LABELS[group] ?? group, scored);
+      const label = SPECIALTY_LABELS[group] ?? group;
+      if (scored.length > 0) {
+        addGroup(label, scored);
+      } else if (!unmatchedProblems.includes(label)) {
+        unmatchedProblems.push(label);
+      }
     }
   }
 
-  // Strategy B: Also score each clause individually (catches custom hospital tags not in synonym map)
+  // Strategy B: Also score each clause individually (catches custom hospital tags not in synonym map
+  // and identifies unmatched secondary problems when caller names two problems)
   const unitsToCheck = clauses.length > 1 ? clauses : [cleaned];
   for (const unit of unitsToCheck) {
     const unitGroups = detectSpecialtyGroups(unit);
@@ -500,6 +516,14 @@ export function matchActiveDoctorsByProblems(
       if (hasNewDoctor || problemGroups.length === 0) {
         addGroup(label, scored);
       }
+    } else if (clauses.length > 1) {
+      const label =
+        unitGroups.length === 1
+          ? SPECIALTY_LABELS[unitGroups[0]] ?? unit
+          : unit;
+      if (!unmatchedProblems.includes(label) && !problemGroups.some((g) => g.problem === label)) {
+        unmatchedProblems.push(label);
+      }
     }
   }
 
@@ -516,7 +540,7 @@ export function matchActiveDoctorsByProblems(
     }
   }
 
-  return { doctors: combinedDoctors, problemGroups };
+  return { doctors: combinedDoctors, problemGroups, unmatchedProblems };
 }
 
 /**

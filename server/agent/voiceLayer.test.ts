@@ -306,21 +306,13 @@ describe('Pure Gemini Live Voice Layer (gemini-3.8-live, no thinkingConfig)', ()
       assert.equal(readyEvent.voice, 'Kore');
 
       // Greeting prompt sent to Gemini Live matches buildHospitalGreeting verbatim
-      assert.equal(
-        buildHospitalGreeting(SAMPLE_SETTINGS),
-        'Namaste, Sunrise Health Hospital me aapka swagat hai. Main aapki kya madad kar sakti hoon?'
-      );
+      const expectedGreeting =
+        'नमस्ते, Sunrise Health Hospital में आपका स्वागत है। मैं अस्पताल की AI सहायक हूँ, और यह कॉल रिकॉर्ड हो सकती है। मैं आपकी क्या मदद कर सकती हूँ?';
+      assert.equal(buildHospitalGreeting(SAMPLE_SETTINGS), expectedGreeting);
       assert.ok(
-        harness.clientContents.some((c) =>
-          c.includes('Sunrise Health Hospital me aapka swagat hai')
-        )
+        harness.clientContents.some((c) => c.includes(expectedGreeting))
       );
-      assert.equal(
-        isHindiOpeningGreetingRepeat(
-          'Namaste, Sunrise Health Hospital me aapka swagat hai. Main aapki kya madad kar sakti hoon?'
-        ),
-        true
-      );
+      assert.equal(isHindiOpeningGreetingRepeat(expectedGreeting), true);
     } finally {
       console.info = origInfo;
       await session.stop('test done', 'caller_ended');
@@ -478,7 +470,11 @@ describe('Pure Gemini Live Voice Layer (gemini-3.8-live, no thinkingConfig)', ()
       const fullHistory = session.getFullHistory();
       assert.ok(fullHistory.length >= 44);
       assert.equal(fullHistory[0].speaker, 'agent');
-      assert.ok(fullHistory[0].text.includes('Sunrise Health Hospital me aapka swagat hai'));
+      assert.ok(
+        fullHistory[0].text.includes(
+          'Sunrise Health Hospital में आपका स्वागत है'
+        )
+      );
 
       const details = session.getCollectedDetails();
       assert.equal(details.name, 'Aarav Verma');

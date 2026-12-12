@@ -136,7 +136,17 @@ export function CallLogsPanel({ callLogs, costSummary }: CallLogsPanelProps) {
                         {formatTokens(log.text_output_tokens)}
                       </td>
                       <td className="py-3.5 px-4 align-top text-slate-700">
-                        {END_REASON_LABELS[log.end_reason] ?? log.end_reason}
+                        <div>
+                          {END_REASON_LABELS[log.end_reason] ?? log.end_reason}
+                        </div>
+                        {log.recording_objection && (
+                          <div
+                            className="mt-1 text-[11px] font-medium text-amber-800"
+                            title={log.recording_objection_note || undefined}
+                          >
+                            Recording objection noted
+                          </div>
+                        )}
                       </td>
                       <td className="py-3.5 px-4 align-top text-right font-mono font-semibold tabular-nums whitespace-nowrap">
                         <span

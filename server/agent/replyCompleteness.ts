@@ -30,8 +30,8 @@ const REPEATED_GREETING_PATTERNS: RegExp[] = [
   /thank\s+you\s+for\s+calling/i,
   /schedule,\s*reschedule\s+or\s+cancel\s+an\s+appointment/i,
   /welcome\s+to\s+[\p{L}\p{M}\s]{2,40}\.\s*(?:how\s+can\s+i|i'?m\s+here\s+to\s+help)/iu,
-  /(?:hello|namaste|namaskar)[^.!?।]{0,40}(?:how\s+can\s+i\s+(?:assist|help)\s+you\s+today|main\s+aapki\s+(?:kya|kaise)\s+madad\s+kar\s+sakti\s+hoon)/iu,
-  /(?:call\s+karne\s+ke\s+liye\s+dhanyavaad|स्वागत\s+है)[^.!?।]{0,60}(?:madad|assist|help|appointment)/iu,
+  /(?:hello|namaste|namaskar|नमस्ते|नमस्कार)[^.!?।]{0,90}(?:how\s+can\s+i\s+(?:assist|help)\s+you\s+today|main\s+aapki\s+(?:kya|kaise)\s+madad\s+kar\s+sakti\s+hoon|आपका\s+स्वागत\s+है)/iu,
+  /(?:call\s+karne\s+ke\s+liye\s+dhanyavaad|स्वागत\s+है|swagat\s+hai).{0,160}(?:madad|मदद|assist|help|appointment)/iu,
 ];
 
 /**
@@ -561,12 +561,17 @@ export function evaluateReplyCompleteness(
     .toLowerCase()
     .replace(/^[^\p{L}\p{M}\p{N}]+|[^\p{L}\p{M}\p{N}]+$/gu, '');
   const endsWithTerminalPunct = /[.!?।]\s*$/.test(text);
+  const isCompleteEnglishPrepositionQuestion =
+    /\?\s*$/.test(text) &&
+    words.length >= 4 &&
+    /^(?:for|with|at|on|in|from)$/i.test(lastWord);
 
   // Even if ASR appended a stray period after a dangling word like "Dhanyavaad. Aapka."
   if (
     DANGLING_END_WORDS.has(lastWord) &&
     lastWord !== 'bataiye' &&
-    lastWord !== 'batayein'
+    lastWord !== 'batayein' &&
+    !isCompleteEnglishPrepositionQuestion
   ) {
     return {
       complete: false,

@@ -1408,7 +1408,7 @@ export class CallCollectedState {
     // 2. Full Name (Latin + Devanagari; never capture intent sentences or caller questions like "हेलो आप क्या पूछ रही हैं?")
     const isQuestionOrMetaSentence =
       /[?？]/.test(text) ||
-      /\b(?:hello|helo|hlo|hallo|aap\s+kya|kya\s+pooch|kya\s+puch|pooch\s+rahi|pooch\s+rahe|sunai|samajh|whatsapp|dobara|phir\s+se|kya\s+hua|are\s+you\s+there|can\s+you\s+hear)\b|(?:हेलो|हैलो|हलो|आप\s+क्या|क्या\s+पूछ|पूछ\s+रही|पूछ\s+रहे|क्या\s+हुआ|सुनाई|दोबारा|व्हाट्सऐप|व्हाट्सएप|हिंदी\s+में\s+बताइए)/iu.test(
+      /\b(?:hello|helo|hlo|hallo|aap\s+kya|kya\s+pooch|kya\s+puch|pooch\s+rahi|pooch\s+rahe|sunai|samajh|whatsapp|dobara|phir\s+se|kya\s+hua|are\s+you\s+(?:there|a\s+human|human|real|an?\s+ai|a\s+robot)|can\s+you\s+hear|real\s+person|insaan|insan|record|recording|recorded|speak\s+(?:in\s+)?(?:english|hindi)|in\s+(?:english|hindi)|english\s+please|hindi\s+please)\b|(?:हेलो|हैलो|हलो|आप\s+क्या|क्या\s+पूछ|पूछ\s+रही|पूछ\s+रहे|क्या\s+हुआ|सुनाई|दोबारा|व्हाट्सऐप|व्हाट्सएप|हिंदी\s+में|हिन्दी\s+में|इंग्लिश\s+में|अंग्रे[जज़]ी\s+में|इंसान|रिकॉर्ड|रिकॉर्डिंग)/iu.test(
         text
       );
     if (
@@ -1536,7 +1536,7 @@ export class CallCollectedState {
 
     // Shared caller acknowledgement & meta-question detectors
     const isConfirmationOrAck =
-      /^(?:(?:ji|haan|han|ha|yes|yeah|yep|ok|okay|bilkul|ekdum|sahi|correct|right|theek|thik|accha|achha|confirm|book|kar\s+dijiye|kar\s+do|kar\s+doon|hai|hain|saari|sari|details|jaankari|jankari|sab|sabhi|जी|हाँ|हां|बिल्कुल|सही|ठीक|है|हैं|कन्फर्म|बुक|कर\s+दीजिए|कर\s+दो|जानकारी|सब)[,.\s!?।]*)+$/iu.test(
+      /^(?:(?:ji|haan|han|ha|yes|yeah|yep|ok|okay|sure|fine|good|perfect|alright|bilkul|ekdum|sahi|correct|right|theek|thik|accha|achha|confirm|confirmed|book|booking|appointment|proceed|go\s+ahead|please|pls|that'?s|that|this|it'?s|it|is|are|all|everything|information|info|sir|madam|ma'?am|mam|kar\s+dijiye|kar\s+do|kar\s+doon|hai|hain|saari|sari|details|jaankari|jankari|sab|sabhi|जी|हाँ|हां|बिल्कुल|सही|ठीक|है|हैं|कन्फर्म|बुक|कर\s+दीजिए|कर\s+दो|जानकारी|सब)[,.\s!?।]*)+$/iu.test(
         text
       );
     const isDoctorConfirmationCue =

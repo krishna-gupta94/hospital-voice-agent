@@ -441,9 +441,9 @@ describe('Combined Hallucination Fix (CALL-A8B82C48 & 17:09 IST)', () => {
 
     assert.ok(
       initialPrompt.includes(
-        'Namaste, Sunrise Health Hospital me aapka swagat hai. Main aapki kya madad kar sakti hoon?'
+        'नमस्ते, Sunrise Health Hospital में आपका स्वागत है। मैं अस्पताल की AI सहायक हूँ, और यह कॉल रिकॉर्ड हो सकती है। मैं आपकी क्या मदद कर सकती हूँ?'
       ),
-      'System prompt should include the Part 3 Hindi opening greeting'
+      'System prompt should include the Hindi opening greeting with AI identity and recording notice'
     );
     assert.ok(
       initialPrompt.includes('NEVER repeat the greeting'),
@@ -458,7 +458,7 @@ describe('Combined Hallucination Fix (CALL-A8B82C48 & 17:09 IST)', () => {
       ctrl.beginInitialGreeting();
       ctrl.shouldForwardModelAudio();
       const hindiGreeting =
-        'Namaste, Sunrise Health Hospital me aapka swagat hai. Main aapki kya madad kar sakti hoon?';
+        'नमस्ते, Sunrise Health Hospital में आपका स्वागत है। मैं अस्पताल की AI सहायक हूँ, और यह कॉल रिकॉर्ड हो सकती है। मैं आपकी क्या मदद कर सकती हूँ?';
       assert.equal(ctrl.checkModelUtteranceText(hindiGreeting).suppress, false);
       ctrl.onGeminiTurnComplete(hindiGreeting);
       ctrl.onAgentPlaybackDone(ctrl.getCurrentResponseId());

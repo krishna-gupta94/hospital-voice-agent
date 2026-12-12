@@ -1011,6 +1011,8 @@ export class MongoClinicRepository implements ClinicDataStore {
           typeof clean.gemini_cost_inr === 'number'
             ? clean.gemini_cost_inr
             : null,
+        recording_objection: Boolean(clean.recording_objection),
+        recording_objection_note: clean.recording_objection_note ?? null,
       };
     });
   }

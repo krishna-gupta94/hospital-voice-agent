@@ -409,7 +409,7 @@ test('Full uncompressed system prompt includes hospital name, Hindi greeting, li
   assert.ok(prompt.includes('Sunrise Health Hospital'));
   assert.ok(
     prompt.includes(
-      'Namaste, Sunrise Health Hospital me aapka swagat hai. Main aapki kya madad kar sakti hoon?'
+      'नमस्ते, Sunrise Health Hospital में आपका स्वागत है। मैं अस्पताल की AI सहायक हूँ, और यह कॉल रिकॉर्ड हो सकती है। मैं आपकी क्या मदद कर सकती हूँ?'
     )
   );
   assert.ok(prompt.includes('get_hospital_info'));

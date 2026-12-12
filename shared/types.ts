@@ -173,6 +173,8 @@ export interface CallLogRecord {
   thinking_tokens?: number | null;
   gemini_cost_usd?: number | null;
   gemini_cost_inr: number | null;
+  recording_objection?: boolean;
+  recording_objection_note?: string | null;
 }
 
 export interface CallCostSummary {

@@ -102,7 +102,9 @@ export function computePcm16Base64Rms(base64Pcm16: string): number {
 
 /**
  * Detects if a mid-call utterance is repeating the Hindi opening hospital greeting
- * ("Namaste, <Hospital> me aapka swagat hai...").
+ * (including the AI assistant + recording notice opening).
+ * Intentionally does NOT match a caller-prompted one-line AI identity answer
+ * ("जी नहीं, मैं अस्पताल की AI सहायक हूँ।").
  */
 export function isHindiOpeningGreetingRepeat(text: string): boolean {
   const cleaned = (text || '').trim();
@@ -111,11 +113,11 @@ export function isHindiOpeningGreetingRepeat(text: string): boolean {
     /namaste[\s,!.\-].{0,90}\b(?:me|mein|m)\s+aapka\s+swagat\s+hai\b/i.test(
       cleaned
     ) ||
-    /aapka\s+swagat\s+hai[\s,!.\-]*main\s+aapki\s+kya\s+madad\s+kar\s+sakti/i.test(
+    /aapka\s+swagat\s+hai.{0,160}main\s+aapki\s+kya\s+madad\s+kar\s+sakti/i.test(
       cleaned
     ) ||
     /नमस्ते[\s,!.\-].{0,90}आपका\s+स्वागत\s+है/.test(cleaned) ||
-    /आपका\s+स्वागत\s+है.{0,40}मैं\s+आपकी\s+क्या\s+मदद\s+कर\s+सकती/.test(cleaned)
+    /आपका\s+स्वागत\s+है.{0,160}मैं\s+आपकी\s+क्या\s+मदद\s+कर\s+सकती/.test(cleaned)
   ) {
     return true;
   }
@@ -151,37 +153,85 @@ export function joinTranscriptionChunk(existing: string, chunk: string): string 
 export type CallerLanguagePreference = 'hindi' | 'hinglish' | 'english';
 
 /**
- * Detects whether the caller is speaking Devanagari Hindi, Hinglish, or English.
+ * Detects whether the caller is speaking Devanagari Hindi, Hinglish, or English,
+ * preserving the previous language on neutral turns (names, digits, single words).
  */
 export function detectCallerLanguage(
   utterance: string,
-  previous: CallerLanguagePreference = 'hinglish'
+  previous: CallerLanguagePreference = 'hindi'
 ): CallerLanguagePreference {
   const clean = (utterance || '').trim();
   if (!clean) return previous;
-  if (/[\u0900-\u097F]/.test(clean)) {
-    if (/\b(?:english|in english|angrezi)\b/i.test(clean)) return 'english';
+
+  // Explicit request to switch to English (works in Hindi, Hinglish, or English)
+  if (
+    /(?:\b(?:in\s+english|speak\s+(?:in\s+)?english|english\s+(?:please|me|mein)|talk\s+in\s+english|angrezi\s+me(?:in)?)\b|इंग्लिश\s*में|अंग्रे[जज़]ी\s*में)/iu.test(
+      clean
+    )
+  ) {
+    return 'english';
+  }
+
+  // Explicit request to switch to Hindi
+  if (
+    /(?:\b(?:in\s+hindi|speak\s+(?:in\s+)?hindi|hindi\s+(?:please|me|mein|bata(?:o|iye|yein)|bol(?:o|iye)))\b|हिंदी\s*में|हिन्दी\s*में)/iu.test(
+      clean
+    )
+  ) {
     return 'hindi';
   }
-  if (/\b(?:hindi\s+me(?:in)?|hindi\s+bata(?:o|iye|yein))\b/i.test(clean)) {
+
+  if (/[\u0900-\u097F]/.test(clean)) {
     return 'hindi';
   }
   if (
-    /\b(?:mera|meri|naam|umar|saal|dard|bukhaar|kal|aaj|subah|shaam|baje|haan|nahi|theek|karni|karna|karwana|kripya|dhanyavaad|namaste|bataiye|batao|chahiye|pareshani|takleef|mujhe|aap|kya|kitni|kab|shukriya|bata|dijiye|rahega)\b/i.test(
+    /\b(?:mera|meri|naam|umar|saal|dard|bukhaar|kal|aaj|subah|shaam|baje|haan|nahi|theek|karni|karna|karwana|kripya|dhanyavaad|namaste|bataiye|batao|chahiye|pareshani|takleef|mujhe|aap|kya|kitni|kab|shukriya|bata|dijiye|rahega|insaan|insan|mat|karo|kijiye)\b/i.test(
       clean
     )
   ) {
     return 'hinglish';
   }
   if (
-    /[a-z]{3,}/i.test(clean) &&
-    /\b(?:please|would|want|book|appointment|doctor|tomorrow|morning|evening|thank|hello|my name|years old|confirm|yes)\b/i.test(
+    /[a-z]{2,}/i.test(clean) &&
+    /\b(?:please|would|want|need|have|book|booking|appointment|doctor|dentist|tooth|pain|fever|checkup|tomorrow|today|morning|afternoon|evening|monday|tuesday|wednesday|thursday|friday|saturday|sunday|thank|thanks|hello|hi|my\s+name|name\s+is|i\s+am|i'm|years\s+old|age\s+is|confirm|correct|yes|no|human|real\s+person|assistant|record|recording|english|timings|fees|available|reschedule|cancel|change|sir|madam|ma'am|can\s+i|could\s+you|are\s+you|do\s+not|don't)\b/i.test(
       clean
     )
   ) {
     return 'english';
   }
   return previous;
+}
+
+/**
+ * Returns true when the caller explicitly asks whether the agent is a human / real person / AI.
+ */
+export function isCallerAskingIfHuman(utterance: string): boolean {
+  const clean = (utterance || '').trim();
+  if (!clean) return false;
+  return /(?:are\s+you\s+(?:a\s+)?(?:human|real\s+person|real|an?\s+ai|ai|a\s+robot|a\s+bot|person)|am\s+i\s+(?:talking|speaking)\s+to\s+(?:a\s+)?(?:human|real\s+person|an?\s+ai|a\s+robot)|is\s+this\s+(?:a\s+)?(?:human|real\s+person|an?\s+ai|a\s+robot)|kya\s+aap\s+(?:ek\s+)?(?:insaan|insan|real\s+person|human|ai|robot|asli)|aap\s+(?:insaan|insan|real\s+person|ai|robot)\s+hain|क्या\s+आप\s+(?:एक\s+)?(?:इंसान|असली\s+इंसान|मनुष्य|एआई|ai|रोबोट)|आप\s+(?:इंसान|असली|एआई|ai|रोबोट)\s+हैं)/iu.test(
+    clean
+  );
+}
+
+/**
+ * Returns true when the caller objects to call recording in Hindi, Hinglish, or English.
+ * Used to flag `recording_objection` in the call log so staff can review it while the
+ * agent continues helping without arguing.
+ */
+export function isCallerRecordingObjection(utterance: string): boolean {
+  const clean = (utterance || '').trim();
+  if (!clean) return false;
+  // Ignore explicit consent ("you can record", "no problem with recording", "record kar sakte hain")
+  if (
+    /(?:you\s+can\s+record|okay\s+(?:to\s+)?record|fine\s+(?:to\s+)?record|no\s+(?:problem|issue)\s+with\s+recording|record\s+kar\s+sakte|रिकॉर्ड\s+कर\s+सकते)/iu.test(
+      clean
+    )
+  ) {
+    return false;
+  }
+  return /(?:don'?t\s+record|do\s+not\s+record|not\s+record(?:ed|ing)?|stop\s+recording|no\s+recording|turn\s+off\s+recording|don'?t\s+want\s+(?:this\s+call\s+|to\s+be\s+)?recorded|do\s+not\s+want\s+(?:this\s+call\s+|to\s+be\s+)?recorded|prefer\s+not\s+to\s+be\s+recorded|object\s+to\s+(?:the\s+|this\s+)?recording|please\s+don'?t\s+record|record\s+mat\s+(?:karo|karna|kijiye|kariye)|recording\s+(?:mat\s+(?:karo|karna|kijiye)|band\s+(?:karo|kijiye)|nahi\s+chahiye)|record\s+nahi\s+(?:karna|karni|honi|chahiye)|रिकॉर्ड\s*(?:मत|न\s*करें|ना\s*करें|नहीं)|रिकॉर्डिंग\s*(?:मत|बंद|न\s*करें|ना\s*करें|नहीं))/iu.test(
+    clean
+  );
 }
 
 /**
@@ -192,7 +242,7 @@ export function isCallerRepeatOrLanguageRequest(utterance: string): boolean {
   const clean = (utterance || '').trim();
   if (!clean) return false;
   return (
-    /(?:हिंदी\s*में|हिन्दी\s*में|hindi\s+me(?:in)?|in\s+hindi|in\s+english|english\s+me(?:in)?)/i.test(
+    /(?:हिंदी\s*में|हिन्दी\s*में|इंग्लिश\s*में|अंग्रे[जज़]ी\s*में|hindi\s+me(?:in)?|in\s+hindi|in\s+english|english\s+(?:me(?:in)?|please)|speak\s+(?:in\s+)?(?:english|hindi))/iu.test(
       clean
     ) ||
     /(?:फिर\s*से\s*बता|दोबारा\s*बता|समझ\s*नहीं|सुनाई\s*नहीं|एक\s*बार\s*और|क्या\s*बोला|क्या\s*कहा|repeat|say\s+that\s+again|pardon|didn'?t\s+hear|phir\s+se\s+bata|dobara\s+bata|samajh\s+nahi|sunai\s+nahi)/i.test(

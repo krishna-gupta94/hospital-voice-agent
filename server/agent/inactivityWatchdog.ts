@@ -109,6 +109,8 @@ const RELATED_FLOW_PATTERNS: RegExp[] = [
   /\b(pain|dard|ache|fever|bukhar|bukhaar|cough|khansi|cold|jukam|zukam|headache|migraine|stomach|pet|tooth|teeth|daant|dant|cavity|gum|allergy|rash|itching|khujli|bp|pressure|sugar|diabetes|chest|back|kamar|knee|ghutna|joint|jod|neck|gardan|ear|kaan|throat|gala|viral|infection|injury|injured|chot|fracture|swelling|sujan|bleeding|dizzy|chakkar|vomit|ulti|problem|issue|bimari|tabiyat|tbiyat|sick|ill|unwell|health|medicine|dawai|dawa|tablet|prescription|cleaning|scaling|filling|root canal|pair|pao|paon|foot|feet|leg|taang|ankle|takhna|sprain|moch|shoulder|kandha|wrist|bone|haddi)\b/i,
   // Devanagari equivalents (including पर्चा/पर्ची, दिखाना, लगवाना, चेकअप, इलाज, रीशेड्यूल/रिशेड्यूल/रीशेडूल, कैंसल/कैंसिल, पहली/दूसरी वाली)
   /(डॉक्टर|डाक्टर|फीस|चार्ज|टाइमिंग|समय|पता|लोकेशन|अपॉइंटमेंट|अपाइंटमेंट|पर्चा|पर्ची|लगाना|लगवाना|बनवाना|दिखाना|दिखवाना|बुक|बुकिंग|कैंसल|कैंसिल|कॅन्सल|कॅन्सिल|केंसिल|केंसल|रद्द|रीशेड्यूल|रिशेड्यूल|रिसेड्यूल|रीशेडूल|रिशेडूल|बदल|चेंज|शिफ्ट|चेक|देखनी|दिखाइए|एक्टिव|रजिस्टर्ड|स्टेटस|डिटेल|लिस्ट|पहली|दूसरी|तीसरी|स्लॉट|चेकअप|ओपीडी|दर्द|बुखार|खांसी|जुकाम|दांत|दाँत|पैर|चोट|हड्डी|घुटने|मोच|सूजन|इलाज|हॉस्पिटल|अस्पताल|क्लिनिक|कितनी|कितना|कहाँ|कहां|कौन|सेवा|जांच|जाँच|रिपोर्ट|दवाई|तबीयत|समस्या|परेशानी|मरीज)/u,
+  // AI identity questions, recording objections, and language-switch requests
+  /\b(human|real\s+person|ai|robot|bot|assistant|insaan|insan|record|recording|recorded|english|hindi|angrezi)\b|(?:इंसान|असली\s+इंसान|एआई|सहायक|रोबोट|रिकॉर्ड|रिकॉर्डिंग|इंग्लिश|अंग्रेजी|अंग्रेज़ी|हिंदी|हिन्दी)/iu,
 ];
 
 /**

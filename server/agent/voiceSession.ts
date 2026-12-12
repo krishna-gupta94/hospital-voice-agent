@@ -79,12 +79,25 @@ import {
   detectCallerLanguage,
   FullConversationHistory,
   HINDI_PATIENT_SILENCE_DURATION_MS,
+  isCallerRecordingObjection,
   isCallerRepeatOrLanguageRequest,
   isHindiOpeningGreetingRepeat,
   isIncompleteHindiAgentReply,
   joinTranscriptionChunk,
   VOICE_AUDIO_RMS_THRESHOLD,
 } from './voiceSessionConfig.ts';
+
+const ENGLISH_SHORT_STEP_QUESTION: Record<IntakeFieldKey, string> = {
+  greeting: 'Hello, how may I help you?',
+  name: 'Please tell me your full name.',
+  age: 'What is your age?',
+  phone: 'Please tell me your 10-digit mobile number.',
+  service: 'What health problem or checkup do you need the appointment for?',
+  doctor: 'Which doctor would you like to consult?',
+  date: 'Which date would you prefer for your appointment?',
+  time: 'What time slot would you prefer?',
+  confirm: 'Is all this information correct?',
+};
 
 export { computePcm16Base64Rms, VOICE_AUDIO_RMS_THRESHOLD };
 
@@ -185,13 +198,15 @@ export class VoiceAgentSession {
   private foundBookings: BookingRecord[] = [];
   private isSlotConflictTurn = false;
   private slotConflictActive = false;
-  private callerLanguage: CallerLanguagePreference = 'hinglish';
+  private callerLanguage: CallerLanguagePreference = 'hindi';
   private allowRepeatExplainThisTurn = false;
   private matchedBookingId: string | null = null;
   private recentCallerUtterances: string[] = [];
   private summarySpokenForCurrentState = false;
   private nonYesConfirmAttempts = 0;
   private finalBookingConfirmationSpoken = false;
+  private recordingObjection = false;
+  private recordingObjectionNote: string | null = null;
 
   private activeCallerDraftId: string | null = null;
   private activeCallerDraft = '';
@@ -1110,6 +1125,17 @@ export class VoiceAgentSession {
     const isRepeatOrTranslate = isCallerRepeatOrLanguageRequest(utterance);
     this.recentCallerUtterances = [...this.recentCallerUtterances.slice(-4), utterance];
 
+    // If caller objects to call recording, note & flag it for the call log and continue helping without arguing
+    if (isCallerRecordingObjection(utterance)) {
+      this.recordingObjection = true;
+      if (!this.recordingObjectionNote) {
+        this.recordingObjectionNote = utterance.trim().slice(0, 200);
+      }
+      console.info(
+        `[VoiceSession ${this.sessionId}] Caller objected to recording — flagged in call log`
+      );
+    }
+
     // Handle 5-second post-completion CLOSING state first
     if (this.controller.getState() === 'CLOSING') {
       const closingOutcome = this.controller.onClosingCallerTranscript(utterance);
@@ -1211,12 +1237,20 @@ export class VoiceAgentSession {
     ) {
       this.nonYesConfirmAttempts += 1;
       const callbackNum = this.settings.human_callback_number.trim();
-      const callbackOffer = callbackNum
-        ? `Koi baat nahi, hamari reception team aapko ${callbackNum} se callback kar legi. Dhanyavaad!`
-        : 'Koi baat nahi, hamari reception team aapko thodi der mein callback kar legi. Dhanyavaad!';
+      const isEnglish = this.callerLanguage === 'english';
+      const callbackOffer = isEnglish
+        ? callbackNum
+          ? `No problem, our reception team will call you back from ${callbackNum}. Thank you.`
+          : 'No problem, our reception team will call you back shortly. Thank you.'
+        : callbackNum
+          ? `Koi baat nahi, hamari reception team aapko ${callbackNum} se callback kar legi. Dhanyavaad!`
+          : 'Koi baat nahi, hamari reception team aapko thodi der mein callback kar legi. Dhanyavaad!';
+      const confirmPromptLine = isEnglish
+        ? 'Is all this information correct?'
+        : 'Kya ye jaankari sahi hai?';
       const nextPrompt =
         this.nonYesConfirmAttempts === 1
-          ? `The caller did NOT confirm the summary (they said "${utterance}"). Do NOT call save_booking. Ask ONLY this short confirmation question once more verbatim: "Kya ye jaankari sahi hai?" ${this.getLanguageDirective()}`
+          ? `The caller did NOT confirm the summary (they said "${utterance}"). Do NOT call save_booking. Ask ONLY this short confirmation question once more verbatim: "${confirmPromptLine}" ${this.getLanguageDirective()}`
           : `The caller still did not confirm the booking. Do NOT call save_booking. Politely offer a reception callback by speaking ONLY this line verbatim: "${callbackOffer}" ${this.getLanguageDirective()}`;
       this.controller.beginForcedCleanStepLineTurn();
       this.sendClientContent(nextPrompt, true);
@@ -1794,12 +1828,12 @@ export class VoiceAgentSession {
 
   private getLanguageDirective(): string {
     if (this.callerLanguage === 'hindi') {
-      return 'IMPORTANT: Reply strictly in natural spoken Hindi (matching the caller) — NEVER switch to English.';
+      return 'IMPORTANT: Reply strictly in natural spoken Hindi (matching the caller) — NEVER switch to English or mix Hindi and English in one sentence.';
     }
     if (this.callerLanguage === 'hinglish') {
-      return 'IMPORTANT: Reply in warm natural Hindi / Hinglish matching the caller — NEVER switch to pure English.';
+      return 'IMPORTANT: Reply in warm natural Hindi (matching the caller) — NEVER force English on a Hindi caller.';
     }
-    return 'Reply in warm natural English matching the caller.';
+    return 'IMPORTANT: Reply FULLY in simple, clear Indian English (polite, plain words, natural Indian phrasing, no American/British slang or accent). NEVER speak Hindi or mix Hindi words into English sentences.';
   }
 
   private buildExistingBookingGuidance(details: CollectedDetails): string {
@@ -1818,13 +1852,18 @@ export class VoiceAgentSession {
     details: CollectedDetails,
     preferredReplacement?: string
   ): string {
+    const isEnglish = this.callerLanguage === 'english';
     if (this.savedBooking) {
       const readableDate = formatReadableCalendarDate(
         this.savedBooking.appointment_date
       );
+      if (isEnglish) {
+        return `Your appointment with ${this.savedBooking.doctor_name || getSpokenHospitalName(this.settings)} is confirmed for ${readableDate} at ${this.savedBooking.appointment_time}. Thank you.`;
+      }
       return `Aapki appointment ${this.savedBooking.doctor_name || getSpokenHospitalName(this.settings)} ke saath ${readableDate} ko ${this.savedBooking.appointment_time} par book ho gayi hai. Dhanyavaad!`;
     }
     if (
+      !isEnglish &&
       preferredReplacement &&
       preferredReplacement.trim() &&
       !(
@@ -1836,7 +1875,12 @@ export class VoiceAgentSession {
     }
     const targetStep = getNextMissingStep(details, field);
     if (targetStep === 'confirm') {
-      return `${buildConfirmationSummary(details)} — Kya ye jaankari sahi hai?`;
+      return isEnglish
+        ? `${buildConfirmationSummary(details)} — Is all this information correct?`
+        : `${buildConfirmationSummary(details)} — Kya ye jaankari sahi hai?`;
+    }
+    if (isEnglish) {
+      return ENGLISH_SHORT_STEP_QUESTION[targetStep];
     }
     return SHORT_STEP_QUESTION[targetStep] || PLAIN_STEP_QUESTION[targetStep];
   }
@@ -1885,7 +1929,9 @@ export class VoiceAgentSession {
       reason === 'out_of_order_step' &&
       field === 'name' &&
       !details.name
-        ? 'Ji, kripya apna poora naam aur surname bata dijiye.'
+        ? this.callerLanguage === 'english'
+          ? 'Please tell me your full name.'
+          : 'Ji, kripya apna poora naam aur surname bata dijiye.'
         : this.buildCleanLineForCurrentStep(field, details, replacement);
 
     if (
@@ -2255,6 +2301,8 @@ export class VoiceAgentSession {
           thinking_tokens: usage.thinking_tokens,
           gemini_cost_usd: usage.gemini_cost_usd,
           gemini_cost_inr: usage.gemini_cost_inr,
+          recording_objection: this.recordingObjection,
+          recording_objection_note: this.recordingObjectionNote,
         });
         if (this.repo.listCallLogs) {
           const allLogs = await this.repo.listCallLogs();

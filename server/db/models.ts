@@ -185,6 +185,8 @@ const CallLogSchema = new Schema<CallLogRecord>(
     thinking_tokens: { type: Number, default: null },
     gemini_cost_usd: { type: Number, default: null },
     gemini_cost_inr: { type: Number, default: null },
+    recording_objection: { type: Boolean, default: false },
+    recording_objection_note: { type: String, default: null },
   },
   { collection: 'call_logs', versionKey: false }
 );

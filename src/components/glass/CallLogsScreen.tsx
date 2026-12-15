@@ -6,27 +6,24 @@ import {
 } from 'lucide-react';
 import type {
   BookingRecord,
-  CallCostSummary,
   CallLogRecord,
 } from '../../../shared/types';
 import {
-  computeCallLogAggregates,
-  computeTotalTokens,
   formatDurationClock,
   formatDurationCompact,
-  formatInr,
-  formatTimeOnly,
   formatTimestampShort,
   getTodayIso,
 } from '../../utils/portalMetrics';
 
 interface CallLogsScreenProps {
   callLogs: CallLogRecord[];
-  costSummary: CallCostSummary;
   appointments: BookingRecord[];
   loading: boolean;
   onRefresh: () => Promise<void>;
-  onSelectTranscript: (booking: BookingRecord) => void;
+  onSelectCallTranscript: (
+    log: CallLogRecord,
+    linkedBooking: BookingRecord | null
+  ) => void;
 }
 
 const END_REASON_META: Record<
@@ -75,20 +72,16 @@ const END_REASON_META: Record<
   },
 };
 
-function formatTokens(val: number | null | undefined): string {
-  if (val === null || val === undefined || !Number.isFinite(val)) return '—';
-  return val.toLocaleString('en-IN');
-}
-
 export function CallLogsScreen({
   callLogs,
-  costSummary,
   appointments,
   loading,
   onRefresh,
-  onSelectTranscript,
+  onSelectCallTranscript,
 }: CallLogsScreenProps) {
-  const [modelFilter, setModelFilter] = useState<string>('all');
+  const [outcomeFilter, setOutcomeFilter] = useState<'all' | 'booked' | 'no_booking'>(
+    'all'
+  );
   const [periodFilter, setPeriodFilter] = useState<'all' | 'today' | 'month'>(
     'all'
   );
@@ -96,19 +89,12 @@ export function CallLogsScreen({
     callLogs[0]?.session_id ?? null
   );
 
-  const uniqueModels = useMemo(() => {
-    const set = new Set<string>();
-    for (const log of callLogs) {
-      if (log.model_name) set.add(log.model_name);
-    }
-    return Array.from(set);
-  }, [callLogs]);
-
   const filteredLogs = useMemo(() => {
     const todayIso = getTodayIso();
     const monthPrefix = todayIso.slice(0, 7);
     return callLogs.filter((log) => {
-      if (modelFilter !== 'all' && log.model_name !== modelFilter) return false;
+      if (outcomeFilter === 'booked' && !log.matched_booking_id) return false;
+      if (outcomeFilter === 'no_booking' && log.matched_booking_id) return false;
       if (periodFilter === 'today') {
         const logDate = getTodayIso(new Date(log.started_at));
         if (logDate !== todayIso) return false;
@@ -118,12 +104,30 @@ export function CallLogsScreen({
       }
       return true;
     });
-  }, [callLogs, modelFilter, periodFilter]);
+  }, [callLogs, outcomeFilter, periodFilter]);
 
-  const aggregates = useMemo(
-    () => computeCallLogAggregates(filteredLogs),
-    [filteredLogs]
-  );
+  const summary = useMemo(() => {
+    const todayIso = getTodayIso();
+    let todayCalls = 0;
+    let totalDurationSeconds = 0;
+    let bookedCalls = 0;
+    for (const log of filteredLogs) {
+      totalDurationSeconds += Math.max(0, Number(log.duration_seconds) || 0);
+      if (getTodayIso(new Date(log.started_at)) === todayIso) {
+        todayCalls += 1;
+      }
+      if (log.matched_booking_id) {
+        bookedCalls += 1;
+      }
+    }
+    return {
+      totalCalls: filteredLogs.length,
+      todayCalls,
+      totalDurationSeconds,
+      bookedCalls,
+      noBookingCalls: filteredLogs.length - bookedCalls,
+    };
+  }, [filteredLogs]);
 
   const selectedLog =
     filteredLogs.find((l) => l.session_id === selectedSessionId) ??
@@ -136,21 +140,59 @@ export function CallLogsScreen({
     }
   }, [selectedLog, selectedSessionId]);
 
+  const appointmentsById = useMemo(() => {
+    const map = new Map<string, BookingRecord>();
+    for (const appt of appointments) {
+      map.set(appt.id, appt);
+    }
+    return map;
+  }, [appointments]);
+
   const linkedBooking = useMemo(() => {
     if (!selectedLog?.matched_booking_id) return null;
-    return (
-      appointments.find((a) => a.id === selectedLog.matched_booking_id) ?? null
-    );
-  }, [appointments, selectedLog]);
+    return appointmentsById.get(selectedLog.matched_booking_id) ?? null;
+  }, [appointmentsById, selectedLog]);
 
-  const totalTokens = selectedLog ? computeTotalTokens(selectedLog) : null;
+  const selectedMeta = selectedLog
+    ? END_REASON_META[selectedLog.end_reason] ?? {
+        label: selectedLog.end_reason,
+        badgeClass:
+          'bg-slate-500/15 text-slate-700 dark:text-slate-300 border-slate-500/30',
+      }
+    : null;
+
+  const captured = selectedLog?.captured_details ?? null;
+  const resolvedName =
+    selectedLog?.patient_name ||
+    captured?.name ||
+    linkedBooking?.patient_name ||
+    '';
+  const resolvedAge =
+    captured?.age ||
+    (linkedBooking?.age !== null && linkedBooking?.age !== undefined
+      ? String(linkedBooking.age)
+      : '');
+  const resolvedPhone = captured?.phone || linkedBooking?.phone || '';
+  const resolvedService =
+    captured?.service || linkedBooking?.service_or_problem || '';
+  const resolvedDoctor =
+    captured?.doctor_name || linkedBooking?.doctor_name || '';
+  const resolvedDate =
+    captured?.date || linkedBooking?.appointment_date || '';
+  const resolvedTime =
+    captured?.time || linkedBooking?.appointment_time || '';
+
+  const selectedTranscriptEntries =
+    selectedLog?.full_transcript && selectedLog.full_transcript.length > 0
+      ? selectedLog.full_transcript
+      : linkedBooking?.full_transcript ?? [];
 
   return (
     <div className="space-y-4">
-      {/* Top KPI Summary Bar + Filter Strip */}
+      {/* Top KPI Summary Bar + Filter Strip (Zero cost fields) */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-stretch">
         <section
-          aria-label="Call Logs Cost Summary"
+          aria-label="Call Logs Summary"
           className="glass-panel rounded-[22px] p-4 sm:p-5 xl:col-span-8 grid grid-cols-2 sm:grid-cols-4 gap-4"
         >
           <div>
@@ -161,10 +203,22 @@ export function CallLogsScreen({
               data-testid="logs-total-calls"
               className="mt-1.5 text-2xl sm:text-3xl font-display font-bold font-mono tabular-nums text-slate-950 dark:text-white"
             >
-              {aggregates.totalCalls}
+              {summary.totalCalls}
             </div>
             <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
-              {aggregates.meteredCalls} metered
+              Logged sessions
+            </div>
+          </div>
+
+          <div>
+            <div className="text-xs text-slate-500 dark:text-slate-400">
+              Today&apos;s Calls
+            </div>
+            <div className="mt-1.5 text-2xl sm:text-3xl font-display font-bold font-mono tabular-nums text-slate-950 dark:text-white">
+              {summary.todayCalls}
+            </div>
+            <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+              Calls today
             </div>
           </div>
 
@@ -173,38 +227,22 @@ export function CallLogsScreen({
               Total Duration
             </div>
             <div className="mt-1.5 text-2xl sm:text-3xl font-display font-bold font-mono tabular-nums text-slate-950 dark:text-white">
-              {formatDurationCompact(aggregates.totalDurationSeconds)}
+              {formatDurationCompact(summary.totalDurationSeconds)}
             </div>
             <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
-              All logged audio
+              All logged calls
             </div>
           </div>
 
           <div>
             <div className="text-xs text-slate-500 dark:text-slate-400">
-              Total Cost
+              Booked Calls
             </div>
             <div className="mt-1.5 text-2xl sm:text-3xl font-display font-bold font-mono tabular-nums text-slate-950 dark:text-white">
-              {formatInr(
-                periodFilter === 'all' && modelFilter === 'all'
-                  ? costSummary.total_cost_inr
-                  : aggregates.totalCostInr
-              )}
+              {summary.bookedCalls}
             </div>
             <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
-              Today: {formatInr(costSummary.today_cost_inr)}
-            </div>
-          </div>
-
-          <div>
-            <div className="text-xs text-slate-500 dark:text-slate-400">
-              Avg. Cost / Call
-            </div>
-            <div className="mt-1.5 text-2xl sm:text-3xl font-display font-bold font-mono tabular-nums text-slate-950 dark:text-white">
-              {formatInr(aggregates.avgCostInr)}
-            </div>
-            <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
-              Real Gemini usage
+              {summary.noBookingCalls} without booking
             </div>
           </div>
         </section>
@@ -213,21 +251,22 @@ export function CallLogsScreen({
           aria-label="Call Logs Filters"
           className="glass-panel rounded-[22px] p-4 sm:p-5 xl:col-span-4 flex flex-wrap items-center justify-between gap-2.5"
         >
-          <label htmlFor="logs-model-filter" className="sr-only">
-            Filter by model
+          <label htmlFor="logs-outcome-filter" className="sr-only">
+            Filter by booking outcome
           </label>
           <select
-            id="logs-model-filter"
-            value={modelFilter}
-            onChange={(e) => setModelFilter(e.target.value)}
+            id="logs-outcome-filter"
+            value={outcomeFilter}
+            onChange={(e) =>
+              setOutcomeFilter(
+                e.target.value as 'all' | 'booked' | 'no_booking'
+              )
+            }
             className="glass-input flex-1 min-w-[120px] rounded-xl px-3 py-2 text-xs font-medium"
           >
-            <option value="all">All Models</option>
-            {uniqueModels.map((m) => (
-              <option key={m} value={m}>
-                {m}
-              </option>
-            ))}
+            <option value="all">All Calls</option>
+            <option value="booked">Booked Only</option>
+            <option value="no_booking">No Booking</option>
           </select>
 
           <label htmlFor="logs-period-filter" className="sr-only">
@@ -260,7 +299,7 @@ export function CallLogsScreen({
         </section>
       </div>
 
-      {/* Main Split: Call Logs Table + Right Token Breakdown Panel */}
+      {/* Main Split: Call Logs Table + Right Call Details & Transcript Panel */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
         <section
           aria-label="Call Logs Table"
@@ -273,8 +312,8 @@ export function CallLogsScreen({
                   No call logs match this filter
                 </p>
                 <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                  Completed Gemini Live calls will appear here automatically
-                  with real token counts and cost in ₹.
+                  Every call will appear here automatically with its date,
+                  duration, status, captured fields, and full transcript.
                 </p>
               </div>
             ) : (
@@ -284,16 +323,15 @@ export function CallLogsScreen({
                     <th className="py-3 pl-4 pr-2 whitespace-nowrap">
                       Call ID
                     </th>
-                    <th className="py-3 px-2 whitespace-nowrap">Time</th>
+                    <th className="py-3 px-2 whitespace-nowrap">
+                      Date &amp; Time
+                    </th>
                     <th className="py-3 px-2 whitespace-nowrap">Caller</th>
                     <th className="py-3 px-2 whitespace-nowrap">Duration</th>
                     <th className="py-3 px-2 whitespace-nowrap">Status</th>
-                    <th className="py-3 px-2 whitespace-nowrap">Model</th>
-                    <th className="py-3 px-2 text-right whitespace-nowrap">
-                      Cost (₹)
-                    </th>
+                    <th className="py-3 px-2 whitespace-nowrap">Booking</th>
                     <th className="py-3 pl-2 pr-4 text-right whitespace-nowrap">
-                      Actions
+                      Transcript
                     </th>
                   </tr>
                 </thead>
@@ -305,6 +343,14 @@ export function CallLogsScreen({
                         'bg-slate-500/15 text-slate-700 dark:text-slate-300 border-slate-500/30',
                     };
                     const isSelected = selectedLog?.session_id === log.session_id;
+                    const rowBooking = log.matched_booking_id
+                      ? appointmentsById.get(log.matched_booking_id) ?? null
+                      : null;
+                    const callerLabel =
+                      log.patient_name ||
+                      log.captured_details?.name ||
+                      rowBooking?.patient_name ||
+                      'Inbound Caller';
                     return (
                       <tr
                         key={`${log.session_id}-${idx}`}
@@ -319,13 +365,13 @@ export function CallLogsScreen({
                           {log.session_id}
                         </td>
                         <td className="py-3 px-2 font-mono text-[11px] tabular-nums text-slate-600 dark:text-slate-300 whitespace-nowrap">
-                          {formatTimeOnly(log.started_at)}
+                          {formatTimestampShort(log.started_at)}
                         </td>
                         <td
-                          title={log.patient_name || 'Inbound Caller'}
-                          className="py-3 px-2 text-slate-800 dark:text-slate-200 max-w-[118px] truncate"
+                          title={callerLabel}
+                          className="py-3 px-2 text-slate-800 dark:text-slate-200 max-w-[130px] truncate"
                         >
-                          {log.patient_name || 'Inbound Caller'}
+                          {callerLabel}
                         </td>
                         <td className="py-3 px-2 font-mono text-[11px] tabular-nums text-slate-700 dark:text-slate-300 whitespace-nowrap">
                           {formatDurationClock(log.duration_seconds)}
@@ -351,14 +397,16 @@ export function CallLogsScreen({
                             )}
                           </div>
                         </td>
-                        <td
-                          title={log.model_name || undefined}
-                          className="py-3 px-2 font-mono text-[11px] text-slate-600 dark:text-slate-400 max-w-[120px] truncate"
-                        >
-                          {log.model_name || '—'}
-                        </td>
-                        <td className="py-3 px-2 text-right font-mono font-semibold tabular-nums text-slate-950 dark:text-white whitespace-nowrap">
-                          {formatInr(log.gemini_cost_inr)}
+                        <td className="py-3 px-2 font-mono text-[11px] whitespace-nowrap">
+                          {log.matched_booking_id ? (
+                            <span className="text-emerald-700 dark:text-emerald-300 font-medium">
+                              {log.matched_booking_id}
+                            </span>
+                          ) : (
+                            <span className="text-slate-500 dark:text-slate-400">
+                              No booking
+                            </span>
+                          )}
                         </td>
                         <td className="py-3 pl-2 pr-4 text-right whitespace-nowrap">
                           <button
@@ -366,8 +414,9 @@ export function CallLogsScreen({
                             onClick={(e) => {
                               e.stopPropagation();
                               setSelectedSessionId(log.session_id);
+                              onSelectCallTranscript(log, rowBooking);
                             }}
-                            aria-label={`Inspect token breakdown for ${log.session_id}`}
+                            aria-label={`View full transcript for ${log.session_id}`}
                             className="p-1.5 rounded-lg btn-secondary-glass inline-flex items-center justify-center"
                           >
                             <FileText className="w-3.5 h-3.5" aria-hidden="true" />
@@ -382,86 +431,101 @@ export function CallLogsScreen({
           </div>
         </section>
 
-        {/* Right Panel: Token Breakdown */}
+        {/* Right Panel: Call Details & Captured Fields */}
         <aside
-          aria-label="Token Breakdown"
+          aria-label="Call Details"
           className="glass-panel-elevated rounded-[22px] p-5 sm:p-6 xl:col-span-4 space-y-4"
         >
-          <div>
-            <h3 className="text-base font-display font-semibold text-slate-950 dark:text-white">
-              Token Breakdown
-            </h3>
-            <p className="text-xs font-mono text-slate-500 dark:text-slate-400 mt-0.5">
-              {selectedLog
-                ? `(${selectedLog.session_id})`
-                : 'Select a call row'}
-            </p>
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <h3 className="text-base font-display font-semibold text-slate-950 dark:text-white">
+                Call Details
+              </h3>
+              <p className="text-xs font-mono text-slate-500 dark:text-slate-400 mt-0.5">
+                {selectedLog ? selectedLog.session_id : 'Select a call row'}
+              </p>
+            </div>
+            {selectedMeta && (
+              <span
+                className={`inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-medium border ${selectedMeta.badgeClass}`}
+              >
+                {selectedMeta.label}
+              </span>
+            )}
           </div>
 
           {!selectedLog ? (
             <p className="text-xs text-slate-500 dark:text-slate-400 py-8 text-center">
-              Click any call log on the left to inspect its Gemini Live token
-              usage and cost breakdown.
+              Click any call log on the left to inspect its captured details and
+              full transcript.
             </p>
           ) : (
             <>
-              <div className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
-                Started: {formatTimestampShort(selectedLog.started_at)}
+              <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+                <span>{formatTimestampShort(selectedLog.started_at)}</span>
+                <span>{formatDurationClock(selectedLog.duration_seconds)}</span>
               </div>
 
-              <dl className="space-y-3 text-xs sm:text-sm pt-2 border-t border-slate-900/8 dark:border-white/8">
+              <dl className="space-y-2.5 text-xs sm:text-sm pt-2 border-t border-slate-900/8 dark:border-white/8">
                 <div className="flex items-center justify-between gap-2">
-                  <dt className="text-slate-600 dark:text-slate-400">
-                    Audio Input Tokens
-                  </dt>
-                  <dd className="font-mono font-medium tabular-nums text-slate-950 dark:text-white">
-                    {formatTokens(selectedLog.audio_input_tokens)}
+                  <dt className="text-slate-600 dark:text-slate-400">Name</dt>
+                  <dd className="font-medium text-right text-slate-950 dark:text-white truncate">
+                    {resolvedName || '—'}
+                  </dd>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <dt className="text-slate-600 dark:text-slate-400">Age</dt>
+                  <dd className="font-mono font-medium text-right text-slate-950 dark:text-white">
+                    {resolvedAge ? `${resolvedAge} yrs` : '—'}
+                  </dd>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <dt className="text-slate-600 dark:text-slate-400">Phone</dt>
+                  <dd className="font-mono font-medium text-right text-slate-950 dark:text-white">
+                    {resolvedPhone || '—'}
                   </dd>
                 </div>
                 <div className="flex items-center justify-between gap-2">
                   <dt className="text-slate-600 dark:text-slate-400">
-                    Audio Output Tokens
+                    Problem / Service
                   </dt>
-                  <dd className="font-mono font-medium tabular-nums text-slate-950 dark:text-white">
-                    {formatTokens(selectedLog.audio_output_tokens)}
+                  <dd className="font-medium text-right text-slate-950 dark:text-white truncate max-w-[190px]">
+                    {resolvedService || '—'}
+                  </dd>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <dt className="text-slate-600 dark:text-slate-400">Doctor</dt>
+                  <dd className="font-medium text-right text-slate-950 dark:text-white truncate">
+                    {resolvedDoctor || '—'}
                   </dd>
                 </div>
                 <div className="flex items-center justify-between gap-2">
                   <dt className="text-slate-600 dark:text-slate-400">
-                    Text Input Tokens
+                    Date &amp; Time
                   </dt>
-                  <dd className="font-mono font-medium tabular-nums text-slate-950 dark:text-white">
-                    {formatTokens(selectedLog.text_input_tokens)}
+                  <dd className="font-mono font-medium text-right text-slate-950 dark:text-white">
+                    {resolvedDate || resolvedTime
+                      ? `${resolvedDate || '—'} ${resolvedTime || ''}`.trim()
+                      : '—'}
+                  </dd>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <dt className="text-slate-600 dark:text-slate-400">Booking</dt>
+                  <dd className="font-mono font-medium text-right text-slate-950 dark:text-white">
+                    {selectedLog.matched_booking_id || 'No booking'}
                   </dd>
                 </div>
                 <div className="flex items-center justify-between gap-2">
                   <dt className="text-slate-600 dark:text-slate-400">
-                    Text Output Tokens
+                    Transcript Turns
                   </dt>
-                  <dd className="font-mono font-medium tabular-nums text-slate-950 dark:text-white">
-                    {formatTokens(selectedLog.text_output_tokens)}
+                  <dd className="font-mono font-medium text-right text-slate-950 dark:text-white">
+                    {selectedTranscriptEntries.length > 0
+                      ? selectedTranscriptEntries.length
+                      : selectedLog.transcript_count}
                   </dd>
                 </div>
               </dl>
-
-              <div className="pt-3 border-t border-slate-900/10 dark:border-white/10 space-y-2.5">
-                <div className="flex items-center justify-between text-sm">
-                  <span className="font-medium text-slate-700 dark:text-slate-300">
-                    Total Tokens
-                  </span>
-                  <span className="font-mono font-semibold tabular-nums text-slate-950 dark:text-white">
-                    {formatTokens(totalTokens)}
-                  </span>
-                </div>
-                <div className="flex items-center justify-between text-base">
-                  <span className="font-display font-semibold text-slate-900 dark:text-white">
-                    Total Cost
-                  </span>
-                  <span className="font-mono font-bold tabular-nums text-slate-950 dark:text-white">
-                    {formatInr(selectedLog.gemini_cost_inr)}
-                  </span>
-                </div>
-              </div>
 
               {selectedLog.recording_objection && (
                 <div className="p-3 rounded-xl bg-amber-500/12 border border-amber-500/30 text-xs text-amber-800 dark:text-amber-200">
@@ -474,19 +538,19 @@ export function CallLogsScreen({
                 </div>
               )}
 
-              {linkedBooking ? (
-                <button
-                  type="button"
-                  onClick={() => onSelectTranscript(linkedBooking)}
-                  className="btn-primary-glass w-full py-3 px-4 rounded-xl text-xs font-semibold"
-                >
-                  View Full Transcript ({linkedBooking.id})
-                </button>
-              ) : (
-                <div className="glass-subsurface rounded-xl p-3 text-xs text-slate-500 dark:text-slate-400 text-center">
-                  No linked booking transcript stored on this call log.
-                </div>
-              )}
+              <button
+                type="button"
+                data-testid="view-full-transcript-btn"
+                onClick={() =>
+                  onSelectCallTranscript(selectedLog, linkedBooking)
+                }
+                className="btn-primary-glass w-full py-3 px-4 rounded-xl text-xs font-semibold"
+              >
+                View Full Transcript
+                {selectedLog.matched_booking_id
+                  ? ` (${selectedLog.matched_booking_id})`
+                  : ` (${selectedLog.session_id})`}
+              </button>
             </>
           )}
         </aside>

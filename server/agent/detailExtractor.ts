@@ -1,4 +1,5 @@
 import type { CollectedDetails } from '../../shared/types.ts';
+import { parseHindiTime } from './hindiTimeParser.ts';
 
 const DEVANAGARI_DIGIT_MAP: Record<string, string> = {
   '०': '0',
@@ -257,11 +258,15 @@ export function extractDetailsFromTurn(
     }
   }
 
-  // Time: detect explicit time like "11:00 AM", "4:30 pm", "11 baje"
-  if (!current.time && (currentField === 'time' || /\b\d{1,2}(?::\d{2})?\s*(?:am|pm|baje)\b/i.test(text))) {
-    const timeMatch = text.match(/\b(\d{1,2}(?::\d{2})?\s*(?:am|pm|baje))\b/i);
-    if (timeMatch?.[1]) {
-      patch.time = timeMatch[1].trim();
+  // Time: detect explicit Hindi/English time via unified parser (never silently storing ambiguous bare "12 baje" or early-AM)
+  if (!current.time) {
+    const parsedTime = parseHindiTime(text);
+    if (
+      parsedTime.status === 'resolved' &&
+      parsedTime.canonicalTime &&
+      !parsedTime.isUnusualClinicHour
+    ) {
+      patch.time = parsedTime.canonicalTime;
     }
   }
 

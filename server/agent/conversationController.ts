@@ -29,7 +29,10 @@ import {
   isRepeatedGreetingUtterance,
   sanitizeAgentUtterance,
 } from './replyCompleteness.ts';
-import type { LockableField } from './collectedState.ts';
+import type {
+  LockableField,
+  PendingTimeClarification,
+} from './collectedState.ts';
 import {
   CLARIFICATION_LINE,
   mapLockableFieldToIntakeStep,
@@ -45,6 +48,7 @@ export interface OutboundGuardContextSnapshot {
   hospitalCallbackNumber?: string;
   isSlotConflictTurn?: boolean;
   lastCallerInvalidPhoneDigits?: string;
+  pendingTimeClarification?: PendingTimeClarification | null;
   now?: Date;
 }
 
@@ -153,6 +157,10 @@ const DEFAULT_TIMERS: TimerAdapter = {
 
 export const SILENCE_WAIT_MS = 10_000;
 export const CLOSING_WAIT_MS = 5_000;
+/** Fast post-closing auto-hangup delay (1.2s after closing audio ends, always <= 2s). */
+export const AUTO_HANGUP_AFTER_CLOSING_MS = 1_200;
+/** Tight playback fallback for terminal closing turns so a lost playback_done never stalls > 2s. */
+export const CLOSING_PLAYBACK_FALLBACK_MS = 2_000;
 export const INACTIVITY_TIMEOUT_MS = DEFAULT_INACTIVITY_TIMEOUT_SECONDS * 1_000;
 export const ZERO_HUMAN_INTERACTION_TIMEOUT_MS =
   DEFAULT_ZERO_HUMAN_INTERACTION_SECONDS * 1_000;
@@ -330,6 +338,10 @@ export class ConversationController {
 
   // Dedicated post-completion auto-closing state (kept strictly separate from inactivity watchdog)
   private pendingCloseAfterPlayback = false;
+  private autoHangupClosingMode = false;
+  private autoHangupClosingMessage =
+    'Call completed — ended automatically after closing line';
+  private autoHangupEndReason: CallEndReason = 'closing_clear_goodbye';
   private closingTimer: ReturnType<typeof setTimeout> | null = null;
 
   // Server-side Inactivity Watchdog & Max Call Duration (true-silence-only + noise-immune hard caps)
@@ -770,6 +782,34 @@ export class ConversationController {
   }
 
   /**
+   * Arms terminal auto-hangup after the agent finishes speaking its single closing
+   * line (booking confirmed, callback agreed, or final goodbye). Once playback ends
+   * (or within CLOSING_PLAYBACK_FALLBACK_MS = 2s), the controller immediately stops
+   * listening and ends the session within AUTO_HANGUP_AFTER_CLOSING_MS (<= 1.2s)
+   * with `closing_clear_goodbye` (agent_goodbye), never falling into a 5s silence timeout.
+   */
+  markWorkCompleteForAutoHangup(
+    message = 'Call completed — ended automatically after closing line',
+    endReason: CallEndReason = 'closing_clear_goodbye'
+  ): void {
+    if (this.disposed || this.watchdogClosingReason !== null) return;
+    this.pendingCloseAfterPlayback = true;
+    this.autoHangupClosingMode = true;
+    this.autoHangupClosingMessage = message;
+    this.autoHangupEndReason = endReason;
+    this.clearSilenceTimer();
+    this.clearInactivityTimer();
+    this.clearZeroInteractionTimer();
+    this.clearNoAnswerHardTimer();
+    this.clearCallerSpeakingSafetyTimer();
+    this.clearSystemPromptFallbackTimer();
+  }
+
+  isAutoHangupClosingMode(): boolean {
+    return this.autoHangupClosingMode;
+  }
+
+  /**
    * Notes caller voice/partial-transcript/state activity and pauses short silence
    * prompts while the caller is speaking.
    *
@@ -1065,11 +1105,18 @@ export class ConversationController {
     if (matchesClearGoodbye(rawTranscript)) {
       this.clearAllTimers();
       this.pendingCloseAfterPlayback = false;
+      this.autoHangupClosingMode = false;
       this.callbacks.onAutoEndCall?.(
         'Call completed — caller said goodbye',
         'closing_clear_goodbye'
       );
       return 'end_call_immediately';
+    }
+
+    // In terminal auto-hangup closing mode (post booking confirm / callback agreed / final goodbye),
+    // never re-open a listening/confirmation loop — let the <= 1.2s auto-hangup finish cleanly.
+    if (this.autoHangupClosingMode) {
+      return 'ignored';
     }
 
     if (isRealMeaningfulSpeech(rawTranscript)) {
@@ -1305,6 +1352,7 @@ export class ConversationController {
           isSlotConflictTurn: this.guardContext.isSlotConflictTurn,
           lastCallerInvalidPhoneDigits: this.guardContext.lastCallerInvalidPhoneDigits,
           clarificationUsedForStep: this.clarificationUsedForStep,
+          pendingTimeClarification: this.guardContext.pendingTimeClarification ?? null,
           isStreaming: true,
           now: this.guardContext.now,
         });
@@ -1312,6 +1360,7 @@ export class ConversationController {
         // repeat guards so a guard recovery or 3s watchdog line can NEVER collapse into dead air!
         const bypassForForcedStepLine =
           this.forcedCleanStepLineTurn &&
+          !this.guardContext.pendingTimeClarification &&
           (verdict.reason === 'step_question_already_asked' ||
             verdict.reason === 'out_of_order_step' ||
             verdict.reason === 'locked_field_reask');
@@ -1485,12 +1534,16 @@ export class ConversationController {
       this.waitingForPlaybackResponseId = completedId;
 
       // Safety fallback in case browser playback_done is delayed/lost
+      const playbackFallbackMs =
+        this.pendingCloseAfterPlayback && this.autoHangupClosingMode
+          ? CLOSING_PLAYBACK_FALLBACK_MS
+          : PLAYBACK_FALLBACK_MS;
       this.clearPlaybackFallbackTimer();
       this.playbackFallbackTimer = this.timers.setTimeout(() => {
         if (this.waitingForPlaybackResponseId === completedId) {
           this.onAgentPlaybackDone(completedId);
         }
-      }, PLAYBACK_FALLBACK_MS);
+      }, playbackFallbackMs);
     } else if (this.state === 'AGENT_SPEAKING') {
       // Empty silent turnComplete with neither text nor audio must NEVER leave AGENT_SPEAKING stuck
       this.abortSuppressedTurnToWaiting();
@@ -1563,6 +1616,7 @@ export class ConversationController {
     if (bufferedEval.isClearGoodbye && this.pendingCloseAfterPlayback) {
       this.clearAllTimers();
       this.pendingCloseAfterPlayback = false;
+      this.autoHangupClosingMode = false;
       const reason = 'Call completed — caller said goodbye';
       this.callbacks.onAutoEndCall?.(reason, 'closing_clear_goodbye');
       return {
@@ -1573,7 +1627,9 @@ export class ConversationController {
       };
     }
 
-    if (bufferedEval.isRealSpeech) {
+    // In terminal auto-hangup closing mode, skip reopening conversation on buffered speech —
+    // go straight to CLOSING auto-hangup so no repeated confirmation or listening loop can occur.
+    if (bufferedEval.isRealSpeech && !this.autoHangupClosingMode) {
       const classification = classifyCallerUtterance(
         bufferedEval.cleanedText,
         this.currentField,
@@ -1627,7 +1683,7 @@ export class ConversationController {
       }
     }
 
-    // 4. No real caller speech buffered -> check if post-booking 5s CLOSING window applies (Rule 3)
+    // 4. Post-closing auto-hangup / 5s CLOSING window
     if (this.pendingCloseAfterPlayback) {
       this.clearSilenceTimer();
       this.clearInactivityTimer();
@@ -1676,15 +1732,23 @@ export class ConversationController {
     this.clearClosingTimer();
     if (this.disposed || this.state !== 'CLOSING') return;
 
+    const delayMs = this.autoHangupClosingMode
+      ? Math.min(this.closingWaitMs, AUTO_HANGUP_AFTER_CLOSING_MS)
+      : this.closingWaitMs;
+    const closeMsg = this.autoHangupClosingMode
+      ? this.autoHangupClosingMessage
+      : 'Call completed — ended automatically after 5 seconds of silence';
+    const closeReason: CallEndReason = this.autoHangupClosingMode
+      ? this.autoHangupEndReason
+      : 'closing_silence_timeout';
+
     this.closingTimer = this.timers.setTimeout(() => {
       this.closingTimer = null;
       if (this.disposed || this.state !== 'CLOSING') return;
       this.pendingCloseAfterPlayback = false;
-      this.callbacks.onAutoEndCall?.(
-        'Call completed — ended automatically after 5 seconds of silence',
-        'closing_silence_timeout'
-      );
-    }, this.closingWaitMs);
+      this.autoHangupClosingMode = false;
+      this.callbacks.onAutoEndCall?.(closeMsg, closeReason);
+    }, delayMs);
   }
 
   private armSilenceTimer(): void {

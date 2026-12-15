@@ -14,14 +14,14 @@ import {
 import type {
   ActiveCallSnapshot,
   BookingRecord,
-  CallCostSummary,
+  CallLogRecord,
   CallPhase,
   CollectedDetails,
   TranscriptEntry,
 } from '../../../shared/types';
 import {
   computeDashboardStats,
-  formatInr,
+  formatDurationCompact,
   formatShortDate,
   getNoShowStaffList,
   getTodayIso,
@@ -38,7 +38,7 @@ import type { PortalSection } from './AdminShell';
 
 interface DashboardScreenProps {
   appointments: BookingRecord[];
-  costSummary: CallCostSummary;
+  callLogs: CallLogRecord[];
   activeCalls: ActiveCallSnapshot[];
   localCallActive: boolean;
   localCallPhase: CallPhase;
@@ -51,7 +51,7 @@ interface DashboardScreenProps {
 
 export function DashboardScreen({
   appointments,
-  costSummary,
+  callLogs,
   activeCalls,
   localCallActive,
   localCallPhase,
@@ -69,6 +69,22 @@ export function DashboardScreen({
     () => computeDashboardStats(appointments, todayIso),
     [appointments, todayIso]
   );
+
+  const callStats = useMemo(() => {
+    let todayCount = 0;
+    let totalDurationSeconds = 0;
+    for (const log of callLogs) {
+      totalDurationSeconds += Math.max(0, Number(log.duration_seconds) || 0);
+      if (getTodayIso(new Date(log.started_at)) === todayIso) {
+        todayCount += 1;
+      }
+    }
+    return {
+      totalCalls: callLogs.length,
+      todayCalls: todayCount,
+      totalDurationSeconds,
+    };
+  }, [callLogs, todayIso]);
 
   // If today has 0 appointments, allow one-click toggle to recent all appointments
   const displayedAppointments = useMemo(() => {
@@ -224,7 +240,7 @@ export function DashboardScreen({
           </div>
         </button>
 
-        {/* 5. Today's Total Cost */}
+        {/* 5. Total Calls */}
         <button
           type="button"
           onClick={() => onNavigate('call_logs')}
@@ -233,13 +249,13 @@ export function DashboardScreen({
           <div className="flex items-start justify-between gap-2">
             <div>
               <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
-                Today&apos;s Total Cost
+                Total Calls
               </span>
               <div
-                data-testid="stat-today-cost"
-                className="mt-1.5 text-2xl font-display font-bold font-mono tabular-nums text-slate-950 dark:text-white"
+                data-testid="stat-total-calls"
+                className="mt-1.5 text-3xl font-display font-bold font-mono tabular-nums text-slate-950 dark:text-white"
               >
-                {formatInr(costSummary.today_cost_inr)}
+                {callStats.totalCalls}
               </div>
             </div>
             <div
@@ -250,9 +266,9 @@ export function DashboardScreen({
             </div>
           </div>
           <div className="mt-3 flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums">
-            <span>Avg. Cost / Call</span>
+            <span>Today: {callStats.todayCalls}</span>
             <span className="text-slate-800 dark:text-slate-200 font-semibold">
-              {formatInr(costSummary.avg_cost_per_call_inr)}
+              {formatDurationCompact(callStats.totalDurationSeconds)}
             </span>
           </div>
         </button>

@@ -147,8 +147,8 @@ const AGE_ANSWER_PATTERNS: RegExp[] = [
 
 const PHONE_ANSWER_PATTERNS: RegExp[] = [
   /\d{2,}/,
-  /\b(zero|oh|one|two|three|four|five|six|seven|eight|nine|double|triple|shunya|ek|do|teen|char|paanch|panch|chhe|saat|aath|nau|phone|number|mobile|contact|whatsapp|digit|digits|same|yahi|wahi)\b/i,
-  /(नंबर|फोन|मोबाइल|शून्य|एक|दो|तीन|चार|पांच|छह|सात|आठ|नौ)/u,
+  /\b(zero|oh|one|two|three|four|five|six|seven|eight|nine|double|triple|shunya|sunya|sifer|sifar|ek|do|teen|char|chaar|paanch|panch|chhe|che|chhah|chah|chay|saat|sat|aath|ath|nau|nav|plus|phone|number|mobile|contact|whatsapp|digit|digits|same|yahi|wahi)\b/i,
+  /(नंबर|फोन|मोबाइल|शून्य|सून्य|जीरो|ज़ीरो|सिफर|एक|दो|तीन|चार|पांच|पाँच|छह|छः|छे|सात|आठ|नौ|नव|डबल|ट्रिपल|प्लस)/u,
 ];
 
 const DATE_ANSWER_PATTERNS: RegExp[] = [

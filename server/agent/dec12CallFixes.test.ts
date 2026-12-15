@@ -1303,13 +1303,13 @@ describe('Dec 12, 2026 Real Call Fixes — 6 Acceptance Tests', () => {
       } as LiveServerMessage);
       fakeTransport.emitPlaybackDone();
 
-      // Wait past 5s post-closing silence timeout -> call MUST end automatically!
-      await new Promise((r) => setTimeout(r, 5_350));
+      // Wait up to 2s after closing playback -> call MUST end automatically (never 5s silence timeout)!
+      await new Promise((r) => setTimeout(r, 1_500));
 
       const autoHangup = fakeTransport.events.find((e) => e.type === 'auto_hangup');
-      assert.ok(autoHangup, 'Call MUST end by itself after goodbye + 5s silence');
+      assert.ok(autoHangup, 'Call MUST end by itself within <= 2s after closing goodbye');
       if (autoHangup && autoHangup.type === 'auto_hangup') {
-        assert.equal(autoHangup.reason, 'closing_silence_timeout');
+        assert.equal(autoHangup.reason, 'closing_clear_goodbye');
       }
 
       const agentLines = session

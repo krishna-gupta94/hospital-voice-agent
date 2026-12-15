@@ -224,7 +224,22 @@ const SYMPTOM_SYNONYMS: Record<string, string[]> = {
     'weakness',
     'kamzori',
     'stomach',
+    'stomach ache',
     'pet',
+    'pait',
+    'abdomen',
+    'abdominal',
+    'gastro',
+    'gastric',
+    'digestion',
+    'indigestion',
+    'vomiting',
+    'vomit',
+    'ulti',
+    'nausea',
+    'diarrhea',
+    'loose motion',
+    'constipation',
     'acidity',
     'gas',
     'sugar',
@@ -232,6 +247,17 @@ const SYMPTOM_SYNONYMS: Record<string, string[]> = {
     'thyroid',
     'headache',
     'sir dard',
+    'पेट',
+    'एसिडिटी',
+    'गैस',
+    'उल्टी',
+    'दस्त',
+    'पाचन',
+    'गैस्ट्रो',
+    'सिरदर्द',
+    'कमजोरी',
+    'शुगर',
+    'थायरॉइड',
   ],
 };
 
@@ -579,3 +605,45 @@ export function findActiveDoctorByName(
     return key.includes(queryKey) || queryKey.includes(key);
   });
 }
+
+const GENERAL_TRIAGE_SPECIALTY_RE =
+  /\b(general|physician|internal|medicine|family|opd|mbbs|md)\b/i;
+
+/**
+ * When no exact specialty doctor matches a caller's problem, ranks the hospital's
+ * real ACTIVE doctors so the receptionist can suggest the nearest/alternative
+ * available doctor(s) FIRST before ever falling back to a hospital callback.
+ *
+ * Priority:
+ *  1. General Physician / Internal Medicine / Family Medicine active doctors
+ *  2. Remaining active doctors in deterministic name order
+ *
+ * NEVER fabricates or invents a doctor — returns [] if zero active doctors exist.
+ */
+export function findNearestAlternativeDoctors(
+  doctors: DoctorRecord[],
+  _problemOrSpecialization?: string
+): DoctorRecord[] {
+  const activeDoctors = doctors.filter((d) => d.active);
+  if (activeDoctors.length === 0) return [];
+
+  const generalTriage: DoctorRecord[] = [];
+  const otherSpecialists: DoctorRecord[] = [];
+
+  for (const doc of activeDoctors) {
+    const haystack = [doc.specializations_text, ...doc.specialization_tags].join(' ');
+    if (GENERAL_TRIAGE_SPECIALTY_RE.test(haystack)) {
+      generalTriage.push(doc);
+    } else {
+      otherSpecialists.push(doc);
+    }
+  }
+
+  generalTriage.sort((a, b) => a.doctor_name.localeCompare(b.doctor_name));
+  otherSpecialists.sort((a, b) => a.doctor_name.localeCompare(b.doctor_name));
+
+  // If general physician / internal medicine doctors exist, suggest them first as the nearest fit;
+  // otherwise surface the available active doctors from the clinic directory.
+  return generalTriage.length > 0 ? generalTriage : otherSpecialists;
+}
+

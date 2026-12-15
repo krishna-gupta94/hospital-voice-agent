@@ -1,29 +1,68 @@
 import { useEffect } from 'react';
 import { X } from 'lucide-react';
-import type { BookingRecord } from '../../shared/types';
+import type {
+  BookingRecord,
+  CallLogRecord,
+  TranscriptEntry,
+} from '../../shared/types';
+import { formatDurationClock, formatTimestampShort } from '../utils/portalMetrics';
 import { StatusBadge } from './glass/GlassPrimitives';
+
+export interface CallTranscriptViewItem {
+  log: CallLogRecord;
+  linkedBooking: BookingRecord | null;
+}
 
 interface TranscriptModalProps {
   booking: BookingRecord | null;
+  callLogItem?: CallTranscriptViewItem | null;
   hospitalName: string;
   onClose: () => void;
 }
 
 export function TranscriptModal({
   booking,
+  callLogItem = null,
   hospitalName,
   onClose,
 }: TranscriptModalProps) {
+  const isOpen = Boolean(booking || callLogItem);
+
   useEffect(() => {
-    if (!booking) return;
+    if (!isOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [booking, onClose]);
+  }, [isOpen, onClose]);
 
-  if (!booking) return null;
+  if (!isOpen) return null;
+
+  const log = callLogItem?.log ?? null;
+  const activeBooking = booking ?? callLogItem?.linkedBooking ?? null;
+  const captured = log?.captured_details ?? null;
+
+  const patientName =
+    activeBooking?.patient_name ||
+    log?.patient_name ||
+    captured?.name ||
+    'Inbound Caller';
+  const referenceId = activeBooking?.id || log?.session_id || '';
+  const age =
+    activeBooking?.age !== null && activeBooking?.age !== undefined
+      ? String(activeBooking.age)
+      : captured?.age || '';
+  const phone = activeBooking?.phone || captured?.phone || '';
+  const service = activeBooking?.service_or_problem || captured?.service || '';
+  const doctorName = activeBooking?.doctor_name || captured?.doctor_name || '';
+  const dateStr = activeBooking?.appointment_date || captured?.date || '';
+  const timeStr = activeBooking?.appointment_time || captured?.time || '';
+
+  const entries: TranscriptEntry[] =
+    log?.full_transcript && log.full_transcript.length > 0
+      ? log.full_transcript
+      : activeBooking?.full_transcript ?? [];
 
   return (
     <div
@@ -43,28 +82,55 @@ export function TranscriptModal({
                 id="transcript-modal-title"
                 className="text-lg font-display font-semibold text-slate-950 dark:text-white"
               >
-                {booking.patient_name} — Call Transcript
+                {patientName} — Call Transcript
               </h2>
-              <StatusBadge status={booking.status} />
+              {activeBooking ? (
+                <StatusBadge status={activeBooking.status} />
+              ) : (
+                <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-medium border bg-slate-500/15 text-slate-700 dark:text-slate-300 border-slate-500/30">
+                  No Booking
+                </span>
+              )}
             </div>
             <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-600 dark:text-slate-400 font-mono tabular-nums">
               <span className="font-sans font-medium text-cyan-700 dark:text-cyan-300">
                 {hospitalName}
               </span>
-              <span aria-hidden="true">·</span>
-              <span>{booking.id}</span>
-              {booking.age !== null && (
+              {referenceId && (
                 <>
                   <span aria-hidden="true">·</span>
-                  <span>Age {booking.age}</span>
+                  <span>{referenceId}</span>
                 </>
               )}
-              <span aria-hidden="true">·</span>
-              <span>{booking.phone}</span>
-              <span aria-hidden="true">·</span>
-              <span>
-                {booking.appointment_date} at {booking.appointment_time}
-              </span>
+              {log && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span>{formatTimestampShort(log.started_at)}</span>
+                  <span aria-hidden="true">·</span>
+                  <span>{formatDurationClock(log.duration_seconds)}</span>
+                </>
+              )}
+              {age && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span>Age {age}</span>
+                </>
+              )}
+              {phone && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span>{phone}</span>
+                </>
+              )}
+              {(dateStr || timeStr) && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span>
+                    {dateStr || '—'}
+                    {timeStr ? ` at ${timeStr}` : ''}
+                  </span>
+                </>
+              )}
             </div>
           </div>
 
@@ -78,32 +144,36 @@ export function TranscriptModal({
           </button>
         </div>
 
-        <div className="px-5 sm:px-6 py-3 bg-slate-900/4 dark:bg-white/4 border-b border-slate-900/8 dark:border-white/8 text-xs text-slate-600 dark:text-slate-300 flex flex-wrap items-center justify-between gap-2">
-          <div>
-            Service / Problem:{' '}
-            <span className="font-medium text-slate-950 dark:text-white">
-              {booking.service_or_problem}
-            </span>
+        {(service || doctorName) && (
+          <div className="px-5 sm:px-6 py-3 bg-slate-900/4 dark:bg-white/4 border-b border-slate-900/8 dark:border-white/8 text-xs text-slate-600 dark:text-slate-300 flex flex-wrap items-center justify-between gap-2">
+            {service && (
+              <div>
+                Service / Problem:{' '}
+                <span className="font-medium text-slate-950 dark:text-white">
+                  {service}
+                </span>
+              </div>
+            )}
+            {doctorName && (
+              <div>
+                Doctor:{' '}
+                <span className="font-medium text-slate-950 dark:text-white">
+                  {doctorName}
+                </span>
+              </div>
+            )}
           </div>
-          {booking.doctor_name && (
-            <div>
-              Doctor:{' '}
-              <span className="font-medium text-slate-950 dark:text-white">
-                {booking.doctor_name}
-              </span>
-            </div>
-          )}
-        </div>
+        )}
 
         <div className="flex-1 overflow-y-auto p-5 sm:p-6 space-y-4">
-          {booking.full_transcript.length === 0 ? (
+          {entries.length === 0 ? (
             <p className="text-sm text-slate-500 dark:text-slate-400 text-center py-8">
-              No voice transcript entries recorded for this appointment.
+              No voice transcript entries recorded for this call.
             </p>
           ) : (
-            booking.full_transcript.map((entry) => (
+            entries.map((entry, idx) => (
               <div
-                key={entry.id}
+                key={entry.id || `${entry.timestamp}-${idx}`}
                 className="pb-3.5 border-b border-slate-900/6 dark:border-white/6 last:border-b-0 last:pb-0"
               >
                 <div className="flex items-center justify-between gap-2 text-xs">

@@ -23,7 +23,6 @@ import type {
   ActiveCallSnapshot,
   BookingRecord,
   BookingStatus,
-  CallCostSummary,
   CallLogRecord,
   DoctorRecord,
   FollowupCallTask,
@@ -34,7 +33,6 @@ import { PortalLoginCard, type PortalAuthSession } from './PortalLoginCard';
 import { DoctorsManager } from './DoctorsManager';
 import { FollowupQueuePanel } from './FollowupQueuePanel';
 import { HospitalSettingsPanel } from './HospitalSettingsPanel';
-import { CallCostSummaryBar } from './CallCostSummaryBar';
 import { CallLogsPanel } from './CallLogsPanel';
 
 interface AdminPortalViewProps {
@@ -51,18 +49,6 @@ type PortalSubTab =
   | 'doctors'
   | 'settings';
 
-const EMPTY_COST_SUMMARY: CallCostSummary = {
-  today_calls: 0,
-  today_metered_calls: 0,
-  today_cost_inr: 0,
-  month_calls: 0,
-  month_metered_calls: 0,
-  month_cost_inr: 0,
-  avg_cost_per_call_inr: null,
-  total_calls: 0,
-  total_metered_calls: 0,
-  total_cost_inr: 0,
-};
 type PortalGroupFilter =
   | 'all'
   | 'completed'
@@ -119,8 +105,6 @@ export function AdminPortalView({
   const [doctors, setDoctors] = useState<DoctorRecord[]>([]);
   const [followups, setFollowups] = useState<FollowupCallTask[]>([]);
   const [callLogs, setCallLogs] = useState<CallLogRecord[]>([]);
-  const [costSummary, setCostSummary] =
-    useState<CallCostSummary>(EMPTY_COST_SUMMARY);
   const [activeCalls, setActiveCalls] = useState<ActiveCallSnapshot[]>([]);
   const [lastDoctorSyncAt, setLastDoctorSyncAt] = useState<string | null>(null);
 
@@ -188,7 +172,6 @@ export function AdminPortalView({
         doctors?: DoctorRecord[];
         followups?: FollowupCallTask[];
         callLogs?: CallLogRecord[];
-        costSummary?: CallCostSummary;
         activeCalls?: ActiveCallSnapshot[];
         lastDoctorSyncAt?: string;
         error?: string;
@@ -202,7 +185,6 @@ export function AdminPortalView({
       setDoctors(data.doctors ?? []);
       setFollowups(data.followups ?? []);
       setCallLogs(data.callLogs ?? []);
-      if (data.costSummary) setCostSummary(data.costSummary);
       setActiveCalls(data.activeCalls ?? []);
       setLastDoctorSyncAt(data.lastDoctorSyncAt ?? null);
     } catch {
@@ -245,7 +227,6 @@ export function AdminPortalView({
           setDoctors(msg.doctors);
           setFollowups(msg.followups);
           setCallLogs(msg.callLogs ?? []);
-          if (msg.costSummary) setCostSummary(msg.costSummary);
           setActiveCalls(msg.activeCalls);
           setLastDoctorSyncAt(msg.lastDoctorSyncAt);
           break;
@@ -276,7 +257,6 @@ export function AdminPortalView({
           break;
         case 'call_logs_changed':
           setCallLogs(msg.callLogs);
-          setCostSummary(msg.costSummary);
           break;
         case 'settings_changed':
           applySettings(msg.settings);
@@ -647,7 +627,7 @@ export function AdminPortalView({
                 : 'text-slate-600 hover:text-slate-900'
             }`}
           >
-            Call Logs &amp; Cost ({callLogs.length})
+            Call Logs ({callLogs.length})
           </button>
           <button
             type="button"
@@ -802,11 +782,6 @@ export function AdminPortalView({
       {/* TAB 1: Today's Appointments Dashboard */}
       {subTab === 'appointments' && (
         <>
-          <CallCostSummaryBar
-            summary={costSummary}
-            onOpenCallLogs={() => setSubTab('call_logs')}
-          />
-
           <div
             role="group"
             aria-label="Appointment Status Groups"
@@ -1454,10 +1429,8 @@ export function AdminPortalView({
         />
       )}
 
-      {/* TAB 3: Call Logs & Per-Call Gemini Cost */}
-      {subTab === 'call_logs' && (
-        <CallLogsPanel callLogs={callLogs} costSummary={costSummary} />
-      )}
+      {/* TAB 3: Call Logs */}
+      {subTab === 'call_logs' && <CallLogsPanel callLogs={callLogs} />}
 
       {/* TAB 4: Doctors Directory */}
       {subTab === 'doctors' && (

@@ -1,13 +1,21 @@
 import type { BookingRecord, CollectedDetails } from '../../shared/types.ts';
 import type { IntakeFieldKey } from './conversationController.ts';
-import type { LockableField } from './collectedState.ts';
-import { resolveDateFromSpeech } from './collectedState.ts';
+import type { LockableField, PendingTimeClarification } from './collectedState.ts';
+import {
+  buildSpokenConfirmationSummary,
+  resolveDateFromSpeech,
+} from './collectedState.ts';
 import {
   isFullName,
   isValidPhone,
   normalizePhoneDigits,
   parseAge,
 } from './detailExtractor.ts';
+import {
+  extractAllCanonicalTimesFromText,
+  isBareTwelveClarificationQuestion,
+  parseHindiTime,
+} from './hindiTimeParser.ts';
 import {
   detectAskedFieldInAgentText,
   isConfirmationSummaryRequest,
@@ -96,6 +104,8 @@ export interface OutboundSpeechGuardInput {
   lastCallerInvalidPhoneDigits?: string;
   /** Steps for which "Sorry, sunai nahi diya" has already been spoken once (max 1 per step). */
   clarificationUsedForStep?: ReadonlySet<IntakeFieldKey>;
+  /** Pending AM/PM or unusual early-morning time clarification before advancing to confirm. */
+  pendingTimeClarification?: PendingTimeClarification | null;
   now?: Date;
 }
 
@@ -261,86 +271,20 @@ export function extractPhoneDigitSequences(
   return results;
 }
 
-/**
- * Removes doctor consultation schedule ranges (e.g. "10:00 AM - 6:00 PM",
- * "10 AM to 6 PM", "10 baje se 6 baje tak") so schedule quotes are never
- * mistaken for an invented appointment time readback.
- */
-function stripScheduleTimeRanges(text: string): string {
-  return text
-    .replace(
-      /\b\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)\s*(?:-|–|—|to|se|से)\s*\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)\b/giu,
-      ' '
-    )
-    .replace(
-      /\b\d{1,2}(?::\d{2})?\s*(?:baje|बजे)?\s*(?:se|से|to|-|–)\s*\d{1,2}(?::\d{2})?\s*(?:baje|बजे)\s*(?:tak|तक)?\b/giu,
-      ' '
-    );
-}
-
 function normalizeTimeCanonical(raw: string): string {
-  const ascii = toAsciiDigits(raw).trim().toLowerCase();
-  const m = ascii.match(/\b(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)\b/i);
-  if (m) {
-    const h = Number(m[1]);
-    const min = m[2] ?? '00';
-    const mer = m[3].startsWith('p') ? 'PM' : 'AM';
-    return `${h}:${min} ${mer}`;
+  const parsed = parseHindiTime(raw);
+  if (parsed.status === 'resolved' && parsed.canonicalTime) {
+    return parsed.canonicalTime;
   }
-  const baje = ascii.match(
-    /(?:(subah|morning|dopahar|afternoon|shaam|sham|evening|raat|night|सुबह|दोपहर|शाम|रात)\s+)?(\d{1,2})(?::(\d{2}))?\s*(?:baje|बजे)/iu
-  );
-  if (baje) {
-    const period = (baje[1] || '').toLowerCase();
-    const h = Number(baje[2]);
-    const min = baje[3] ?? '00';
-    let mer = 'AM';
-    if (
-      period === 'shaam' ||
-      period === 'sham' ||
-      period === 'evening' ||
-      period === 'dopahar' ||
-      period === 'afternoon' ||
-      period === 'raat' ||
-      period === 'night' ||
-      period === 'दोपहर' ||
-      period === 'शाम' ||
-      period === 'रात' ||
-      (h >= 1 && h <= 7 && period !== 'subah' && period !== 'morning' && period !== 'सुबह')
-    ) {
-      mer = 'PM';
-    }
-    return `${h}:${min} ${mer}`;
-  }
-  return ascii.toUpperCase();
+  return toAsciiDigits(raw).trim().toUpperCase();
 }
 
 /**
  * Extracts explicit appointment times spoken in an agent line, ignoring
- * consultation schedule ranges (like "10:00 AM - 6:00 PM").
+ * consultation schedule ranges (like "10:00 AM - 6:00 PM" or "subah 10 baje se shaam 6 baje tak").
  */
 export function extractMentionedAppointmentTimes(rawText: string): string[] {
-  const stripped = stripScheduleTimeRanges(toAsciiDigits(rawText));
-  const found = new Set<string>();
-
-  const ampmRegex = /\b(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)\b/gi;
-  for (const m of stripped.matchAll(ampmRegex)) {
-    const h = Number(m[1]);
-    if (h >= 1 && h <= 12) {
-      found.add(normalizeTimeCanonical(m[0]));
-    }
-  }
-
-  const bajeRegex =
-    /(?:(subah|morning|dopahar|afternoon|shaam|sham|evening|raat|night|सुबह|दोपहर|शाम|रात)\s+)?(\d{1,2})(?::(\d{2}))?\s*(?:baje|बजे)/giu;
-  for (const m of stripped.matchAll(bajeRegex)) {
-    const h = Number(m[2]);
-    if (h >= 1 && h <= 12) {
-      found.add(normalizeTimeCanonical(m[0]));
-    }
-  }
-
-  return Array.from(found);
+  return extractAllCanonicalTimesFromText(rawText);
 }
 
 const READBACK_CONTEXT_CUE =
@@ -616,16 +560,14 @@ export function validateOutboundSpeech(
   }
 
   // 2c. Time readback validation (schedule ranges like "10:00 AM - 6:00 PM" are already stripped)
-  if (!isAvailabilityOrConflictExplanation) {
+  const isTimeClarificationLine = isBareTwelveClarificationQuestion(text);
+  if (!isAvailabilityOrConflictExplanation && !isTimeClarificationLine) {
     const mentionedTimes = extractMentionedAppointmentTimes(text);
-    if (mentionedTimes.length > 0 && READBACK_CONTEXT_CUE.test(text)) {
+    if (mentionedTimes.length > 0) {
       if (allowedTimes.size === 0) {
-        const replacement = pickCleanStepReplacement(
-          input.currentStep,
-          input.details,
-          input.clarificationUsedForStep,
-          false
-        );
+        const replacement = input.pendingTimeClarification
+          ? input.pendingTimeClarification.questionHi
+          : 'Maaf kijiye, aap kis samay aana chahenge?';
         return {
           allowed: false,
           reason: 'invented_time_readback',
@@ -634,18 +576,37 @@ export function validateOutboundSpeech(
           detail: `Spoke time [${mentionedTimes.join(', ')}] while collectedState.time is empty`,
         };
       }
-      const mismatchTime = mentionedTimes.find((t) => !allowedTimes.has(t));
-      if (mismatchTime) {
+      const mismatchTime = mentionedTimes.find((t) => {
+        if (allowedTimes.has(t)) return false;
+        // Bare ambiguous "12 baje" when 12:00 PM is already stored is acceptable in informal echo,
+        // but NEVER when 12:00 AM is stored or another hour is stored.
+        if (t.endsWith(' AMBIGUOUS')) {
+          const prefix = t.replace(/\s+AMBIGUOUS$/, '');
+          if (allowedTimes.has(`${prefix} PM`)) return false;
+        }
+        return true;
+      });
+      if (mismatchTime && (READBACK_CONTEXT_CUE.test(text) || input.currentStep === 'confirm' || input.currentStep === 'time')) {
+        const allReadyForConfirm =
+          input.currentStep === 'confirm' &&
+          !input.pendingTimeClarification &&
+          isFieldValidlyCaptured(input.details, 'name') &&
+          isFieldValidlyCaptured(input.details, 'age') &&
+          isFieldValidlyCaptured(input.details, 'phone') &&
+          isFieldValidlyCaptured(input.details, 'service') &&
+          isFieldValidlyCaptured(input.details, 'doctor') &&
+          isFieldValidlyCaptured(input.details, 'date') &&
+          isFieldValidlyCaptured(input.details, 'time');
+        const replacement = allReadyForConfirm
+          ? buildSpokenConfirmationSummary(input.details, 'hindi')
+          : input.pendingTimeClarification
+            ? input.pendingTimeClarification.questionHi
+            : 'Maaf kijiye, aap kis samay aana chahenge?';
         return {
           allowed: false,
           reason: 'mismatched_time_readback',
           askedStep,
-          replacement: pickCleanStepReplacement(
-            input.currentStep,
-            input.details,
-            input.clarificationUsedForStep,
-            false
-          ),
+          replacement,
           detail: `Spoke time "${mismatchTime}" instead of captured "${expectedTime || Array.from(allowedTimes).join('/')}"`,
         };
       }
@@ -718,6 +679,19 @@ export function validateOutboundSpeech(
   }
 
   // ── RULE 4: STRICT STEP ORDER (name → age → phone → problem → doctor → date → time → confirm) ──
+  if (
+    input.pendingTimeClarification &&
+    (askedStep === 'confirm' || isConfirmationSummaryRequest(text))
+  ) {
+    return {
+      allowed: false,
+      reason: 'out_of_order_step',
+      askedStep: 'confirm',
+      replacement: input.pendingTimeClarification.questionHi,
+      detail: 'Cannot advance to confirm while AM/PM time clarification is still pending',
+    };
+  }
+
   if (
     askedStep &&
     askedStep !== 'greeting' &&

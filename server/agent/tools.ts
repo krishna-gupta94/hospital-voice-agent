@@ -24,9 +24,17 @@ import {
   cleanPersonName,
   resolveDateFromSpeech,
 } from './collectedState.ts';
-import { matchActiveDoctorsByProblems } from '../storage/doctorMatcher.ts';
+import {
+  findNearestAlternativeDoctors,
+  matchActiveDoctorsByProblems,
+} from '../storage/doctorMatcher.ts';
 import { isActiveBookingStatus } from '../storage/appointmentMatcher.ts';
 import { normalizeDateKey, normalizeSlotTimeKey } from '../storage/slotUtils.ts';
+import {
+  formatSpokenTimeEnglish,
+  formatSpokenTimeHindi,
+  parseHindiTime,
+} from './hindiTimeParser.ts';
 
 export function buildAgentFunctionDeclarations(
   settings: HospitalSettings,
@@ -311,16 +319,57 @@ export async function executeAgentTool(
       } = matchActiveDoctorsByProblems(activeDoctors, problem);
 
       if (matches.length === 0) {
+        const alternatives = findNearestAlternativeDoctors(activeDoctors, problem);
+        if (alternatives.length > 0) {
+          const altSummary = alternatives
+            .map(
+              (d) =>
+                `${d.doctor_name} (${d.specializations_text || d.specialization_tags.join(', ') || 'General'})`
+            )
+            .join(', ');
+          const altDoctorsPayload = alternatives.map((d) => ({
+            doctor_name: d.doctor_name,
+            specializations: d.specializations_text,
+            consultation_days: d.consultation_days,
+            consultation_timings: d.consultation_timings,
+            consultation_fee:
+              d.consultation_fee !== null
+                ? `₹${d.consultation_fee}`
+                : 'Not listed',
+          }));
+          return {
+            response: {
+              ok: true,
+              exact_match: false,
+              matched_count: 0,
+              alternative_count: alternatives.length,
+              suggested_doctor: alternatives[0].doctor_name,
+              doctors: [],
+              suggested_alternatives: altDoctorsPayload,
+              problem_groups: [],
+              unmatched_problems: unmatchedProblems,
+              instruction: `No exact specialist is listed for "${problem}", BUT active clinic doctor(s) are available: ${altSummary}. FIRST politely tell the caller that we do not have an exact specialist for "${problem}", suggest the nearest available doctor by exact name and specialty from suggested_alternatives (never invent doctors or praise), and ask clearly if they would like to book an appointment with them. Do NOT offer a hospital callback yet — offer a callback from ${hospitalName}${callbackHint} ONLY if the caller declines the suggested doctor.`,
+            },
+            summary: `Doctor directory lookup for "${problem}": no exact match, suggesting nearest alternative (${altSummary})`,
+            bookingsChanged: false,
+            cached: cachedWarm,
+          };
+        }
+
         return {
           response: {
             ok: true,
+            exact_match: false,
             matched_count: 0,
+            alternative_count: 0,
+            suggested_doctor: null,
             doctors: [],
+            suggested_alternatives: [],
             problem_groups: [],
             unmatched_problems: unmatchedProblems,
-            instruction: `No active match for "${problem}". Offer callback from ${hospitalName}${callbackHint}.`,
+            instruction: `No active doctors are available in the directory right now for "${problem}". Offer a callback from ${hospitalName}${callbackHint}.`,
           },
-          summary: `Doctor directory lookup for "${problem}": no active match`,
+          summary: `Doctor directory lookup for "${problem}": 0 active doctors`,
           bookingsChanged: false,
           cached: cachedWarm,
         };
@@ -414,6 +463,10 @@ export async function executeAgentTool(
           Boolean(chosenInCall) &&
           doc.doctor_name.toLowerCase() !== chosenInCall.toLowerCase();
 
+        const noTimeCapturedNote = !currentDetails.time.trim()
+          ? ' IMPORTANT: The caller has NOT chosen a time yet — do NOT speak any specific slot time as if chosen by the caller.'
+          : '';
+
         return {
           response: {
             ok: true,
@@ -429,9 +482,11 @@ export async function executeAgentTool(
             ...(mismatchedChosenDoctor
               ? {
                   selected_doctor_in_this_call: chosenInCall,
-                  instruction: `Note: caller chose ${chosenInCall} in THIS call. Do NOT switch to ${doc.doctor_name} unless the caller explicitly asks to change doctor.`,
+                  instruction: `Note: caller chose ${chosenInCall} in THIS call. Do NOT switch to ${doc.doctor_name} unless the caller explicitly asks to change doctor.${noTimeCapturedNote}`,
                 }
-              : {}),
+              : noTimeCapturedNote
+                ? { instruction: noTimeCapturedNote.trim() }
+                : {}),
           },
           summary: `Fetched schedule for ${doc.doctor_name} (${doc.consultation_days}, ${doc.consultation_timings})`,
           bookingsChanged: false,
@@ -483,7 +538,12 @@ export async function executeAgentTool(
           ? rawDate
           : (resolveDateFromSpeech(rawDate) ?? rawDate);
       const date = resolvedDate.trim();
-      const time = String(args.time || '').trim();
+      const rawTime = String(args.time || '').trim();
+      const parsedTimeArg = parseHindiTime(rawTime);
+      const time =
+        parsedTimeArg.status === 'resolved' && parsedTimeArg.canonicalTime
+          ? parsedTimeArg.canonicalTime
+          : rawTime;
 
       // HARD GUARD: NEVER allow save_booking to create a duplicate NEW appointment when
       // the caller is trying to RESCHEDULE or CANCEL an existing appointment!
@@ -736,6 +796,11 @@ export async function executeAgentTool(
           ? captured.doctor_name.trim()
           : doctorName;
 
+      const authoritativeTime =
+        enforceCurrentCallState && captured.time.trim()
+          ? captured.time.trim()
+          : time;
+
       const createInput = {
         patient_name: name,
         age,
@@ -743,14 +808,48 @@ export async function executeAgentTool(
         service_or_problem: service,
         doctor_name: authoritativeDoctor,
         appointment_date: date,
-        appointment_time: time,
+        appointment_time: authoritativeTime,
         source: 'agent_call' as const,
         full_transcript: ctx.getTranscript(),
       };
 
-      const result = cachedRepo
-        ? await cachedRepo.createAppointmentFast(createInput)
-        : await ctx.repo.createAppointment(createInput);
+      // Retry once on transient repository failure; if still failing, report honestly and NEVER announce unsaved booking.
+      let result:
+        | Awaited<ReturnType<ClinicDataStore['createAppointment']>>
+        | null = null;
+      let lastSaveError: unknown = null;
+      for (let attempt = 1; attempt <= 2; attempt += 1) {
+        try {
+          result = cachedRepo
+            ? await cachedRepo.createAppointmentFast(createInput)
+            : await ctx.repo.createAppointment(createInput);
+          lastSaveError = null;
+          break;
+        } catch (err) {
+          lastSaveError = err;
+          console.warn(
+            `[Tools] save_booking attempt ${attempt} failed (${err instanceof Error ? err.message : String(err)})${attempt === 1 ? ' — retrying once' : ''}`
+          );
+        }
+      }
+
+      if (lastSaveError || !result) {
+        const errMsg =
+          lastSaveError instanceof Error
+            ? lastSaveError.message
+            : 'Temporary database error while saving appointment';
+        return {
+          response: {
+            ok: false,
+            save_failed: true,
+            do_not_confirm: true,
+            error: `SAVE FAILED AFTER RETRY (${errMsg}). DO NOT announce the appointment as booked or confirmed. Apologize politely, say the system could not save the appointment right now, and offer to try again or arrange a reception callback${callbackHint}.`,
+          },
+          summary: `save_booking failed after retry: ${errMsg}`,
+          bookingsChanged: false,
+          cached: false,
+        };
+      }
 
       if (result.conflict || !result.booking) {
         const conflict = result.conflict;
@@ -763,7 +862,7 @@ export async function executeAgentTool(
               ? `SLOT BLOCKED (double-booking prevented): ${conflict.doctor_name || hospitalName} already has an appointment on ${conflict.appointment_date} (${formatReadableCalendarDate(conflict.appointment_date)}) at ${conflict.appointment_time}. DO NOT say booked or confirmed — politely tell the caller this slot is unavailable and ask for another date or time.`
               : 'SLOT BLOCKED: That appointment slot is unavailable. DO NOT say booked or confirmed — ask the caller for another preferred time.',
           },
-          summary: `Blocked double-booking on ${date} at ${time}${authoritativeDoctor ? ` (${authoritativeDoctor})` : ''}`,
+          summary: `Blocked double-booking on ${date} at ${authoritativeTime}${authoritativeDoctor ? ` (${authoritativeDoctor})` : ''}`,
           bookingsChanged: false,
           cached: Boolean(cachedRepo),
         };
@@ -790,6 +889,8 @@ export async function executeAgentTool(
       );
 
       const readableDate = formatReadableCalendarDate(created.appointment_date);
+      const spokenTimeHi = formatSpokenTimeHindi(created.appointment_time);
+      const spokenTimeEn = formatSpokenTimeEnglish(created.appointment_time);
       return {
         response: {
           ok: true,
@@ -805,6 +906,8 @@ export async function executeAgentTool(
             appointment_date: created.appointment_date,
             readable_date: readableDate,
             appointment_time: created.appointment_time,
+            spoken_time_hi: spokenTimeHi,
+            spoken_time_en: spokenTimeEn,
             status: created.status,
           },
           exact_readback: {
@@ -813,8 +916,10 @@ export async function executeAgentTool(
             appointment_date: created.appointment_date,
             readable_date: readableDate,
             appointment_time: created.appointment_time,
+            spoken_time_hi: spokenTimeHi,
+            spoken_time_en: spokenTimeEn,
           },
-          instruction: `Booking SAVED (${created.id}). Speak the final confirmation EXACTLY ONCE from these saved details only: ${created.patient_name}, ${created.doctor_name || hospitalName}, ${readableDate} at ${created.appointment_time}. Do NOT promise any SMS or WhatsApp confirmation message. Then thank the caller and stop.`,
+          instruction: `Booking SAVED (${created.id}). Speak the final confirmation EXACTLY ONCE from these saved details only: ${created.patient_name}, ${created.doctor_name || hospitalName}, ${readableDate} at ${created.appointment_time} (Hindi: "${spokenTimeHi}", English: "${spokenTimeEn}"). Do NOT promise any SMS or WhatsApp confirmation message. Then thank the caller and stop.`,
         },
         summary: `Saved booking ${created.id} for ${created.patient_name} (${created.appointment_date} at ${created.appointment_time})`,
         booking: created,
@@ -998,7 +1103,12 @@ export async function executeAgentTool(
       const newDate = /^\d{4}-\d{2}-\d{2}$/.test(rawNewDate)
         ? rawNewDate
         : (resolveDateFromSpeech(rawNewDate) ?? rawNewDate).trim();
-      const newTime = String(args.new_time || '').trim();
+      const rawNewTime = String(args.new_time || '').trim();
+      const parsedNewTime = parseHindiTime(rawNewTime);
+      const newTime =
+        parsedNewTime.status === 'resolved' && parsedNewTime.canonicalTime
+          ? parsedNewTime.canonicalTime
+          : rawNewTime;
       const doctorName =
         typeof args.doctor_name === 'string' && args.doctor_name.trim()
           ? args.doctor_name.trim()

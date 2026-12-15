@@ -163,9 +163,12 @@ export interface CallLogRecord {
   ended_at: string;
   duration_seconds: number;
   end_reason: CallEndReason;
+  end_category?: string;
   end_message: string;
   transcript_count: number;
   matched_booking_id: string | null;
+  full_transcript?: TranscriptEntry[];
+  captured_details?: Partial<CollectedDetails> | null;
   audio_input_tokens: number | null;
   audio_output_tokens: number | null;
   text_input_tokens: number | null;

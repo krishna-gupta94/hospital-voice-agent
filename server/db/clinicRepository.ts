@@ -983,6 +983,14 @@ export class MongoClinicRepository implements ClinicDataStore {
         ...clean,
         model_name: clean.model_name ?? '',
         patient_name: clean.patient_name ?? null,
+        end_category: clean.end_category ?? undefined,
+        full_transcript: Array.isArray(clean.full_transcript)
+          ? clean.full_transcript
+          : [],
+        captured_details:
+          clean.captured_details && typeof clean.captured_details === 'object'
+            ? clean.captured_details
+            : null,
         audio_input_tokens:
           typeof clean.audio_input_tokens === 'number'
             ? clean.audio_input_tokens

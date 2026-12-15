@@ -1,9 +1,7 @@
-import type { CallCostSummary, CallLogRecord } from '../../../shared/types';
-import { CallCostSummaryBar, formatInr } from './CallCostSummaryBar';
+import type { CallLogRecord } from '../../../shared/types';
 
 interface CallLogsPanelProps {
   callLogs: CallLogRecord[];
-  costSummary: CallCostSummary;
 }
 
 function formatDuration(seconds: number): string {
@@ -25,11 +23,6 @@ function formatDateTime(iso: string): string {
   });
 }
 
-function formatTokens(val: number | null | undefined): string {
-  if (val === null || val === undefined || !Number.isFinite(val)) return '—';
-  return val.toLocaleString('en-IN');
-}
-
 const END_REASON_LABELS: Record<CallLogRecord['end_reason'], string> = {
   inactivity_timeout: 'Inactivity Timeout',
   max_duration: 'Max Duration',
@@ -41,24 +34,21 @@ const END_REASON_LABELS: Record<CallLogRecord['end_reason'], string> = {
   error: 'Error',
 };
 
-export function CallLogsPanel({ callLogs, costSummary }: CallLogsPanelProps) {
+export function CallLogsPanel({ callLogs }: CallLogsPanelProps) {
   return (
     <div className="space-y-5">
-      <CallCostSummaryBar summary={costSummary} />
-
       <section
-        aria-label="Per-Call Gemini Live Cost History"
+        aria-label="Call Logs History"
         className="bg-white border border-slate-200 rounded-xl overflow-hidden"
       >
         <div className="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
           <div>
             <h2 className="text-base font-semibold text-slate-900">
-              Call Logs &amp; Per-Call Gemini Live Cost
+              Call Logs
             </h2>
             <p className="mt-0.5 text-xs text-slate-600">
-              Real audio and text token usage captured from Gemini Live{' '}
-              <code className="font-mono">usageMetadata</code> in MongoDB{' '}
-              <code className="font-mono">call_logs</code>.
+              Every call logged with date/time, duration, status, captured
+              fields, and full transcript.
             </p>
           </div>
           <span className="text-xs text-slate-500 tabular-nums">
@@ -74,7 +64,7 @@ export function CallLogsPanel({ callLogs, costSummary }: CallLogsPanelProps) {
               </p>
               <p className="mt-1 text-xs text-slate-500">
                 Completed voice calls will appear here automatically with
-                duration, audio/text token counts, and Gemini Live cost in ₹.
+                duration, status, and transcript.
               </p>
             </div>
           ) : (
@@ -82,22 +72,16 @@ export function CallLogsPanel({ callLogs, costSummary }: CallLogsPanelProps) {
               <thead>
                 <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold uppercase tracking-wide text-slate-600">
                   <th className="py-3 px-4">Call &amp; Time</th>
-                  <th className="py-3 px-4">Patient / Model</th>
+                  <th className="py-3 px-4">Caller</th>
                   <th className="py-3 px-4">Duration</th>
-                  <th className="py-3 px-4 text-right">Audio In</th>
-                  <th className="py-3 px-4 text-right">Audio Out</th>
-                  <th className="py-3 px-4 text-right">Text In / Out</th>
-                  <th className="py-3 px-4">End Reason</th>
-                  <th className="py-3 px-4 text-right">Gemini Cost (₹)</th>
+                  <th className="py-3 px-4">Status</th>
+                  <th className="py-3 px-4">Booking</th>
+                  <th className="py-3 px-4 text-right">Transcript Turns</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 text-xs">
                 {callLogs.map((log, idx) => {
-                  const hasUsage =
-                    typeof log.gemini_cost_inr === 'number' &&
-                    Number.isFinite(log.gemini_cost_inr);
                   const rowKey = `${log.session_id || 'call'}-${idx}`;
-
                   return (
                     <tr
                       key={rowKey}
@@ -113,27 +97,18 @@ export function CallLogsPanel({ callLogs, costSummary }: CallLogsPanelProps) {
                       </td>
                       <td className="py-3.5 px-4 align-top">
                         <div className="font-medium text-slate-900">
-                          {log.patient_name || 'Unidentified caller'}
+                          {log.patient_name ||
+                            log.captured_details?.name ||
+                            'Unidentified caller'}
                         </div>
                         <div className="text-[11px] text-slate-500 mt-0.5">
                           {log.mode === 'followup'
                             ? 'No-Show Follow-Up'
                             : 'Inbound Call'}
-                          {log.model_name ? ` · ${log.model_name}` : ''}
                         </div>
                       </td>
                       <td className="py-3.5 px-4 align-top font-mono text-slate-800 tabular-nums whitespace-nowrap">
                         {formatDuration(log.duration_seconds)}
-                      </td>
-                      <td className="py-3.5 px-4 align-top text-right font-mono text-slate-700 tabular-nums whitespace-nowrap">
-                        {formatTokens(log.audio_input_tokens)}
-                      </td>
-                      <td className="py-3.5 px-4 align-top text-right font-mono text-slate-700 tabular-nums whitespace-nowrap">
-                        {formatTokens(log.audio_output_tokens)}
-                      </td>
-                      <td className="py-3.5 px-4 align-top text-right font-mono text-slate-700 tabular-nums whitespace-nowrap">
-                        {formatTokens(log.text_input_tokens)} /{' '}
-                        {formatTokens(log.text_output_tokens)}
                       </td>
                       <td className="py-3.5 px-4 align-top text-slate-700">
                         <div>
@@ -148,14 +123,11 @@ export function CallLogsPanel({ callLogs, costSummary }: CallLogsPanelProps) {
                           </div>
                         )}
                       </td>
-                      <td className="py-3.5 px-4 align-top text-right font-mono font-semibold tabular-nums whitespace-nowrap">
-                        <span
-                          className={
-                            hasUsage ? 'text-teal-800' : 'text-slate-400'
-                          }
-                        >
-                          {formatInr(log.gemini_cost_inr)}
-                        </span>
+                      <td className="py-3.5 px-4 align-top font-mono text-slate-700">
+                        {log.matched_booking_id || 'No booking'}
+                      </td>
+                      <td className="py-3.5 px-4 align-top text-right font-mono text-slate-700 tabular-nums whitespace-nowrap">
+                        {log.full_transcript?.length ?? log.transcript_count}
                       </td>
                     </tr>
                   );

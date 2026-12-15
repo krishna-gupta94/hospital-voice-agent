@@ -174,15 +174,18 @@ async function bootstrap() {
       followupAppointment,
     });
     void session.start().catch((err) => {
+      const errMsg = err instanceof Error ? err.message : String(err);
       console.error(
         `[ClinicVoice] Unhandled voice session error (${session.sessionId}):`,
         err
       );
-      try {
-        transport.close();
-      } catch {
-        // Ignore transport close error
-      }
+      void session.stop(`Unhandled session error: ${errMsg}`, 'error').catch(() => {
+        try {
+          transport.close();
+        } catch {
+          // Ignore transport close error
+        }
+      });
     });
   };
 

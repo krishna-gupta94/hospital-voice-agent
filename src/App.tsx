@@ -3,7 +3,6 @@ import { ArrowLeft, Moon, Sun, X } from 'lucide-react';
 import type {
   ActiveCallSnapshot,
   BookingRecord,
-  CallCostSummary,
   CallLogRecord,
   DoctorRecord,
   FollowupCallTask,
@@ -12,7 +11,10 @@ import type {
 } from '../shared/types';
 import { useTheme } from './hooks/useTheme';
 import { useVoiceCall } from './hooks/useVoiceCall';
-import { TranscriptModal } from './components/TranscriptModal';
+import {
+  TranscriptModal,
+  type CallTranscriptViewItem,
+} from './components/TranscriptModal';
 import {
   AdminLoginScreen,
   type PortalAuthSession,
@@ -36,19 +38,6 @@ import {
 
 const TOKEN_LOCAL_KEY = 'clinicvoice_portal_token';
 const TOKEN_SESSION_KEY = 'clinicvoice_portal_session_token';
-
-const EMPTY_COST_SUMMARY: CallCostSummary = {
-  today_calls: 0,
-  today_metered_calls: 0,
-  today_cost_inr: 0,
-  month_calls: 0,
-  month_metered_calls: 0,
-  month_cost_inr: 0,
-  avg_cost_per_call_inr: null,
-  total_calls: 0,
-  total_metered_calls: 0,
-  total_cost_inr: 0,
-};
 
 function readStoredToken(): string | null {
   if (typeof window === 'undefined') return null;
@@ -107,14 +96,14 @@ export default function App() {
   const [doctors, setDoctors] = useState<DoctorRecord[]>([]);
   const [followups, setFollowups] = useState<FollowupCallTask[]>([]);
   const [callLogs, setCallLogs] = useState<CallLogRecord[]>([]);
-  const [costSummary, setCostSummary] =
-    useState<CallCostSummary>(EMPTY_COST_SUMMARY);
   const [activeCalls, setActiveCalls] = useState<ActiveCallSnapshot[]>([]);
   const [lastDoctorSyncAt, setLastDoctorSyncAt] = useState<string | null>(null);
   const [loadingDashboard, setLoadingDashboard] = useState(false);
 
   const [selectedTranscript, setSelectedTranscript] =
     useState<BookingRecord | null>(null);
+  const [selectedCallTranscript, setSelectedCallTranscript] =
+    useState<CallTranscriptViewItem | null>(null);
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [toast, setToast] = useState<{
     message: string;
@@ -250,7 +239,6 @@ export default function App() {
         doctors?: DoctorRecord[];
         followups?: FollowupCallTask[];
         callLogs?: CallLogRecord[];
-        costSummary?: CallCostSummary;
         activeCalls?: ActiveCallSnapshot[];
         lastDoctorSyncAt?: string;
         error?: string;
@@ -264,7 +252,6 @@ export default function App() {
       setDoctors(data.doctors ?? []);
       setFollowups(data.followups ?? []);
       setCallLogs(data.callLogs ?? []);
-      if (data.costSummary) setCostSummary(data.costSummary);
       setActiveCalls(data.activeCalls ?? []);
       setLastDoctorSyncAt(data.lastDoctorSyncAt ?? null);
     } catch {
@@ -303,7 +290,6 @@ export default function App() {
           setDoctors(msg.doctors);
           setFollowups(msg.followups);
           setCallLogs(msg.callLogs ?? []);
-          if (msg.costSummary) setCostSummary(msg.costSummary);
           setActiveCalls(msg.activeCalls);
           setLastDoctorSyncAt(msg.lastDoctorSyncAt);
           break;
@@ -334,7 +320,6 @@ export default function App() {
           break;
         case 'call_logs_changed':
           setCallLogs(msg.callLogs);
-          setCostSummary(msg.costSummary);
           if (msg.callLogs[0]?.recording_objection) {
             pushNotification(
               'Recording Objection Noted',
@@ -565,7 +550,7 @@ export default function App() {
         {activeSection === 'dashboard' && (
           <DashboardScreen
             appointments={appointments}
-            costSummary={costSummary}
+            callLogs={callLogs}
             activeCalls={activeCalls}
             localCallActive={localCallActive}
             localCallPhase={voice.phase}
@@ -627,15 +612,17 @@ export default function App() {
           />
         )}
 
-        {/* Screen 5: Call Logs & Cost */}
+        {/* Screen 5: Call Logs */}
         {activeSection === 'call_logs' && (
           <CallLogsScreen
             callLogs={callLogs}
-            costSummary={costSummary}
             appointments={appointments}
             loading={loadingDashboard}
             onRefresh={fetchDashboard}
-            onSelectTranscript={setSelectedTranscript}
+            onSelectCallTranscript={(log, linkedBooking) => {
+              setSelectedTranscript(null);
+              setSelectedCallTranscript({ log, linkedBooking });
+            }}
           />
         )}
 
@@ -681,8 +668,12 @@ export default function App() {
 
       <TranscriptModal
         booking={selectedTranscript}
+        callLogItem={selectedCallTranscript}
         hospitalName={hospitalDisplayName}
-        onClose={() => setSelectedTranscript(null)}
+        onClose={() => {
+          setSelectedTranscript(null);
+          setSelectedCallTranscript(null);
+        }}
       />
     </>
   );

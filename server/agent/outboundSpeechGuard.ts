@@ -23,8 +23,40 @@ import {
 } from './replyCompleteness.ts';
 import type { ToolExecutionResult } from './tools.ts';
 
-export const CLARIFICATION_LINE =
-  'Sorry, sunai nahi diya — ek baar phir batayenge?';
+export const FIELD_NOT_HEARD_HI: Record<IntakeFieldKey, string> = {
+  greeting: 'मैं आपकी बात सुन नहीं पाई, कृपया फिर से बता दीजिए।',
+  name: 'मैं आपका नाम नहीं सुन पाई, कृपया अपना नाम फिर से बता दीजिए।',
+  age: 'मैं आपकी उम्र नहीं सुन पाई, कृपया अपनी उम्र फिर से बता दीजिए।',
+  phone: 'मैं आपका नंबर सुन नहीं पाई, कृपया दोबारा बता दीजिए।',
+  service: 'मैं आपकी तकलीफ़ नहीं सुन पाई, कृपया फिर से बता दीजिए।',
+  doctor: 'मैं डॉक्टर का नाम नहीं सुन पाई, कृपया फिर से बता दीजिए।',
+  date: 'मैं तारीख़ नहीं सुन पाई, कृपया फिर से बता दीजिए।',
+  time: 'मैं समय नहीं सुन पाई, कृपया फिर से बता दीजिए।',
+  confirm: 'मैं आपकी बात समझ नहीं पाई, क्या यह जानकारी सही है?',
+};
+
+export const FIELD_NOT_HEARD_EN: Record<IntakeFieldKey, string> = {
+  greeting: 'I could not hear you clearly, please tell me again.',
+  name: 'I could not hear your name clearly, please tell me your name again.',
+  age: 'I could not hear your age clearly, please tell me your age again.',
+  phone: 'I could not hear your number clearly, please tell me again.',
+  service: 'I could not hear your health problem clearly, please tell me again.',
+  doctor: 'I could not hear the doctor name clearly, please tell me again.',
+  date: 'I could not hear the date clearly, please tell me again.',
+  time: 'I could not hear the time clearly, please tell me again.',
+  confirm: 'I could not hear you clearly, is this information correct?',
+};
+
+export function getFieldNotHeardLine(
+  step: IntakeFieldKey,
+  language: 'hindi' | 'english' = 'hindi'
+): string {
+  return language === 'english'
+    ? FIELD_NOT_HEARD_EN[step]
+    : FIELD_NOT_HEARD_HI[step];
+}
+
+export const CLARIFICATION_LINE = FIELD_NOT_HEARD_HI.phone;
 
 export const SILENCE_BRIDGE_LINE = 'Ek second, check kar rahi hoon…';
 
@@ -47,7 +79,7 @@ export const STRICT_STEP_ORDER: readonly IntakeFieldKey[] = [
 
 export const PLAIN_STEP_QUESTION: Record<IntakeFieldKey, string> = {
   greeting: 'Namaste, main aapki kya madad kar sakti hoon?',
-  name: 'Kripya apna poora naam batayein.',
+  name: 'Kripya apna naam batayein.',
   age: 'Aapki umar kitni hai?',
   phone: 'Kripya apna 10-digit mobile number batayein.',
   service: 'Aapko kis pareshani ya problem ke liye appointment chahiye?',
@@ -59,7 +91,7 @@ export const PLAIN_STEP_QUESTION: Record<IntakeFieldKey, string> = {
 
 export const SHORT_STEP_QUESTION: Record<IntakeFieldKey, string> = {
   greeting: 'Namaste, main aapki kya madad kar sakti hoon?',
-  name: 'Kripya apna poora naam batayein.',
+  name: 'Kripya apna naam batayein.',
   age: 'Aapki umar kitni hai?',
   phone: 'Aapka 10-digit mobile number batayein.',
   service: 'Aapko kya pareshani hai?',
@@ -106,6 +138,8 @@ export interface OutboundSpeechGuardInput {
   clarificationUsedForStep?: ReadonlySet<IntakeFieldKey>;
   /** Pending AM/PM or unusual early-morning time clarification before advancing to confirm. */
   pendingTimeClarification?: PendingTimeClarification | null;
+  /** Non-empty when awaiting caller confirmation of digit-by-digit phone readback. */
+  pendingPhoneReadbackConfirm?: string;
   now?: Date;
 }
 
@@ -158,15 +192,16 @@ export function getNextMissingStep(
 }
 
 /**
- * Always returns one clean, complete, second-person Hindi line for the caller.
- * Caps "Sorry, sunai nahi diya" to at most ONCE per step; after that, asks the
+ * Always returns one clean, complete, second-person line for the caller.
+ * Caps field-specific not-heard prompt to at most ONCE per step; after that, asks the
  * short step question directly.
  */
 export function pickCleanStepReplacement(
   currentStep: IntakeFieldKey,
   details: CollectedDetails,
   clarificationUsedForStep?: ReadonlySet<IntakeFieldKey>,
-  preferClarification = false
+  preferClarification = false,
+  language: 'hindi' | 'english' = 'hindi'
 ): string {
   const targetStep = isFieldValidlyCaptured(details, currentStep)
     ? getNextMissingStep(details, currentStep)
@@ -177,7 +212,7 @@ export function pickCleanStepReplacement(
     targetStep === currentStep &&
     !clarificationUsedForStep?.has(currentStep)
   ) {
-    return CLARIFICATION_LINE;
+    return getFieldNotHeardLine(targetStep, language);
   }
   return SHORT_STEP_QUESTION[targetStep] || PLAIN_STEP_QUESTION[targetStep];
 }
@@ -238,6 +273,7 @@ export function extractPhoneDigitSequences(
 
   // Strip unambiguous non-phone tokens (booking IDs, ISO dates, times, fees, ages) before scanning digit runs
   const scrubbed = ascii
+    .replace(/\b\d{8}-\d{2}-\d{3,}\b/g, ' ')
     .replace(/\bAPT-[A-Z0-9]+\b/gi, ' ')
     .replace(/\b20\d{2}-\d{2}-\d{2}\b/g, ' ')
     .replace(/\b\d{1,2}:\d{2}\s*(?:a\.?m\.?|p\.?m\.?)\b/gi, ' ')
@@ -718,7 +754,14 @@ export function validateOutboundSpeech(
   }
 
   // ── RULE 3b: LOCKED FIELD RE-ASK BLOCK ──
-  if (askedStep && askedStep !== pendingStep) {
+  const awaitingPhoneReadbackConfirm = Boolean(
+    input.pendingPhoneReadbackConfirm && input.pendingPhoneReadbackConfirm.trim()
+  );
+  if (
+    askedStep &&
+    askedStep !== pendingStep &&
+    !(askedStep === 'phone' && awaitingPhoneReadbackConfirm)
+  ) {
     const lockable = mapIntakeStepToLockableField(askedStep);
     if (lockable && input.lockedFields.has(lockable)) {
       const nextStep = getNextMissingStep(input.details, input.currentStep);
@@ -740,7 +783,7 @@ export function validateOutboundSpeech(
     askedStep &&
     askedStep !== 'greeting' &&
     askedStep !== pendingStep &&
-    !(askedStep === 'phone' && isPhoneValidationReply) &&
+    !(askedStep === 'phone' && (isPhoneValidationReply || awaitingPhoneReadbackConfirm)) &&
     input.stepQuestionsEmitted.has(askedStep) &&
     isFieldValidlyCaptured(input.details, askedStep)
   ) {

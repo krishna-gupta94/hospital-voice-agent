@@ -8,6 +8,7 @@ import {
   type ActiveCallSnapshot,
   type BookingRecord,
   type CallEndReason,
+  type CallLogRecord,
   type CallMode,
   type CollectedDetails,
   type DoctorRecord,
@@ -47,6 +48,7 @@ import {
   buildSpokenConfirmationSummary,
   CallCollectedState,
   formatPhoneDigitByDigit,
+  formatSpokenAppointmentNumber,
   resolveDateFromSpeech,
 } from './collectedState.ts';
 import {
@@ -60,6 +62,7 @@ import {
 } from './replyCompleteness.ts';
 import {
   CLARIFICATION_LINE,
+  getFieldNotHeardLine,
   getNextMissingStep,
   isFieldValidlyCaptured,
   pickCleanStepReplacement,
@@ -113,6 +116,9 @@ export function mapEndReasonCategory(endReason: CallEndReason): CallEndCategory 
       return 'inactivity_timeout';
     case 'max_duration':
       return 'max_duration';
+    case 'connection_lost':
+    case 'server_restart':
+    case 'in_progress':
     case 'gemini_closed':
     case 'error':
     default:
@@ -122,7 +128,7 @@ export function mapEndReasonCategory(endReason: CallEndReason): CallEndCategory 
 
 const ENGLISH_SHORT_STEP_QUESTION: Record<IntakeFieldKey, string> = {
   greeting: 'Hello, how may I help you?',
-  name: 'Please tell me your full name.',
+  name: 'Please tell me your name.',
   age: 'What is your age?',
   phone: 'Please tell me your 10-digit mobile number.',
   service: 'What health problem or checkup do you need the appointment for?',
@@ -154,6 +160,8 @@ export interface VoiceAgentSessionOptions {
   callerSettleMs?: number;
   /** Optional reference clock for deterministic calendar/weekday resolution in tests. */
   now?: Date;
+  /** Optional callback invoked once session stops cleanly. */
+  onStopped?: () => void;
 }
 
 const CALLER_UTTERANCE_SETTLE_MS = 900;
@@ -207,6 +215,7 @@ export class VoiceAgentSession {
   private readonly waitingWatchdogMs: number;
   private readonly callerSettleMs: number;
   private readonly referenceNow: Date | null;
+  private readonly onStopped?: () => void;
   private lastCallerSpeechEndedAt = 0;
 
   private readonly controller: ConversationController;
@@ -243,6 +252,7 @@ export class VoiceAgentSession {
   private alternativeDoctorOffered = false;
   private recordingObjection = false;
   private recordingObjectionNote: string | null = null;
+  private readonly phoneReadbackPromptCount = new Map<string, number>();
 
   private activeCallerDraftId: string | null = null;
   private activeCallerDraft = '';
@@ -275,6 +285,7 @@ export class VoiceAgentSession {
   private awaitingPostToolAudio = false;
   private bridgingTimer: ReturnType<typeof setTimeout> | null = null;
   private turnStallTimer: ReturnType<typeof setTimeout> | null = null;
+  private confirmSaveTimer: ReturnType<typeof setTimeout> | null = null;
   private lastAudioActivityNotifyAt = 0;
 
   private unsubscribeDoctors: (() => void) | null = null;
@@ -297,6 +308,7 @@ export class VoiceAgentSession {
       options.waitingWatchdogMs ?? WAITING_FOR_AGENT_WATCHDOG_MS;
     this.callerSettleMs = options.callerSettleMs ?? CALLER_UTTERANCE_SETTLE_MS;
     this.referenceNow = options.now ?? null;
+    this.onStopped = options.onStopped;
 
     this.latency = new SessionLatencyTracker(this.sessionId, (line) =>
       console.info(line)
@@ -439,6 +451,7 @@ export class VoiceAgentSession {
     this.syncControllerGuardContext();
 
     this.syncHub.notifyCallStarted(this.buildActiveCallSnapshot());
+    this.syncActiveCallLogInBackground();
 
     try {
       await this.openLiveSession(false);
@@ -862,7 +875,22 @@ export class VoiceAgentSession {
       );
 
       if (outcome.action === 'handle_buffered_speech' && outcome.bufferedText) {
-        this.processSettledCallerUtterance(outcome.bufferedText);
+        const text = outcome.bufferedText.trim();
+        if (text) {
+          const entryId = `caller-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+          const nowIso = new Date().toISOString();
+          const bufferedEntry: TranscriptEntry = {
+            id: entryId,
+            speaker: 'caller',
+            text,
+            timestamp: nowIso,
+          };
+          this.transcript.push(bufferedEntry);
+          this.fullHistory.record('caller', text, this.controller.getCurrentField(), nowIso);
+          this.transport.sendEvent({ type: 'transcript', entry: bufferedEntry });
+          this.syncActiveCallLogInBackground();
+          this.processSettledCallerUtterance(text);
+        }
       } else if (outcome.action === 'end_call_immediately') {
         void this.handleAutoEndCall(outcome.reason, outcome.endReasonCode);
       }
@@ -872,8 +900,17 @@ export class VoiceAgentSession {
       void this.stop('Caller ended the call', 'caller_ended');
     });
 
-    this.transport.onClose((reason) => {
-      void this.stop(reason || 'Transport closed', 'transport_closed');
+    this.transport.onClose((reason, info) => {
+      const endReason: CallEndReason = info?.abnormal
+        ? 'connection_lost'
+        : 'transport_closed';
+      void this.stop(
+        reason ||
+          (info?.abnormal
+            ? 'Connection closed unexpectedly'
+            : 'Transport closed'),
+        endReason
+      );
     });
   }
 
@@ -966,8 +1003,7 @@ export class VoiceAgentSession {
         // Genuine caller barge-in: stop playback cleanly and let the caller speak
         this.agentAudioActuallyPlaying = false;
         this.transport.sendEvent({ type: 'interrupted' });
-        this.activeAgentDraft = '';
-        this.activeAgentDraftId = null;
+        this.discardAgentDraft();
         this.currentTurnHadAudio = false;
         this.currentTurnInterruptedByServer = false;
         this.verifiedBargeInActiveThisTurn = false;
@@ -1097,15 +1133,17 @@ export class VoiceAgentSession {
       this.controller.onCallerActivity('partial_transcript');
     }
 
-    this.transport.sendEvent({
-      type: 'transcript',
-      entry: {
-        id: this.activeCallerDraftId,
-        speaker: 'caller',
-        text: this.activeCallerDraft.trim(),
-        timestamp: new Date().toISOString(),
-      },
-    });
+    if (this.activeCallerDraft.trim()) {
+      this.transport.sendEvent({
+        type: 'transcript',
+        entry: {
+          id: this.activeCallerDraftId,
+          speaker: 'caller',
+          text: this.activeCallerDraft.trim(),
+          timestamp: new Date().toISOString(),
+        },
+      });
+    }
 
     this.scheduleCallerDraftSettle(this.callerSettleMs);
   }
@@ -1120,9 +1158,23 @@ export class VoiceAgentSession {
     }, delayMs);
   }
 
+  private discardAgentDraft(): void {
+    const droppedId = this.activeAgentDraftId;
+    this.activeAgentDraft = '';
+    this.activeAgentDraftId = null;
+    if (droppedId) {
+      this.transport.sendEvent({ type: 'transcript_remove', id: droppedId });
+    }
+  }
+
   private flushCallerDraft(): void {
     const draft = this.activeCallerDraft.trim();
     if (!draft) {
+      if (this.activeCallerDraftId) {
+        this.transport.sendEvent({ type: 'transcript_remove', id: this.activeCallerDraftId });
+        this.activeCallerDraftId = null;
+      }
+      this.activeCallerDraft = '';
       if (this.controller.getState() === 'CALLER_SPEAKING') {
         this.controller.onNonMeaningfulSpeechEnded(true);
       }
@@ -1145,6 +1197,7 @@ export class VoiceAgentSession {
     this.transcript.push(finalEntry);
     this.fullHistory.record('caller', draft, this.controller.getCurrentField(), nowIso);
     this.transport.sendEvent({ type: 'transcript', entry: finalEntry });
+    this.syncActiveCallLogInBackground();
 
     this.activeCallerDraftId = null;
     this.activeCallerDraft = '';
@@ -1233,8 +1286,8 @@ export class VoiceAgentSession {
     }
 
     const updatedDetails = this.collectedState.getDetails();
-    this.controller.syncDetails(updatedDetails);
     this.syncControllerGuardContext();
+    this.controller.syncDetails(updatedDetails, Boolean(pendingPhoneReadbackAfter));
 
     if (capture.newlyCaptured.length > 0) {
       const capturedSummary = capture.newlyCaptured
@@ -1333,33 +1386,67 @@ export class VoiceAgentSession {
       return;
     }
 
-    // 3. Phone digit-by-digit readback on spoken-word / split-chunk / retried capture
+    // 2b. Placeholder / gibberish noise at name step ("Bla Bla Bla", "testing"): re-ask name cleanly!
     if (
-      pendingPhoneReadbackAfter &&
-      pendingPhoneReadbackAfter !== prevPendingPhoneReadback
+      !isExistingFlow &&
+      preField === 'name' &&
+      !updatedDetails.name &&
+      !pendingNameAfter &&
+      /\b(?:bla|blah|test|testing|dummy|sample|abc|xyz|asdf)\b|(?:ब्ला|टेस्ट|टेस्टिंग|डमी)/iu.test(
+        utterance
+      )
     ) {
-      const digitReadback = formatPhoneDigitByDigit(pendingPhoneReadbackAfter);
-      const readbackLine = isEnglish
-        ? `Your mobile number is ${digitReadback}, is that correct?`
-        : `Aapka mobile number ${digitReadback} hai, kya ye sahi hai?`;
-      console.info(
-        `[VoiceSession ${this.sessionId}] Phone digit-by-digit readback | phone="${pendingPhoneReadbackAfter}"`
-      );
+      const nameNotHeard = !this.controller.hasClarificationBeenUsed('name')
+        ? getFieldNotHeardLine('name', isEnglish ? 'english' : 'hindi')
+        : isEnglish
+          ? ENGLISH_SHORT_STEP_QUESTION.name
+          : SHORT_STEP_QUESTION.name;
+      this.controller.markClarificationUsed('name');
       this.controller.beginForcedCleanStepLineTurn();
       this.sendClientContent(
-        `You captured the caller's mobile number from spoken/split digits. Read it back clearly digit-by-digit by speaking ONLY this line verbatim: "${readbackLine}". ${this.getLanguageDirective()}`,
+        `The caller's utterance did not contain a valid name. Do NOT store placeholder words or move forward. Speak ONLY this single clean line verbatim: "${nameNotHeard}". ${this.getLanguageDirective()}`,
         true
       );
       this.armTurnStallTimer(this.waitingWatchdogMs);
       return;
     }
 
-    // 4. Phone partial chunk progress OR 2+ failed phone attempts slowdown (keep name/age/service locked!)
+    // 3. Phone digit-by-digit readback on spoken-word / split-chunk / retried / replaced capture
+    //    Cap automatic digit-by-digit readback per phone number to ONCE so it never loops 3x!
+    if (
+      pendingPhoneReadbackAfter &&
+      (pendingPhoneReadbackAfter !== prevPendingPhoneReadback || this.allowRepeatExplainThisTurn)
+    ) {
+      const priorReadbacks =
+        this.phoneReadbackPromptCount.get(pendingPhoneReadbackAfter) ?? 0;
+      if (priorReadbacks === 0 || this.allowRepeatExplainThisTurn) {
+        this.phoneReadbackPromptCount.set(
+          pendingPhoneReadbackAfter,
+          priorReadbacks + 1
+        );
+        const digitReadback = formatPhoneDigitByDigit(pendingPhoneReadbackAfter);
+        const readbackLine = isEnglish
+          ? `Your mobile number is ${digitReadback}, is that correct?`
+          : `Aapka mobile number ${digitReadback} hai, kya ye sahi hai?`;
+        console.info(
+          `[VoiceSession ${this.sessionId}] Phone digit-by-digit readback | phone="${pendingPhoneReadbackAfter}" | count=${priorReadbacks + 1}`
+        );
+        this.controller.beginForcedCleanStepLineTurn();
+        this.sendClientContent(
+          `You captured the caller's mobile number. Read it back clearly digit-by-digit ONCE by speaking ONLY this line verbatim: "${readbackLine}". ${this.getLanguageDirective()}`,
+          true
+        );
+        this.armTurnStallTimer(this.waitingWatchdogMs);
+        return;
+      }
+    }
+
+    // 4. Phone partial 5-digit progress, 2+ failed phone attempts slowdown, OR invalid non-10-digit (e.g. 8 digits) rejection!
     if (!isExistingFlow && preField === 'phone' && !updatedDetails.phone) {
       if (
         phoneFragmentAfter &&
         phoneFragmentAfter !== prevPhoneFragment &&
-        phoneFragmentAfter.length < 10
+        phoneFragmentAfter.length === 5
       ) {
         const remaining = 10 - phoneFragmentAfter.length;
         const spokenSoFar = formatPhoneDigitByDigit(phoneFragmentAfter);
@@ -1384,6 +1471,26 @@ export class VoiceAgentSession {
         this.controller.beginForcedCleanStepLineTurn();
         this.sendClientContent(
           `Phone capture failed ${phoneFailsAfter} times. Do NOT re-ask name or age. Slow down and speak ONLY this helpful line verbatim: "${slowDownLine}". ${this.getLanguageDirective()}`,
+          true
+        );
+        this.armTurnStallTimer(this.waitingWatchdogMs);
+        return;
+      }
+      if (
+        (capture.lastPhoneDigitCount > 0 && capture.lastPhoneDigitCount !== 10) ||
+        (phoneFailsAfter === 1 && phoneFailsAfter > prevPhoneFails && !phoneFragmentAfter)
+      ) {
+        const phoneRetryLine = getFieldNotHeardLine(
+          'phone',
+          isEnglish ? 'english' : 'hindi'
+        );
+        console.info(
+          `[VoiceSession ${this.sessionId}] Phone invalid digit count rejected | digits=${capture.lastPhoneDigitCount || 0} | line="${phoneRetryLine}"`
+        );
+        this.controller.markClarificationUsed('phone');
+        this.controller.beginForcedCleanStepLineTurn();
+        this.sendClientContent(
+          `The caller's mobile number was incomplete or unclear (${capture.lastPhoneDigitCount || 0} digits instead of 10). Stay on the phone step (do NOT move forward or guess digits). Speak ONLY this exact line verbatim: "${phoneRetryLine}". ${this.getLanguageDirective()}`,
           true
         );
         this.armTurnStallTimer(this.waitingWatchdogMs);
@@ -1504,6 +1611,95 @@ export class VoiceAgentSession {
       this.sendClientContent(nextPrompt, true);
       this.armTurnStallTimer(this.waitingWatchdogMs);
       return;
+    }
+
+    // 7b. Mid-intake caller correction (e.g., "mera naam Gupta nahi hai, mera naam Krishna Gupta hai")
+    //     or post-save correction: update immediately, acknowledge ONCE cleanly, and advance without re-asking!
+    if (capture.latestCorrection && this.savedBooking && !isExistingFlow) {
+      const corr = capture.latestCorrection;
+      const patch: Record<string, unknown> = {};
+      if (corr.field === 'name') patch.patient_name = corr.newValue;
+      else if (corr.field === 'age') patch.age = parseAge(corr.newValue);
+      else if (corr.field === 'phone') patch.phone = corr.newValue;
+      else if (corr.field === 'service') patch.service_or_problem = corr.newValue;
+      else if (corr.field === 'doctor_name') patch.doctor_name = corr.newValue;
+      else if (corr.field === 'date') patch.appointment_date = corr.newValue;
+      else if (corr.field === 'time') patch.appointment_time = corr.newValue;
+
+      if (this.repo.updateAppointmentFields) {
+        void this.repo
+          .updateAppointmentFields(this.savedBooking.id, patch)
+          .then(async (updatedDoc) => {
+            if (updatedDoc) {
+              this.savedBooking = updatedDoc;
+              this.transport.sendEvent({
+                type: 'booking_updated',
+                action: 'updated',
+                booking: updatedDoc,
+              });
+              const allAppointments = await this.repo.listAppointments();
+              this.syncHub.notifyAppointmentsChanged(allAppointments);
+            }
+          })
+          .catch(() => {});
+      }
+      const fieldAck = this.formatFieldCorrectionAck(
+        corr.field,
+        corr.newValue,
+        isEnglish ? 'english' : 'hindi'
+      );
+      const apptNum = formatSpokenAppointmentNumber(
+        this.savedBooking.id,
+        isEnglish ? 'english' : 'hindi'
+      );
+      const reconfirmSaved = `${fieldAck}${apptNum ? ` ${apptNum}` : ''}`;
+      this.controller.beginForcedCleanStepLineTurn();
+      this.sendClientContent(
+        `The caller corrected ${corr.field} after saving. The saved appointment record has been updated. Speak ONLY this concise confirmation verbatim: "${reconfirmSaved}". ${this.getLanguageDirective()}`,
+        true
+      );
+      this.armTurnStallTimer(this.waitingWatchdogMs);
+      return;
+    }
+
+    if (
+      capture.latestCorrection &&
+      !pendingChange &&
+      !this.savedBooking &&
+      !isExistingFlow &&
+      preField !== 'confirm'
+    ) {
+      const corr = capture.latestCorrection;
+      const ack = this.formatFieldCorrectionAck(
+        corr.field,
+        corr.newValue,
+        isEnglish ? 'english' : 'hindi'
+      );
+      const nextStepLine = this.buildCleanLineForCurrentStep(
+        this.controller.getCurrentField(),
+        updatedDetails
+      );
+      this.controller.beginForcedCleanStepLineTurn();
+      this.sendClientContent(
+        `The caller corrected their ${corr.field} to "${corr.newValue}". Acknowledge once and move forward cleanly by speaking ONLY this verbatim: "${ack} ${nextStepLine}". ${this.getLanguageDirective()}`,
+        true
+      );
+      this.armTurnStallTimer(this.waitingWatchdogMs);
+      return;
+    }
+
+    // 7c. Confirmation hard lock: once caller confirms "haan / sahi hai" on confirm,
+    //     schedule immediate same-turn verified save_booking if Gemini doesn't emit toolCall within 120ms!
+    if (
+      !isExistingFlow &&
+      this.controller.isConfirmationLocked() &&
+      updatedDetails.confirmed &&
+      !this.savedBooking &&
+      !this.slotConflictActive &&
+      !this.pendingToolCallInFlight &&
+      this.areAllRequiredBookingFieldsReady(updatedDetails)
+    ) {
+      this.armConfirmSaveTimer();
     }
 
     // 8. Prompt confirm readback (fixes ~22s confirm delay from CALL-84E3DEBE):
@@ -1656,15 +1852,17 @@ export class VoiceAgentSession {
       return;
     }
 
-    this.transport.sendEvent({
-      type: 'transcript',
-      entry: {
-        id: this.activeAgentDraftId,
-        speaker: 'agent',
-        text: sanitized,
-        timestamp: new Date().toISOString(),
-      },
-    });
+    if (sanitized.trim()) {
+      this.transport.sendEvent({
+        type: 'transcript',
+        entry: {
+          id: this.activeAgentDraftId,
+          speaker: 'agent',
+          text: sanitized,
+          timestamp: new Date().toISOString(),
+        },
+      });
+    }
   }
 
   private suppressAndQueueRecovery(
@@ -1734,8 +1932,7 @@ export class VoiceAgentSession {
     this.currentTurnHadAudio = false;
     this.agentAudioActuallyPlaying = false;
     this.currentTurnInterruptedByServer = false;
-    this.activeAgentDraft = '';
-    this.activeAgentDraftId = null;
+    this.discardAgentDraft();
 
     if (fromTimer) {
       // Guard against the suppressed turn's trailing empty turnComplete arriving right after
@@ -1816,8 +2013,7 @@ export class VoiceAgentSession {
 
     // Intermediate tool-call turnComplete while the DB tool is still executing — ignore cleanly
     if (this.pendingToolCallInFlight) {
-      this.activeAgentDraft = '';
-      this.activeAgentDraftId = null;
+      this.discardAgentDraft();
       return;
     }
 
@@ -1826,8 +2022,7 @@ export class VoiceAgentSession {
     // immediately to voice the tool result instead of stalling in silence!
     if (this.awaitingPostToolAudio && !hadAudio) {
       this.awaitingPostToolAudio = false;
-      this.activeAgentDraft = '';
-      this.activeAgentDraftId = null;
+      this.discardAgentDraft();
       this.controller.beginPostToolResponse();
       this.sendClientContent(
         `The tool call just completed with live database results above. Immediately share the relevant result with the caller and ask the next single question in 1-2 short natural sentences. ${this.getLanguageDirective()}`,
@@ -1863,8 +2058,7 @@ export class VoiceAgentSession {
       console.warn(
         `[VoiceSession ${this.sessionId}] Outbound speech blocked | reason=${incompleteReason} | step=${currentField} | blocked_text="${rawDraft.slice(0, 220)}" | recovery_line="${recoveryLine}"`
       );
-      this.activeAgentDraft = '';
-      this.activeAgentDraftId = null;
+      this.discardAgentDraft();
       this.triggerIncompleteReplyRecovery(rawDraft, currentField);
       return;
     }
@@ -1886,6 +2080,7 @@ export class VoiceAgentSession {
         lastCallerInvalidPhoneDigits: this.collectedState.getLastCallerInvalidPhoneDigits(),
         clarificationUsedForStep: this.controller.getClarificationUsedForStep(),
         pendingTimeClarification: this.collectedState.getPendingTimeClarification(),
+        pendingPhoneReadbackConfirm: this.collectedState.getPendingPhoneReadbackConfirm(),
         isStreaming: false,
         now: this.getNowDate(),
       });
@@ -1902,8 +2097,7 @@ export class VoiceAgentSession {
         console.warn(
           `[VoiceSession ${this.sessionId}] Outbound speech blocked | reason=${verdict.reason}${verdict.detail ? ` (${verdict.detail})` : ''} | step=${currentField} | blocked_text="${rawDraft.slice(0, 220)}" | recovery_line="${recoveryLine}"`
         );
-        this.activeAgentDraft = '';
-        this.activeAgentDraftId = null;
+        this.discardAgentDraft();
         this.triggerGuardRecovery(verdict.reason || 'guard_blocked', recoveryLine);
         return;
       }
@@ -1934,7 +2128,9 @@ export class VoiceAgentSession {
     this.syncControllerGuardContext();
 
     const finalClean = deduplicateReplySentences(rawDraft).cleaned;
-    if (!done.wasSuppressed && finalClean) {
+    if (done.wasSuppressed) {
+      this.discardAgentDraft();
+    } else if (finalClean) {
       // Record suggested doctor (WITHOUT auto-locking details.doctor_name) so caller's "yes" locks it
       this.collectedState.ingestAgentUtterance(finalClean, this.activeDoctors);
 
@@ -1967,10 +2163,12 @@ export class VoiceAgentSession {
       this.fullHistory.record('agent', finalClean, currentField, nowIso);
       this.transport.sendEvent({ type: 'transcript', entry: finalEntry });
       this.syncHub.notifyCallUpdated(this.buildActiveCallSnapshot());
+      this.syncActiveCallLogInBackground();
+      this.activeAgentDraft = '';
+      this.activeAgentDraftId = null;
+    } else {
+      this.discardAgentDraft();
     }
-
-    this.activeAgentDraft = '';
-    this.activeAgentDraftId = null;
 
     if (!done.wasSuppressed && !done.isBridging) {
       this.latency.flushTurn();
@@ -1987,6 +2185,7 @@ export class VoiceAgentSession {
   ): Promise<void> {
     if (this.stopped || !this.liveSession) return;
 
+    this.clearConfirmSaveTimer();
     this.pendingToolCallInFlight = true;
     this.awaitingPostToolAudio = true;
     this.armBridgingTimer();
@@ -2002,6 +2201,31 @@ export class VoiceAgentSession {
       const toolId = call.id || `tool-${Date.now()}`;
       const args = (call.args || {}) as Record<string, unknown>;
       if (!toolName) continue;
+
+      if (toolName === 'save_booking' && this.savedBooking) {
+        const spokenNumHi = formatSpokenAppointmentNumber(
+          this.savedBooking.id,
+          'hindi'
+        );
+        const spokenNumEn = formatSpokenAppointmentNumber(
+          this.savedBooking.id,
+          'english'
+        );
+        functionResponses.push({
+          id: toolId,
+          name: toolName,
+          response: {
+            ok: true,
+            already_saved: true,
+            booking_id: this.savedBooking.id,
+            booking: this.savedBooking,
+            spoken_appointment_number_hi: spokenNumHi,
+            spoken_appointment_number_en: spokenNumEn,
+            instruction: `Booking ALREADY saved (${this.savedBooking.id}). Speak final confirmation once and thank the caller.`,
+          },
+        });
+        continue;
+      }
 
       const t0 = Date.now();
       try {
@@ -2236,6 +2460,7 @@ export class VoiceAgentSession {
    * Gemini either stalled after "haan" or tried to announce confirmation without calling `save_booking`.
    */
   private async executeVerifiedSaveBookingFallback(): Promise<void> {
+    this.clearConfirmSaveTimer();
     if (
       this.stopped ||
       this.savedBooking ||
@@ -2376,10 +2601,14 @@ export class VoiceAgentSession {
       const spokenTime = isEnglish
         ? formatSpokenTimeEnglish(this.savedBooking.appointment_time)
         : formatSpokenTimeHindi(this.savedBooking.appointment_time);
+      const apptNumLine = formatSpokenAppointmentNumber(
+        this.savedBooking.id,
+        isEnglish ? 'english' : 'hindi'
+      );
       if (isEnglish) {
-        return `Your appointment with ${this.savedBooking.doctor_name || getSpokenHospitalName(this.settings)} is confirmed for ${readableDate} at ${spokenTime}. Thank you.`;
+        return `Your appointment with ${this.savedBooking.doctor_name || getSpokenHospitalName(this.settings)} is confirmed for ${readableDate} at ${spokenTime}.${apptNumLine ? ` ${apptNumLine}` : ''} Thank you.`;
       }
-      return `Aapki appointment ${this.savedBooking.doctor_name || getSpokenHospitalName(this.settings)} ke saath ${readableDate} ko ${spokenTime} par book ho gayi hai. Dhanyavaad!`;
+      return `Aapki appointment ${this.savedBooking.doctor_name || getSpokenHospitalName(this.settings)} ke saath ${readableDate} ko ${spokenTime} par book ho gayi hai.${apptNumLine ? ` ${apptNumLine}` : ''} Dhanyavaad!`;
     }
     const pendingName = this.collectedState.getPendingNameConfirmation();
     if (pendingName) {
@@ -2390,10 +2619,20 @@ export class VoiceAgentSession {
     const pendingPhoneReadback =
       this.collectedState.getPendingPhoneReadbackConfirm();
     if (pendingPhoneReadback) {
-      const digitReadback = formatPhoneDigitByDigit(pendingPhoneReadback);
-      return isEnglish
-        ? `Your mobile number is ${digitReadback}, is that correct?`
-        : `Aapka mobile number ${digitReadback} hai, kya ye sahi hai?`;
+      const count = this.phoneReadbackPromptCount.get(pendingPhoneReadback) ?? 0;
+      if (count === 0) {
+        this.phoneReadbackPromptCount.set(pendingPhoneReadback, 1);
+        const digitReadback = formatPhoneDigitByDigit(pendingPhoneReadback);
+        return isEnglish
+          ? `Your mobile number is ${digitReadback}, is that correct?`
+          : `Aapka mobile number ${digitReadback} hai, kya ye sahi hai?`;
+      }
+      if (count === 1) {
+        this.phoneReadbackPromptCount.set(pendingPhoneReadback, 2);
+        return isEnglish ? 'Is that number correct?' : 'Kya ye number sahi hai?';
+      }
+      // Never repeat a 3rd time — clear pending readback so flow moves forward cleanly
+      this.collectedState.clearPendingPhoneReadbackConfirm();
     }
     const pendingTime = this.collectedState.getPendingTimeClarification();
     if (pendingTime) {
@@ -2422,6 +2661,15 @@ export class VoiceAgentSession {
         details,
         isEnglish ? 'english' : 'hindi'
       );
+    }
+    if (
+      targetStep === 'phone' &&
+      !details.phone &&
+      this.collectedState.getPhoneFailedAttempts() > 0 &&
+      !this.controller.hasClarificationBeenUsed('phone')
+    ) {
+      this.controller.markClarificationUsed('phone');
+      return getFieldNotHeardLine('phone', isEnglish ? 'english' : 'hindi');
     }
     if (isEnglish) {
       return ENGLISH_SHORT_STEP_QUESTION[targetStep];
@@ -2453,8 +2701,7 @@ export class VoiceAgentSession {
 
   private triggerGuardRecovery(reason: string, replacement?: string): void {
     this.recoveryAttemptsThisTurn += 1;
-    this.activeAgentDraft = '';
-    this.activeAgentDraftId = null;
+    this.discardAgentDraft();
 
     // ALWAYS unlock a server-mandated forced clean step line turn so the replacement
     // line is spoken cleanly and NEVER re-blocked into silent dead air!
@@ -2468,14 +2715,28 @@ export class VoiceAgentSession {
       details.intent === 'cancel' ||
       details.intent === 'inquiry';
 
+    // Confirmation hard lock: once caller confirmed "haan / sahi hai" and all 7 fields are ready,
+    // NEVER allow jumping back to re-ask age/doctor/service or repeat a 2nd summary — save NOW!
+    if (
+      !isExistingFlow &&
+      this.controller.isConfirmationLocked() &&
+      details.confirmed &&
+      !this.savedBooking &&
+      !this.slotConflictActive &&
+      this.areAllRequiredBookingFieldsReady(details)
+    ) {
+      void this.executeVerifiedSaveBookingFallback();
+      return;
+    }
+
     const cleanReplacement =
       !isExistingFlow &&
       reason === 'out_of_order_step' &&
       field === 'name' &&
       !details.name
         ? this.callerLanguage === 'english'
-          ? 'Please tell me your full name.'
-          : 'Ji, kripya apna poora naam aur surname bata dijiye.'
+          ? 'Please tell me your name.'
+          : 'जी, कृपया अपना नाम बता दीजिए।'
         : this.buildCleanLineForCurrentStep(field, details, replacement);
 
     if (
@@ -2660,6 +2921,87 @@ export class VoiceAgentSession {
     }, delayMs);
   }
 
+  private armConfirmSaveTimer(): void {
+    this.clearConfirmSaveTimer();
+    this.confirmSaveTimer = setTimeout(() => {
+      this.confirmSaveTimer = null;
+      if (
+        this.stopped ||
+        this.savedBooking ||
+        this.pendingToolCallInFlight ||
+        this.pendingSaveFallbackInFlight ||
+        this.slotConflictActive
+      ) {
+        return;
+      }
+      const details = this.collectedState.getDetails();
+      const isExistingFlow =
+        details.intent === 'reschedule' ||
+        details.intent === 'cancel' ||
+        details.intent === 'inquiry';
+      if (
+        !isExistingFlow &&
+        this.controller.isConfirmationLocked() &&
+        details.confirmed &&
+        this.areAllRequiredBookingFieldsReady(details)
+      ) {
+        void this.executeVerifiedSaveBookingFallback();
+      }
+    }, 120);
+  }
+
+  private clearConfirmSaveTimer(): void {
+    if (this.confirmSaveTimer) {
+      clearTimeout(this.confirmSaveTimer);
+      this.confirmSaveTimer = null;
+    }
+  }
+
+  private formatFieldCorrectionAck(
+    field: string,
+    newValue: string,
+    language: 'hindi' | 'english'
+  ): string {
+    if (language === 'english') {
+      switch (field) {
+        case 'name':
+          return `Alright, I have noted your name as ${newValue}.`;
+        case 'age':
+          return `Alright, I have noted your age as ${newValue}.`;
+        case 'phone':
+          return `Alright, I have noted your mobile number as ${formatPhoneDigitByDigit(newValue)}.`;
+        case 'service':
+          return `Alright, I have noted your problem as ${newValue}.`;
+        case 'doctor_name':
+          return `Alright, I have noted ${newValue}.`;
+        case 'date':
+          return `Alright, I have noted the date as ${formatReadableCalendarDate(newValue)}.`;
+        case 'time':
+          return `Alright, I have noted the time as ${formatSpokenTimeEnglish(newValue)}.`;
+        default:
+          return `Alright, I have noted ${newValue}.`;
+      }
+    }
+    switch (field) {
+      case 'name':
+        return `ठीक है, आपका नाम ${newValue} नोट कर लिया।`;
+      case 'age':
+        return `ठीक है, आपकी उम्र ${newValue} साल नोट कर ली।`;
+      case 'phone':
+        return `ठीक है, आपका मोबाइल नंबर ${formatPhoneDigitByDigit(newValue)} नोट कर लिया।`;
+      case 'service':
+        return `ठीक है, आपकी परेशानी ${newValue} नोट कर ली।`;
+      case 'doctor_name':
+        return `ठीक है, डॉक्टर ${newValue} नोट कर लिया।`;
+      case 'date':
+        return `ठीक है, तारीख ${formatReadableCalendarDate(newValue)} नोट कर ली।`;
+      case 'time':
+        return `ठीक है, समय ${formatSpokenTimeHindi(newValue)} नोट कर लिया।`;
+      default:
+        return `ठीक है, ${newValue} नोट कर लिया।`;
+    }
+  }
+
   private clearTurnStallTimer(): void {
     if (this.turnStallTimer) {
       clearTimeout(this.turnStallTimer);
@@ -2669,6 +3011,8 @@ export class VoiceAgentSession {
 
   private handleSilenceAction(action: SilenceAction): void {
     if (this.stopped) return;
+    const lang: 'hindi' | 'english' =
+      this.callerLanguage === 'english' ? 'english' : 'hindi';
     if (action.kind === 'reminder') {
       const field = action.field;
       // On confirm step after summary, ask "Kya ye jaankari sahi hai?" once more (never save on silence!)
@@ -2680,9 +3024,9 @@ export class VoiceAgentSession {
         );
         return;
       }
-      // Cap "Sorry, sunai nahi diya" to at most ONCE per step; after that ask short step question directly!
+      // Ask exact field-specific not-heard line at most ONCE per step; after that ask short step question directly!
       const line = !this.controller.hasClarificationBeenUsed(field)
-        ? CLARIFICATION_LINE
+        ? getFieldNotHeardLine(field, lang)
         : SHORT_STEP_QUESTION[field] || PLAIN_STEP_QUESTION[field];
       this.sendClientContent(
         `The caller has been silent for 10 seconds. Gently speak ONLY this short check-in verbatim: "${line}"`,
@@ -2799,6 +3143,8 @@ export class VoiceAgentSession {
       lastCallerInvalidPhoneDigits:
         this.collectedState.getLastCallerInvalidPhoneDigits(),
       pendingTimeClarification: this.collectedState.getPendingTimeClarification(),
+      pendingPhoneReadbackConfirm:
+        this.collectedState.getPendingPhoneReadbackConfirm(),
       now: this.getNowDate(),
     });
   }
@@ -2816,6 +3162,59 @@ export class VoiceAgentSession {
     };
   }
 
+  private buildCallLogRecord(
+    endReason: CallEndReason,
+    endMessage: string,
+    overrideDurationSeconds?: number
+  ): CallLogRecord {
+    const endCategory = mapEndReasonCategory(endReason);
+    const finalDetails = this.collectedState.getDetails();
+    const usage = this.usageTracker.finalize(this.config.geminiPricing);
+    const computedDuration =
+      overrideDurationSeconds ??
+      Math.max(0, Math.round((Date.now() - this.startedAtMs) / 1000));
+
+    return {
+      session_id: this.sessionId,
+      mode: this.mode,
+      model_name: this.getModelName(),
+      patient_name:
+        finalDetails.name || this.followupTask?.patient_name || null,
+      started_at: this.startedAt,
+      ended_at: new Date().toISOString(),
+      duration_seconds: computedDuration,
+      end_reason: endReason,
+      end_category: endCategory,
+      end_message: endMessage,
+      transcript_count: this.transcript.length,
+      matched_booking_id: this.matchedBookingId,
+      full_transcript: [...this.transcript],
+      captured_details: { ...finalDetails },
+      audio_input_tokens: usage.audio_input_tokens,
+      audio_output_tokens: usage.audio_output_tokens,
+      text_input_tokens: usage.text_input_tokens,
+      text_output_tokens: usage.text_output_tokens,
+      thinking_tokens: usage.thinking_tokens,
+      gemini_cost_usd: usage.gemini_cost_usd,
+      gemini_cost_inr: usage.gemini_cost_inr,
+      recording_objection: this.recordingObjection,
+      recording_objection_note: this.recordingObjectionNote,
+    };
+  }
+
+  private syncActiveCallLogInBackground(): void {
+    if (this.stopped || this.callLogPersisted || !this.repo.upsertActiveCallLog) {
+      return;
+    }
+    const snapshot = this.buildCallLogRecord('in_progress', 'Call in progress');
+    void this.repo.upsertActiveCallLog(snapshot).catch((err) => {
+      console.warn(
+        `[VoiceSession ${this.sessionId}] Failed updating active call log:`,
+        err
+      );
+    });
+  }
+
   async stop(
     reason = 'Session ended',
     endReason: CallEndReason = 'caller_ended'
@@ -2830,6 +3229,7 @@ export class VoiceAgentSession {
 
     this.clearBridgingTimer();
     this.clearTurnStallTimer();
+    this.clearConfirmSaveTimer();
     this.clearPendingRecoveryFlushTimer();
     this.clearInterruptedRecoveryTimer();
     if (this.callerDraftSettleTimer) {
@@ -2857,10 +3257,19 @@ export class VoiceAgentSession {
     }
 
     // Flush any in-flight caller/agent transcript drafts so EVERY call (including caller-ended
-    // no-booking calls) persists its complete conversation transcript and captured fields!
+    // and abnormal 1006 / restart drops) persists its complete conversation transcript and captured fields!
     const flushNowIso = new Date().toISOString();
     const pendingCallerDraft = this.activeCallerDraft.trim();
     if (pendingCallerDraft) {
+      if (pendingCallerDraft.length > this.evaluatedCallerDraftLength) {
+        this.collectedState.ingestCallerUtterance(
+          pendingCallerDraft,
+          this.controller.getCurrentField(),
+          this.activeDoctors,
+          this.getNowDate()
+        );
+        this.evaluatedCallerDraftLength = pendingCallerDraft.length;
+      }
       const id =
         this.activeCallerDraftId ||
         `caller-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -2896,44 +3305,20 @@ export class VoiceAgentSession {
       1,
       Math.round((Date.now() - this.startedAtMs) / 1000)
     );
-    const usage = this.usageTracker.finalize(this.config.geminiPricing);
-    const finalDetails = this.collectedState.getDetails();
+    const logRecord = this.buildCallLogRecord(
+      resolvedEndReason,
+      resolvedReason,
+      durationSeconds
+    );
 
     console.info(
-      `[VoiceSession ${this.sessionId}] Stopped | model=${this.getModelName()} | end_reason=${resolvedEndReason} | end_category=${endCategory} | reason="${resolvedReason}" | duration=${durationSeconds}s | turns=${this.fullHistory.getLength()} | transcript_entries=${this.transcript.length} | cost_inr=${usage.gemini_cost_inr ?? 'n/a'} | text_in=${usage.text_input_tokens ?? 0} | audio_in=${usage.audio_input_tokens ?? 0} | audio_out=${usage.audio_output_tokens ?? 0}`
+      `[VoiceSession ${this.sessionId}] Stopped | model=${this.getModelName()} | end_reason=${resolvedEndReason} | end_category=${endCategory} | reason="${resolvedReason}" | duration=${durationSeconds}s | turns=${this.fullHistory.getLength()} | transcript_entries=${this.transcript.length} | cost_inr=${logRecord.gemini_cost_inr ?? 'n/a'} | text_in=${logRecord.text_input_tokens ?? 0} | audio_in=${logRecord.audio_input_tokens ?? 0} | audio_out=${logRecord.audio_output_tokens ?? 0}`
     );
 
     if (!this.callLogPersisted && this.repo.saveCallLog) {
       this.callLogPersisted = true;
       try {
-        await this.repo.saveCallLog({
-          session_id: this.sessionId,
-          mode: this.mode,
-          model_name: this.getModelName(),
-          patient_name:
-            finalDetails.name ||
-            this.followupTask?.patient_name ||
-            null,
-          started_at: this.startedAt,
-          ended_at: new Date().toISOString(),
-          duration_seconds: durationSeconds,
-          end_reason: resolvedEndReason,
-          end_category: endCategory,
-          end_message: resolvedReason,
-          transcript_count: this.transcript.length,
-          matched_booking_id: this.matchedBookingId,
-          full_transcript: [...this.transcript],
-          captured_details: { ...finalDetails },
-          audio_input_tokens: usage.audio_input_tokens,
-          audio_output_tokens: usage.audio_output_tokens,
-          text_input_tokens: usage.text_input_tokens,
-          text_output_tokens: usage.text_output_tokens,
-          thinking_tokens: usage.thinking_tokens,
-          gemini_cost_usd: usage.gemini_cost_usd,
-          gemini_cost_inr: usage.gemini_cost_inr,
-          recording_objection: this.recordingObjection,
-          recording_objection_note: this.recordingObjectionNote,
-        });
+        await this.repo.saveCallLog(logRecord);
         if (this.repo.listCallLogs) {
           const allLogs = await this.repo.listCallLogs();
           this.syncHub.notifyCallLogsChanged(
@@ -2950,7 +3335,8 @@ export class VoiceAgentSession {
     }
 
     this.syncHub.notifyCallEnded(this.sessionId);
-    this.transport.sendEvent({ type: 'closed', reason });
+    this.transport.sendEvent({ type: 'closed', reason: resolvedReason });
     this.transport.close();
+    this.onStopped?.();
   }
 }

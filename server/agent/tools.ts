@@ -22,6 +22,7 @@ import {
 import {
   buildConfirmationSummary,
   cleanPersonName,
+  formatSpokenAppointmentNumber,
   resolveDateFromSpeech,
 } from './collectedState.ts';
 import {
@@ -891,11 +892,15 @@ export async function executeAgentTool(
       const readableDate = formatReadableCalendarDate(created.appointment_date);
       const spokenTimeHi = formatSpokenTimeHindi(created.appointment_time);
       const spokenTimeEn = formatSpokenTimeEnglish(created.appointment_time);
+      const spokenNumberHi = formatSpokenAppointmentNumber(created.id, 'hindi');
+      const spokenNumberEn = formatSpokenAppointmentNumber(created.id, 'english');
       return {
         response: {
           ok: true,
           booking_id: created.id,
           status: created.status,
+          spoken_appointment_number_hi: spokenNumberHi,
+          spoken_appointment_number_en: spokenNumberEn,
           booking: {
             id: created.id,
             patient_name: created.patient_name,
@@ -911,6 +916,7 @@ export async function executeAgentTool(
             status: created.status,
           },
           exact_readback: {
+            booking_id: created.id,
             patient_name: created.patient_name,
             doctor_name: created.doctor_name,
             appointment_date: created.appointment_date,
@@ -918,8 +924,10 @@ export async function executeAgentTool(
             appointment_time: created.appointment_time,
             spoken_time_hi: spokenTimeHi,
             spoken_time_en: spokenTimeEn,
+            spoken_appointment_number_hi: spokenNumberHi,
+            spoken_appointment_number_en: spokenNumberEn,
           },
-          instruction: `Booking SAVED (${created.id}). Speak the final confirmation EXACTLY ONCE from these saved details only: ${created.patient_name}, ${created.doctor_name || hospitalName}, ${readableDate} at ${created.appointment_time} (Hindi: "${spokenTimeHi}", English: "${spokenTimeEn}"). Do NOT promise any SMS or WhatsApp confirmation message. Then thank the caller and stop.`,
+          instruction: `Booking SAVED (${created.id}). Speak the final confirmation EXACTLY ONCE from these saved details only: ${created.patient_name}, ${created.doctor_name || hospitalName}, ${readableDate} at ${created.appointment_time} (Hindi: "${spokenTimeHi}", English: "${spokenTimeEn}"). Also speak the appointment number in simple words (${spokenNumberHi ? `"${spokenNumberHi}"` : created.id} / ${spokenNumberEn ? `"${spokenNumberEn}"` : created.id}). Do NOT promise any SMS or WhatsApp confirmation message. Then thank the caller and stop.`,
         },
         summary: `Saved booking ${created.id} for ${created.patient_name} (${created.appointment_date} at ${created.appointment_time})`,
         booking: created,

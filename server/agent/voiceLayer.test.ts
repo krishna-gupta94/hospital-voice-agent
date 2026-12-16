@@ -717,7 +717,7 @@ describe('Pure Gemini Live Voice Layer (gemini-3.8-live, no thinkingConfig)', ()
     }
   });
 
-  it('(h) blocks premature out-of-order step when only 1-word name is given and prompts to ask full name + surname', async () => {
+  it('(h) accepts single-word name without demanding surname and allows advancing smoothly to age', async () => {
     const fakeTransport = createFakeTransport();
     const { repo } = createFakeRepo();
     const syncHub = new RealtimeSyncHub();
@@ -755,7 +755,7 @@ describe('Pure Gemini Live Voice Layer (gemini-3.8-live, no thinkingConfig)', ()
       } as LiveServerMessage);
       fakeTransport.emitSpeechEnd();
 
-      // Model tries to jump straight to age before surname -> blocked by guard and recovery asks for surname!
+      // Single-word name is valid per Fix 3 -> advancing straight to age succeeds cleanly without demanding surname
       harness.emitServer({
         serverContent: {
           modelTurn: { parts: [{ inlineData: { data: fakeAudio, mimeType: 'audio/pcm;rate=24000' } }] },
@@ -763,11 +763,13 @@ describe('Pure Gemini Live Voice Layer (gemini-3.8-live, no thinkingConfig)', ()
           turnComplete: true,
         },
       } as LiveServerMessage);
-      await new Promise((r) => setTimeout(r, 320));
+      await new Promise((r) => setTimeout(r, 120));
 
-      assert.ok(
+      assert.equal(session.getCollectedDetails().name, 'कृष्णा');
+      assert.equal(
         harness.clientContents.some((p) => /poora naam|surname|full name/i.test(p)),
-        `Expected recovery prompt asking for full name/surname. Prompts: ${JSON.stringify(harness.clientContents)}`
+        false,
+        'Must never ask for surname/full name when single-word name is given'
       );
     } finally {
       await session.stop('test done', 'caller_ended');

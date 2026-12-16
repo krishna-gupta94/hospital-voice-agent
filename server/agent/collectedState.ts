@@ -21,6 +21,10 @@ import {
   parseHindiTime,
   resolveAmbiguousTimeQualifier,
 } from './hindiTimeParser.ts';
+import {
+  doctorNamePartsMatchToken,
+  transliterateDevanagariToLatin,
+} from '../storage/doctorMatcher.ts';
 
 export type LockableField =
   | 'name'
@@ -114,6 +118,8 @@ const TRAILING_NAME_FILLERS = new Set([
   'hoon',
   'hu',
   'hun',
+  'haa',
+  'haan',
   'ji',
   'jee',
   'sir',
@@ -131,6 +137,8 @@ const TRAILING_NAME_FILLERS = new Set([
   'हैं',
   'हूँ',
   'हूं',
+  'हाँ',
+  'हां',
   'था',
   'थी',
   'थे',
@@ -237,6 +245,20 @@ const NON_NAME_WORDS = new Set([
   'whatsapp',
   'sms',
   'message',
+  'bla',
+  'blah',
+  'test',
+  'testing',
+  'dummy',
+  'sample',
+  'unknown',
+  'caller',
+  'patient',
+  'abc',
+  'xyz',
+  'asdf',
+  'none',
+  'null',
   // Devanagari non-name words (including greetings, questions, pronouns & verbs)
   'हेलो',
   'हैलो',
@@ -323,6 +345,10 @@ const NON_NAME_WORDS = new Set([
   'ठीक',
   'बिल्कुल',
   'कन्फर्म',
+  'ब्ला',
+  'टेस्ट',
+  'टेस्टिंग',
+  'डमी',
 ]);
 
 const SPOKEN_DIGIT_WORDS: Record<string, string> = {
@@ -566,31 +592,49 @@ export function cleanPersonName(raw: string): string {
     .trim();
   if (!text) return '';
 
-  // If an explicit name intro ("Mera naam ...", "My name is ...", "मेरा नाम ...") appears
-  // after an earlier sentence (e.g. "Mujhe appointment book karna hai. Mera naam Krishna Gupta hai."),
-  // slice from the explicit intro so the earlier intent words don't abort name capture!
-  const midIntroLatin = text.match(
-    /(?:mera\s+(?:poora\s+|pura\s+)?naam(?:\s+hai)?|patient\s+(?:ka\s+)?naam(?:\s+hai)?|my\s+(?:full\s+)?name(?:\s+is)?)\s+(.+)$/i
+  // If an explicit name correction ("mera naam Gupta nahi hai, mera naam Krishna Gupta hai")
+  // OR an earlier sentence precedes the final name intro, use the LAST explicit intro match!
+  const midIntroLatinAll = Array.from(
+    text.matchAll(
+      /(?:mera\s+(?:poora\s+|pura\s+)?naam(?:\s+hai)?|patient\s+(?:ka\s+)?naam(?:\s+hai)?|my\s+(?:full\s+)?name(?:\s+is)?)\s+(.+?)(?=(?:,|\.|;|।|\s+(?:mera|my)\s+(?:poora\s+|pura\s+|full\s+)?(?:naam|name)|$))/gi
+    )
   );
-  if (midIntroLatin?.[1]) {
-    text = midIntroLatin[1].trim();
+  const lastLatinIntro = midIntroLatinAll[midIntroLatinAll.length - 1];
+  const trailingLatinIntro = text.match(
+    /.*(?:mera\s+(?:poora\s+|pura\s+)?naam(?:\s+hai)?|patient\s+(?:ka\s+)?naam(?:\s+hai)?|my\s+(?:full\s+)?name(?:\s+is)?)\s+(.+)$/i
+  );
+  const trailingDevanagariIntro = text.match(
+    /.*(?:मेरा\s+(?:पूरा\s+)?नाम(?:\s+है)?|मरीज\s+का\s+नाम(?:\s+है)?)\s+(.+)$/u
+  );
+
+  if (trailingDevanagariIntro?.[1]) {
+    text = trailingDevanagariIntro[1].trim();
+  } else if (trailingLatinIntro?.[1]) {
+    text = trailingLatinIntro[1].trim();
+  } else if (lastLatinIntro?.[1]) {
+    text = lastLatinIntro[1].trim();
   } else {
-    const midIntroDevanagari = text.match(
-      /(?:मेरा\s+(?:पूरा\s+)?नाम(?:\s+है)?|मरीज\s+का\s+नाम(?:\s+है)?)\s+(.+)$/u
+    // Remove explicit Latin or Devanagari intro prefixes cleanly
+    text = text.replace(
+      /^(?:(?:ji|haan|han|yes|hello|namaste|actually)\s+)*(?:mera\s+(?:poora\s+|pura\s+)?naam(?:\s+hai)?|patient\s+(?:ka\s+)?naam(?:\s+hai)?|my\s+(?:full\s+)?name(?:\s+is)?|i\s+am|i'm|this\s+is|myself|naam(?:\s+hai)?)\s+/i,
+      ''
     );
-    if (midIntroDevanagari?.[1]) {
-      text = midIntroDevanagari[1].trim();
-    } else {
-      // Remove explicit Latin or Devanagari intro prefixes cleanly
-      text = text.replace(
-        /^(?:(?:ji|haan|han|yes|hello|namaste|actually)\s+)*(?:mera\s+(?:poora\s+|pura\s+)?naam(?:\s+hai)?|patient\s+(?:ka\s+)?naam(?:\s+hai)?|my\s+(?:full\s+)?name(?:\s+is)?|i\s+am|i'm|this\s+is|myself|naam(?:\s+hai)?)\s+/i,
-        ''
-      );
-      text = text.replace(
-        /^(?:(?:जी|हाँ|हां|नमस्ते)\s+)*(?:मेरा\s+(?:पूरा\s+)?नाम(?:\s+है)?|मरीज\s+का\s+नाम(?:\s+है)?|नाम(?:\s+है)?)\s+/u,
-        ''
-      );
-    }
+    text = text.replace(
+      /^(?:(?:जी|हाँ|हां|नमस्ते)\s+)*(?:मेरा\s+(?:पूरा\s+)?नाम(?:\s+है)?|मरीज\s+का\s+नाम(?:\s+है)?|नाम(?:\s+है)?)\s+/u,
+      ''
+    );
+  }
+
+  // Handle "<old> nahi hai, <new> hai" without a repeated "mera naam" prefix
+  const negationCorrectionSplit = text.match(
+    /^.+?\s+(?:nahi|nahin|galat|not|नहीं|नही|गलत)(?:\s+(?:hai|hain|था|थी|है))?\s*[,।-]?\s*(?:actually|balki|बल्कि)?\s*(.+)$/iu
+  );
+  if (negationCorrectionSplit?.[1]?.trim()) {
+    text = negationCorrectionSplit[1].trim();
+    text = text.replace(
+      /^(?:mera\s+(?:poora\s+|pura\s+)?naam(?:\s+hai)?|my\s+(?:full\s+)?name(?:\s+is)?|मेरा\s+(?:पूरा\s+)?नाम(?:\s+है)?)\s+/iu,
+      ''
+    );
   }
 
   const stripTokenPunct = (t: string): string =>
@@ -656,7 +700,7 @@ export function cleanPersonName(raw: string): string {
     kept.shift();
   }
 
-  if (kept.length < 2 || kept.length > 4) {
+  if (kept.length < 1 || kept.length > 4) {
     return '';
   }
   const cleaned = kept.join(' ').replace(/\.+$/g, '').trim();
@@ -750,12 +794,18 @@ export function isNameUncertainOrGarbled(
   const tokens = candidate.split(/\s+/).filter(Boolean);
   if (tokens.length >= 4) return true;
 
+  const seenNormalized = new Set<string>();
   for (const tok of tokens) {
     const low = tok.toLowerCase().replace(/^[.'-]+|[.'-]+$/g, '');
     if (!low) continue;
-    if (GARBLED_NAME_POSTPOSITIONS_AND_NON_NAMES.has(low)) {
+    if (GARBLED_NAME_POSTPOSITIONS_AND_NON_NAMES.has(low) || NON_NAME_WORDS.has(low)) {
       return true;
     }
+    // Repeated identical tokens (e.g. "Bla Bla", "Test Test", "Rohan Rohan")
+    if (seenNormalized.has(low)) {
+      return true;
+    }
+    seenNormalized.add(low);
     // Suspicious repeated identical characters (e.g. "aaaa")
     if (/(.)\1{3,}/u.test(low)) {
       return true;
@@ -955,15 +1005,27 @@ export function extractSpokenPhoneDigits(raw: string): string {
 }
 
 /**
- * Extracts explicit active doctor mentions from a transcript line.
+ * Extracts explicit active doctor mentions from a transcript line (Latin or Devanagari).
+ * Supports full name, "Dr. <part>", surname, AND unique bare first names ("Rohan", "रोहन").
  * Returns ALL active doctors mentioned in the utterance.
  */
 export function findMentionedActiveDoctors(
   text: string,
-  activeDoctors: DoctorRecord[]
+  activeDoctors: DoctorRecord[],
+  options?: { allowBareFirstName?: boolean }
 ): DoctorRecord[] {
-  const low = String(text || '').toLowerCase();
-  if (!low || activeDoctors.length === 0) return [];
+  const raw = String(text || '').trim();
+  if (!raw || activeDoctors.length === 0) return [];
+  const allowBareFirstName = options?.allowBareFirstName ?? true;
+
+  const low = raw.toLowerCase();
+  const transliterated = transliterateDevanagariToLatin(raw);
+  const utteranceTokens = Array.from(
+    new Set([
+      ...low.split(/[^\p{L}a-z0-9]+/iu).filter((w) => w.length >= 3),
+      ...transliterated.split(/[^a-z0-9]+/i).filter((w) => w.length >= 3),
+    ])
+  );
 
   const matched: DoctorRecord[] = [];
   for (const doc of activeDoctors) {
@@ -973,18 +1035,26 @@ export function findMentionedActiveDoctors(
       .replace(/^dr\.?\s*/i, '')
       .trim();
     const parts = fullClean.split(/\s+/).filter((p) => p.length >= 3);
-    const fullHit = low.includes(fullClean);
-    // Match "Dr. <first>" or "Dr. <last>" or surname if unique/distinctive
+    const fullHit = low.includes(fullClean) || transliterated.includes(fullClean);
+    // Match "Dr./Doctor/डॉ./डॉक्टर <part>" in Latin or Devanagari transliteration
     const drPartHit = parts.some((p) =>
+      new RegExp(`\\b(?:dr\\.?|doctor|doktar|daktar)\\s+${p}\\b`, 'i').test(transliterated) ||
       new RegExp(`\\b(?:dr\\.?|doctor)\\s+${p}\\b`, 'i').test(low)
     );
     const surname = parts[parts.length - 1];
     const surnameHit =
       surname &&
-      surname.length >= 4 &&
-      new RegExp(`\\b${surname}\\b`, 'i').test(low);
+      surname.length >= 3 &&
+      utteranceTokens.some((tok) => doctorNamePartsMatchToken(surname, tok));
+    const barePartHit =
+      allowBareFirstName &&
+      parts.some(
+        (p) =>
+          p.length >= 4 &&
+          utteranceTokens.some((tok) => doctorNamePartsMatchToken(p, tok))
+      );
 
-    if (fullHit || drPartHit || surnameHit) {
+    if (fullHit || drPartHit || surnameHit || barePartHit) {
       matched.push(doc);
     }
   }
@@ -1266,6 +1336,63 @@ export function buildSpokenConfirmationSummary(
   return `Ek baar jaankari confirm kar lijiye: ${parts.join(', ')}. Kya ye jaankari sahi hai?`;
 }
 
+const HINDI_NUMBER_WORDS: readonly string[] = [
+  'शून्य', 'एक', 'दो', 'तीन', 'चार', 'पांच', 'छह', 'सात', 'आठ', 'नौ',
+  'दस', 'ग्यारह', 'बारह', 'तेरह', 'चौदह', 'पंद्रह', 'सोलह', 'सत्रह', 'अठारह', 'उन्नीस',
+  'बीस', 'इक्कीस', 'बाईस', 'तेईस', 'चौबीस', 'पच्चीस', 'छब्बीस', 'सत्ताईस', 'अट्ठाईस', 'उनतीस',
+  'तीस', 'इकतीस', 'बत्तीस', 'तैंतीस', 'चौंतीस', 'पैंतीस', 'छत्तीस', 'सैंतीस', 'अड़तीस', 'उनतालीस',
+  'चालीस', 'इकतालीस', 'बयालीस', 'तैंतालीस', 'चवालीस', 'पैंतालीस', 'छियालीस', 'सैंतालीस', 'अड़तालीस', 'उनचास',
+  'पचास', 'इक्यावन', 'बावन', 'तिरेपन', 'चौवन', 'पचपन', 'छप्पन', 'सत्तावन', 'अट्ठावन', 'उनसठ',
+  'साठ', 'इकसठ', 'बासठ', 'तिरेसठ', 'चौंसठ', 'पैंसठ', 'छियासठ', 'सड़सठ', 'अड़सठ', 'उनहत्तर',
+  'सत्तर', 'इकहत्तर', 'बहत्तर', 'तिहत्तर', 'चौहत्तर', 'पचहत्तर', 'छिहत्तर', 'सतहत्तर', 'अठहत्तर', 'उनासी',
+  'अस्सी', 'इक्यासी', 'बयासी', 'तिरासी', 'चौरासी', 'पचासी', 'छियासी', 'सत्तासी', 'अट्ठासी', 'नवासी',
+  'नब्बे', 'इक्यानवे', 'बानवे', 'तिरानवे', 'चौरानवे', 'पचानवे', 'छियानवे', 'सत्तानवे', 'अट्ठानवे', 'निन्यानवे',
+  'सौ',
+];
+
+const ENGLISH_NUMBER_WORDS_1_TO_19: readonly string[] = [
+  'zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine',
+  'ten', 'eleven', 'twelve', 'thirteen', 'fourteen', 'fifteen', 'sixteen', 'seventeen', 'eighteen', 'nineteen',
+];
+
+export function formatNumberInWords(
+  num: number,
+  language: 'hindi' | 'english' = 'hindi'
+): string {
+  const n = Math.floor(num);
+  if (!Number.isFinite(n) || n < 0) return String(num);
+  if (language === 'english') {
+    if (n < ENGLISH_NUMBER_WORDS_1_TO_19.length) {
+      return ENGLISH_NUMBER_WORDS_1_TO_19[n];
+    }
+    return String(n);
+  }
+  if (n < HINDI_NUMBER_WORDS.length) {
+    return HINDI_NUMBER_WORDS[n];
+  }
+  return String(n);
+}
+
+/**
+ * Formats the daily serial from an appointment ID (`YYYYMMDD-DOC-SEQ`, e.g. `20261217-01-006`)
+ * into a simple spoken sentence like `"आपका अपॉइंटमेंट नंबर छह है"` (or English equivalent).
+ */
+export function formatSpokenAppointmentNumber(
+  bookingId: string,
+  language: 'hindi' | 'english' = 'hindi'
+): string {
+  const m = String(bookingId || '')
+    .trim()
+    .match(/^\d{8}-\d{2}-(\d{3,})$/);
+  if (!m) return '';
+  const seq = Number.parseInt(m[1], 10);
+  if (!Number.isFinite(seq) || seq <= 0) return '';
+  const spoken = formatNumberInWords(seq, language);
+  return language === 'english'
+    ? `Your appointment number is ${spoken}.`
+    : `आपका अपॉइंटमेंट नंबर ${spoken} है।`;
+}
+
 export function resolveTimeFromSpeech(text: string): string | null {
   const parsed = parseHindiTime(text);
   if (parsed.status === 'resolved' && parsed.canonicalTime) {
@@ -1513,6 +1640,7 @@ export class CallCollectedState {
     if (this.pendingNameConfirmation) return 'name';
     if (!this.lockedFields.has('name') && !this.details.name) return 'name';
     if (!this.lockedFields.has('age') && !this.details.age) return 'age';
+    if (this.pendingPhoneReadbackConfirm) return 'phone';
     if (!this.lockedFields.has('phone') && !this.details.phone) return 'phone';
     if (!this.lockedFields.has('service') && !this.details.service) return 'service';
     if (!this.lockedFields.has('doctor_name') && !this.details.doctor_name) return 'doctor';
@@ -1552,7 +1680,7 @@ export class CallCollectedState {
       const cleaned = cleanPersonName(cleanedPatch.name);
       if (cleaned) {
         cleanedPatch.name = cleaned;
-      } else if (this.lockedFields.has('name')) {
+      } else {
         delete cleanedPatch.name;
       }
     }
@@ -1642,6 +1770,8 @@ export class CallCollectedState {
     changed: boolean;
     newlyCaptured: LockableField[];
     volunteeredChange: PendingFieldChange | null;
+    latestCorrection: PendingFieldChange | null;
+    lastPhoneDigitCount: number;
   } {
     const text = String(callerText || '').trim();
     if (!text) {
@@ -1649,6 +1779,8 @@ export class CallCollectedState {
         changed: false,
         newlyCaptured: [],
         volunteeredChange: this.getPendingFieldChange(),
+        latestCorrection: null,
+        lastPhoneDigitCount: 0,
       };
     }
 
@@ -1663,6 +1795,7 @@ export class CallCollectedState {
     const wasConfirmedBefore = Boolean(this.details.confirmed);
     const newlyCaptured: LockableField[] = [];
     const volunteeredChanges: PendingFieldChange[] = [];
+    let lastPhoneDigitCount = 0;
     const isCorrection = CORRECTION_CUE.test(text);
     const scheduleChangeCue =
       /\b(?:kar\s+dijiye|kar\s+do|rakh\s+dijiye|shift|change|instead|make\s+it|move\s+to|reschedule)\b|(?:कर\s+दीजिए|कर\s+दो|रख\s+दीजिए|बदल)/iu.test(
@@ -1782,7 +1915,15 @@ export class CallCollectedState {
     } else if (
       !isQuestionOrMetaSentence &&
       (!this.lockedFields.has('name') ||
-        ((isCorrection || scheduleChangeCue) && /naam|name|नाम/iu.test(text)))
+        (isCorrection &&
+          (/naam|name|नाम/iu.test(text) ||
+            (this.details.name.trim().length > 0 &&
+              this.details.name
+                .trim()
+                .toLowerCase()
+                .split(/\s+/)
+                .some((tok) => tok.length >= 2 && text.toLowerCase().includes(tok))))) ||
+        (scheduleChangeCue && /naam|name|नाम/iu.test(text)))
     ) {
       const hasNameIntro =
         /\b(?:mera\s+(?:poora\s+|pura\s+)?naam|my\s+(?:full\s+)?name|i\s+am|i'm|this\s+is|naam\s+hai)\b|(?:मेरा\s+(?:पूरा\s+)?नाम|नाम\s+है)/iu.test(
@@ -1795,7 +1936,15 @@ export class CallCollectedState {
       if (
         hasNameIntro ||
         (currentField === 'name' && !isIntentSentence) ||
-        ((isCorrection || scheduleChangeCue) && /naam|name|नाम/iu.test(text))
+        (isCorrection &&
+          (/naam|name|नाम/iu.test(text) ||
+            (this.details.name.trim().length > 0 &&
+              this.details.name
+                .trim()
+                .toLowerCase()
+                .split(/\s+/)
+                .some((tok) => tok.length >= 2 && text.toLowerCase().includes(tok))))) ||
+        (scheduleChangeCue && /naam|name|नाम/iu.test(text))
       ) {
         const cleaned = cleanPersonName(text);
         if (cleaned) {
@@ -1852,6 +2001,10 @@ export class CallCollectedState {
     //    NEVER silently slice >10 digits from the left — require exact 10 digits!
     //    After 2 failed attempts, voiceSession slows down and asks digit-by-digit (first 5, then last 5)
     //    while keeping already-captured fields (name/age/service) strictly locked.
+    const previousPhoneBeforeEdit = this.details.phone;
+    const wasPhoneLockedBeforeEdit = this.lockedFields.has('phone');
+    const hadPendingPhoneReadbackBefore = Boolean(this.pendingPhoneReadbackConfirm);
+
     if (this.pendingPhoneReadbackConfirm && shouldLock) {
       const correctionDigits = extractSpokenPhoneDigits(text);
       if (isConfirmationOrAck && !isExplicitDecline && correctionDigits.length < 2) {
@@ -1869,7 +2022,9 @@ export class CallCollectedState {
     if (
       !this.lockedFields.has('phone') ||
       ((isCorrection || scheduleChangeCue) &&
-        /phone|number|mobile|फोन|नंबर|मोबाइल/iu.test(text))
+        /phone|number|mobile|फोन|नंबर|मोबाइल/iu.test(text)) ||
+      ((isCorrection || isExplicitDecline) &&
+        isValidPhone(extractSpokenPhoneDigits(text)))
     ) {
       const chunkDigits = extractSpokenPhoneDigits(text);
       const usedSpokenDigitWords =
@@ -1877,10 +2032,14 @@ export class CallCollectedState {
           text
         );
       if (isValidPhone(chunkDigits)) {
-        const prev = this.details.phone;
         const formatted = formatPhoneDisplay(chunkDigits);
+        const replacedExistingPhone = Boolean(
+          previousPhoneBeforeEdit && previousPhoneBeforeEdit !== formatted
+        );
         const changedAfterLock = Boolean(
-          prev && prev !== formatted && this.lockedFields.has('phone')
+          replacedExistingPhone &&
+            wasPhoneLockedBeforeEdit &&
+            (wasConfirmedBefore || currentField !== 'phone')
         );
         const hadPriorPhoneFails = this.phoneFailedAttempts > 0;
         this.details.phone = formatted;
@@ -1888,14 +2047,20 @@ export class CallCollectedState {
         this.pendingPhoneFragment = '';
         this.lastCallerInvalidPhoneDigits = '';
         this.phoneFailedAttempts = 0;
-        if (shouldLock && (usedSpokenDigitWords || hadPriorPhoneFails)) {
+        if (
+          shouldLock &&
+          (usedSpokenDigitWords ||
+            hadPriorPhoneFails ||
+            hadPendingPhoneReadbackBefore ||
+            replacedExistingPhone)
+        ) {
           this.pendingPhoneReadbackConfirm = formatted;
         }
         newlyCaptured.push('phone');
         if (changedAfterLock && shouldLock) {
           volunteeredChanges.push({
             field: 'phone',
-            previousValue: prev,
+            previousValue: previousPhoneBeforeEdit,
             newValue: formatted,
           });
         }
@@ -1905,10 +2070,11 @@ export class CallCollectedState {
         chunkDigits.length >= 2 &&
         chunkDigits.length !== 10
       ) {
+        lastPhoneDigitCount = chunkDigits.length;
         if (chunkDigits.length >= 6 && chunkDigits.length <= 12) {
           this.lastCallerInvalidPhoneDigits = chunkDigits;
         }
-        if (chunkDigits.length < 10) {
+        if (this.pendingPhoneFragment.length === 5 && chunkDigits.length === 5) {
           const combined = normalizePhoneDigits(
             `${this.pendingPhoneFragment}${chunkDigits}`
           );
@@ -1921,16 +2087,14 @@ export class CallCollectedState {
             this.phoneFailedAttempts = 0;
             this.pendingPhoneReadbackConfirm = formatted;
             newlyCaptured.push('phone');
-          } else if (combined.length < 10) {
-            this.pendingPhoneFragment = combined;
           } else {
-            // Exceeded 10 digits across chunks (e.g. caller gave 9 digits earlier and is now
-            // starting fresh with the first half of their 10-digit number): start a fresh fragment
-            // with `chunkDigits` instead of dropping it!
-            this.pendingPhoneFragment = chunkDigits;
+            this.pendingPhoneFragment = '';
             this.phoneFailedAttempts += 1;
           }
+        } else if (chunkDigits.length === 5 && !this.pendingPhoneFragment) {
+          this.pendingPhoneFragment = chunkDigits;
         } else {
+          // Reject any non-10-digit capture (e.g. 8 digits) cleanly rather than advancing or buffering junk
           this.pendingPhoneFragment = '';
           this.phoneFailedAttempts += 1;
         }
@@ -1941,12 +2105,24 @@ export class CallCollectedState {
         !isQuestionOrMetaSentence &&
         !isConfirmationOrAck
       ) {
+        this.pendingPhoneFragment = '';
         this.phoneFailedAttempts += 1;
       }
     }
 
     // 5. Doctor explicitly chosen/confirmed (or declined) by caller
-    const mentionedDoctors = findMentionedActiveDoctors(text, activeDoctors);
+    const hasDoctorContextCue =
+      /\b(?:dr\.?|doctor|doktar|milna|dikha|dikhao|appointment|book|schedule|timings|available)\b|(?:डॉ\.?|डॉक्टर|मिलना|दिखा|अपॉइंटमेंट|बुक)/iu.test(
+        text
+      );
+    const isCallerNameIntroOnly =
+      (currentField === 'name' && !hasDoctorContextCue) ||
+      /\b(?:mera\s+(?:poora\s+|pura\s+)?naam|my\s+(?:full\s+)?name)\b|(?:मेरा\s+(?:पूरा\s+)?नाम)/iu.test(
+        text
+      );
+    const mentionedDoctors = findMentionedActiveDoctors(text, activeDoctors, {
+      allowBareFirstName: !isCallerNameIntroOnly,
+    });
     if (mentionedDoctors.length === 1) {
       const nextDoc = mentionedDoctors[0].doctor_name;
       this.suggestedDoctorName = '';
@@ -1998,15 +2174,22 @@ export class CallCollectedState {
       newlyCaptured.push('doctor_name');
     }
 
-    // 6. Service / Problem (keep BOTH problems when caller mentions two; NEVER mistake confirmations or line checks for a health concern!)
+    // 6. Service / Problem (keep BOTH problems when caller mentions two; NEVER mistake confirmations, line checks, or off-task narration for a health concern!)
     const hasSymptomCue = SYMPTOM_OR_SERVICE_CUE.test(text);
+    const hasOffTaskMetaOrTestCue =
+      /\b(?:assistant|ai|bot|robot|system|software|agent|model|mic|microphone|speaker|audio|voice|sound|volume|network|internet|connection|server|screen|laptop|phone\s+check|test|testing|demo|sample|trial|bla|blah|script|prompt|repeat|wrong|galti|sahi\s+se|samjho|samajh|suno|sun\s+rahe|bol\s+rahi|bol\s+raha|pooch\s+rahi|number\s+note|naam\s+note|confirm\s+karo|save\s+karo|record|recording)\b|(?:असिस्टेंट|एआई|बॉट|सिस्टम|माइक|आवाज़|आवाज|नेटवर्क|टेस्ट|टेस्टिंग|डेमो|ब्ला|गलत|गलती|सही\s+से|समझो|समझना|समझनी|सुनो|सुन\s+रही|बोल\s+रही|बोल\s+रहा|पूछ\s+रही|नंबर\s+नोट|नाम\s+नोट|कन्फर्म\s+करो|रिकॉर्ड|रिकॉर्डिंग|तुम्हें\s+अभी|तुम\s+मेरी|मेरी\s+बात)/iu.test(
+        text
+      );
+    const wordCountForService = text.split(/\s+/).filter(Boolean).length;
     const isLikelyServiceAnswer =
       !isConfirmationOrAck &&
       !isQuestionOrMetaSentence &&
+      !hasOffTaskMetaOrTestCue &&
       (hasSymptomCue ||
         (!isLineCheckOrMetaQuestion &&
           currentField === 'service' &&
-          text.split(/\s+/).length >= 2 &&
+          wordCountForService >= 2 &&
+          wordCountForService <= 8 &&
           !isValidPhone(extractSpokenPhoneDigits(text))));
 
     if (
@@ -2232,6 +2415,11 @@ export class CallCollectedState {
       changed: JSON.stringify(this.details) !== before,
       newlyCaptured,
       volunteeredChange: this.getPendingFieldChange(),
+      latestCorrection:
+        volunteeredChanges.length > 0
+          ? { ...volunteeredChanges[volunteeredChanges.length - 1] }
+          : null,
+      lastPhoneDigitCount,
     };
   }
 

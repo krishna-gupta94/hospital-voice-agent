@@ -565,7 +565,10 @@ export function AppointmentsScreen({
                         )}
                       </div>
                       <div className="text-xs text-slate-500 dark:text-slate-400 truncate">
-                        {appt.doctor_name || 'Any Available'} ·{' '}
+                        <span className="font-mono text-[11px] text-slate-600 dark:text-slate-300 mr-1.5">
+                          {appt.id}
+                        </span>
+                        · {appt.doctor_name || 'Any Available'} ·{' '}
                         {appt.service_or_problem}
                       </div>
                     </div>

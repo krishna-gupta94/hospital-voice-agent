@@ -97,6 +97,7 @@ export default function App() {
   const [followups, setFollowups] = useState<FollowupCallTask[]>([]);
   const [callLogs, setCallLogs] = useState<CallLogRecord[]>([]);
   const [activeCalls, setActiveCalls] = useState<ActiveCallSnapshot[]>([]);
+  const [portalConnected, setPortalConnected] = useState(false);
   const [lastDoctorSyncAt, setLastDoctorSyncAt] = useState<string | null>(null);
   const [loadingDashboard, setLoadingDashboard] = useState(false);
 
@@ -261,115 +262,153 @@ export default function App() {
     }
   }, [token, handleSignOut, showToast]);
 
-  // Connect real-time Admin Portal WebSocket (/ws/portal)
+  // Connect real-time Admin Portal WebSocket (/ws/portal) with automatic reconnect after server restarts
   useEffect(() => {
     if (!token || !health.mongoConnected) return;
 
-    void fetchDashboard();
-
+    let cancelled = false;
+    let reconnectTimer: number | null = null;
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(`${protocol}//${window.location.host}/ws/portal`);
-    wsRef.current = ws;
 
-    ws.onopen = () => {
-      ws.send(JSON.stringify({ type: 'auth', token }));
-    };
+    const connectPortal = () => {
+      if (cancelled) return;
+      const ws = new WebSocket(`${protocol}//${window.location.host}/ws/portal`);
+      wsRef.current = ws;
 
-    ws.onmessage = (event) => {
-      let msg: PortalWsEvent;
-      try {
-        msg = JSON.parse(String(event.data)) as PortalWsEvent;
-      } catch {
-        return;
-      }
+      ws.onopen = () => {
+        if (cancelled) return;
+        setPortalConnected(true);
+        ws.send(JSON.stringify({ type: 'auth', token }));
+      };
 
-      switch (msg.type) {
-        case 'portal_init':
-          setSettings(msg.settings);
-          setAppointments(msg.appointments);
-          setDoctors(msg.doctors);
-          setFollowups(msg.followups);
-          setCallLogs(msg.callLogs ?? []);
-          setActiveCalls(msg.activeCalls);
-          setLastDoctorSyncAt(msg.lastDoctorSyncAt);
-          break;
-        case 'booking_created': {
-          const created = msg.booking;
-          setAppointments((prev) => {
-            const exists = prev.some((b) => b.id === created.id);
-            return exists
-              ? prev.map((b) => (b.id === created.id ? created : b))
-              : [created, ...prev];
-          });
-          pushNotification(
-            'New Booking Saved',
-            `${created.patient_name} · ${created.appointment_date} at ${created.appointment_time}`,
-            'info'
-          );
-          break;
+      ws.onerror = () => {
+        setPortalConnected(false);
+        setActiveCalls([]);
+      };
+
+      ws.onclose = () => {
+        setPortalConnected(false);
+        setActiveCalls([]);
+        if (wsRef.current === ws) {
+          wsRef.current = null;
         }
-        case 'appointments_changed':
-          setAppointments(msg.appointments);
-          break;
-        case 'doctors_changed':
-          setDoctors(msg.doctors);
-          setLastDoctorSyncAt(msg.syncedAt);
-          break;
-        case 'followups_changed':
-          setFollowups(msg.followups);
-          break;
-        case 'call_logs_changed':
-          setCallLogs(msg.callLogs);
-          if (msg.callLogs[0]?.recording_objection) {
+        if (!cancelled && reconnectTimer === null) {
+          reconnectTimer = window.setTimeout(() => {
+            reconnectTimer = null;
+            connectPortal();
+          }, 2500);
+        }
+      };
+
+      ws.onmessage = (event) => {
+        let msg: PortalWsEvent;
+        try {
+          msg = JSON.parse(String(event.data)) as PortalWsEvent;
+        } catch {
+          return;
+        }
+
+        switch (msg.type) {
+          case 'portal_init':
+            setSettings(msg.settings);
+            setAppointments(msg.appointments);
+            setDoctors(msg.doctors);
+            setFollowups(msg.followups);
+            setCallLogs(msg.callLogs ?? []);
+            setActiveCalls(msg.activeCalls);
+            setLastDoctorSyncAt(msg.lastDoctorSyncAt);
+            break;
+          case 'booking_created': {
+            const created = msg.booking;
+            setAppointments((prev) => {
+              const exists = prev.some((b) => b.id === created.id);
+              return exists
+                ? prev.map((b) => (b.id === created.id ? created : b))
+                : [created, ...prev];
+            });
             pushNotification(
-              'Recording Objection Noted',
-              `Call ${msg.callLogs[0].session_id} noted a recording objection.`,
-              'warning'
+              'New Booking Saved',
+              `${created.patient_name} · ${created.appointment_date} at ${created.appointment_time}`,
+              'info'
             );
+            break;
           }
-          break;
-        case 'settings_changed':
-          setSettings(msg.settings);
-          break;
-        case 'call_started':
-          setActiveCalls((prev) => [
-            msg.call,
-            ...prev.filter((c) => c.sessionId !== msg.call.sessionId),
-          ]);
-          break;
-        case 'call_details_update':
-        case 'call_updated':
-          setActiveCalls((prev) => {
-            const exists = prev.some((c) => c.sessionId === msg.call.sessionId);
-            if (!exists) return [msg.call, ...prev];
-            return prev.map((c) =>
-              c.sessionId === msg.call.sessionId ? msg.call : c
+          case 'appointments_changed':
+            setAppointments(msg.appointments);
+            break;
+          case 'doctors_changed':
+            setDoctors(msg.doctors);
+            setLastDoctorSyncAt(msg.syncedAt);
+            break;
+          case 'followups_changed':
+            setFollowups(msg.followups);
+            break;
+          case 'call_logs_changed':
+            setCallLogs(msg.callLogs);
+            if (msg.callLogs[0]?.recording_objection) {
+              pushNotification(
+                'Recording Objection Noted',
+                `Call ${msg.callLogs[0].session_id} noted a recording objection.`,
+                'warning'
+              );
+            }
+            break;
+          case 'settings_changed':
+            setSettings(msg.settings);
+            break;
+          case 'call_started':
+            setActiveCalls((prev) => [
+              msg.call,
+              ...prev.filter((c) => c.sessionId !== msg.call.sessionId),
+            ]);
+            break;
+          case 'call_details_update':
+          case 'call_updated':
+            setActiveCalls((prev) => {
+              const exists = prev.some((c) => c.sessionId === msg.call.sessionId);
+              if (!exists) return [msg.call, ...prev];
+              return prev.map((c) =>
+                c.sessionId === msg.call.sessionId ? msg.call : c
+              );
+            });
+            break;
+          case 'call_ended':
+            setActiveCalls((prev) =>
+              prev.filter((c) => c.sessionId !== msg.sessionId)
             );
-          });
-          break;
-        case 'call_ended':
-          setActiveCalls((prev) =>
-            prev.filter((c) => c.sessionId !== msg.sessionId)
-          );
-          break;
-        case 'sync_error':
-          pushNotification('Sync Error', msg.message, 'error');
-          showToast(msg.message, 'error');
-          break;
-      }
+            break;
+          case 'sync_error':
+            pushNotification('Sync Error', msg.message, 'error');
+            showToast(msg.message, 'error');
+            break;
+        }
+      };
     };
+
+    void fetchDashboard();
+    connectPortal();
 
     return () => {
-      ws.onopen = null;
-      ws.onmessage = null;
-      ws.onclose = null;
-      if (
-        ws.readyState === WebSocket.OPEN ||
-        ws.readyState === WebSocket.CONNECTING
-      ) {
-        ws.close(1000, 'Portal unmounted');
+      cancelled = true;
+      setPortalConnected(false);
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = null;
       }
+      const ws = wsRef.current;
       wsRef.current = null;
+      if (ws) {
+        ws.onopen = null;
+        ws.onmessage = null;
+        ws.onerror = null;
+        ws.onclose = null;
+        if (
+          ws.readyState === WebSocket.OPEN ||
+          ws.readyState === WebSocket.CONNECTING
+        ) {
+          ws.close(1000, 'Portal unmounted');
+        }
+      }
     };
   }, [token, health.mongoConnected, fetchDashboard, pushNotification, showToast]);
 
@@ -466,6 +505,7 @@ export default function App() {
             mongoConnected={health.mongoConnected}
             geminiConfigured={health.geminiConfigured}
             localPhase={voice.phase}
+            localFinalizing={voice.isFinalizing}
             localError={voice.errorMessage}
             localMuted={voice.isMuted}
             localSeconds={voice.callSeconds}
@@ -503,8 +543,26 @@ export default function App() {
       ? 'Gemini Key Missing'
       : 'All Systems Operational';
 
+  const endedSet = new Set(voice.endedSessionIds);
+  const visibleActiveCalls = portalConnected
+    ? activeCalls.filter(
+        (c) =>
+          !endedSet.has(c.sessionId) &&
+          !(
+            !localCallActive &&
+            voice.sessionMeta?.sessionId &&
+            c.sessionId === voice.sessionMeta.sessionId
+          )
+      )
+    : [];
+
+  const validCallLogs = callLogs.filter(
+    (log) => typeof log?.session_id === 'string' && log.session_id.trim().length > 0
+  );
+
   const totalLiveCount =
-    activeCalls.length + (localCallActive && activeCalls.length === 0 ? 1 : 0);
+    visibleActiveCalls.length +
+    (localCallActive && visibleActiveCalls.length === 0 ? 1 : 0);
 
   return (
     <>
@@ -550,8 +608,8 @@ export default function App() {
         {activeSection === 'dashboard' && (
           <DashboardScreen
             appointments={appointments}
-            callLogs={callLogs}
-            activeCalls={activeCalls}
+            callLogs={validCallLogs}
+            activeCalls={visibleActiveCalls}
             localCallActive={localCallActive}
             localCallPhase={voice.phase}
             localCallDetails={voice.details}
@@ -577,7 +635,7 @@ export default function App() {
         {/* Screen 3: Live Calls Monitoring & Inbound Browser Test Call */}
         {activeSection === 'live_calls' && (
           <LiveCallsScreen
-            activeCalls={activeCalls}
+            activeCalls={visibleActiveCalls}
             settings={settings}
             activeDoctors={doctors.filter((d) => d.active)}
             modelName={health.model}
@@ -585,6 +643,7 @@ export default function App() {
             mongoConnected={health.mongoConnected}
             geminiConfigured={health.geminiConfigured}
             localPhase={voice.phase}
+            localFinalizing={voice.isFinalizing}
             localError={voice.errorMessage}
             localMuted={voice.isMuted}
             localSeconds={voice.callSeconds}
@@ -615,7 +674,7 @@ export default function App() {
         {/* Screen 5: Call Logs */}
         {activeSection === 'call_logs' && (
           <CallLogsScreen
-            callLogs={callLogs}
+            callLogs={validCallLogs}
             appointments={appointments}
             loading={loadingDashboard}
             onRefresh={fetchDashboard}

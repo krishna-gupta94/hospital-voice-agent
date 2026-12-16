@@ -293,8 +293,15 @@ export function DoctorsScreen({
                   >
                     <AvatarBadge name={doc.doctor_name} size="lg" />
                     <div className="min-w-0 flex-1">
-                      <div className="text-sm font-display font-semibold text-slate-950 dark:text-white truncate">
-                        {doc.doctor_name}
+                      <div className="flex items-center gap-2 min-w-0">
+                        {doc.code && (
+                          <span className="shrink-0 px-1.5 py-0.5 rounded-md bg-slate-900/8 dark:bg-white/10 border border-slate-900/12 dark:border-white/15 font-mono text-[11px] font-semibold text-slate-700 dark:text-slate-200 tabular-nums">
+                            #{doc.code}
+                          </span>
+                        )}
+                        <span className="text-sm font-display font-semibold text-slate-950 dark:text-white truncate">
+                          {doc.doctor_name}
+                        </span>
                       </div>
                       <div
                         title={doc.specializations_text || 'General Consultation'}
@@ -404,6 +411,7 @@ export function DoctorsScreen({
                     {selectedDoctor.doctor_name}
                   </div>
                   <div className="text-xs text-slate-500 dark:text-slate-400 font-mono">
+                    {selectedDoctor.code ? `#${selectedDoctor.code} · ` : ''}
                     {selectedDoctor.id}
                   </div>
                 </div>

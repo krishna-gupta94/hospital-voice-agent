@@ -49,6 +49,7 @@ export interface OutboundGuardContextSnapshot {
   isSlotConflictTurn?: boolean;
   lastCallerInvalidPhoneDigits?: string;
   pendingTimeClarification?: PendingTimeClarification | null;
+  pendingPhoneReadbackConfirm?: string;
   now?: Date;
 }
 
@@ -750,10 +751,20 @@ export class ConversationController {
    * Synchronizes the next missing intake field whenever collected details update.
    * Strictly forward-only: once a field is captured and locked, progress never moves backwards.
    */
-  syncDetails(details: CollectedDetails): void {
-    const nextField = getNextMissingField(details, this.greetingCompleted);
+  syncDetails(
+    details: CollectedDetails,
+    holdPhoneForReadback = Boolean(this.guardContext?.pendingPhoneReadbackConfirm?.trim())
+  ): void {
+    let nextField = getNextMissingField(details, this.greetingCompleted);
     if (nextField !== 'greeting') {
       this.greetingCompleted = true;
+    }
+    if (holdPhoneForReadback) {
+      const phoneIdx = INTAKE_FIELD_ORDER.indexOf('phone');
+      const nextIdxCandidate = INTAKE_FIELD_ORDER.indexOf(nextField);
+      if (nextIdxCandidate > phoneIdx) {
+        nextField = 'phone';
+      }
     }
     const currentIdx = INTAKE_FIELD_ORDER.indexOf(this.currentField);
     const nextIdx = INTAKE_FIELD_ORDER.indexOf(nextField);
@@ -1353,6 +1364,8 @@ export class ConversationController {
           lastCallerInvalidPhoneDigits: this.guardContext.lastCallerInvalidPhoneDigits,
           clarificationUsedForStep: this.clarificationUsedForStep,
           pendingTimeClarification: this.guardContext.pendingTimeClarification ?? null,
+          pendingPhoneReadbackConfirm:
+            this.guardContext.pendingPhoneReadbackConfirm ?? '',
           isStreaming: true,
           now: this.guardContext.now,
         });
@@ -1479,7 +1492,9 @@ export class ConversationController {
       this.lastAgentUtterance = trimmed;
       this.lastAgentField = this.currentField;
       if (
-        /\bsunai\s+nahi\s+diya\b|सुनाई\s+नहीं\s+दिया/iu.test(trimmed)
+        /\b(?:sunai\s+nahi\s+diya|could\s+not\s+hear)\b|सुनाई\s+नहीं\s+दिया|सुन\s+नहीं\s+पाई|नहीं\s+सुन\s+पाई/iu.test(
+          trimmed
+        )
       ) {
         this.clarificationUsedForStep.add(this.currentField);
       }

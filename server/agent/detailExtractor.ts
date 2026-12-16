@@ -78,8 +78,10 @@ export function isFullName(raw: string): boolean {
   const cleaned = String(raw || '')
     .trim()
     .replace(/\s+/g, ' ');
-  const parts = cleaned.split(' ').filter((p) => p.length >= 2);
-  return parts.length >= 2;
+  const parts = cleaned
+    .split(' ')
+    .filter((p) => p.replace(/[^a-zA-Z\p{L}\p{M}]/gu, '').length >= 2);
+  return parts.length >= 1;
 }
 
 export function parseAge(raw: string | number): number | null {

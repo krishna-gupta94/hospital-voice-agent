@@ -29,6 +29,7 @@ interface LiveCallsScreenProps {
   geminiConfigured: boolean;
   // Local browser inbound test call (strictly inbound, never outbound)
   localPhase: CallPhase;
+  localFinalizing?: boolean;
   localError: string | null;
   localMuted: boolean;
   localSeconds: number;
@@ -50,6 +51,7 @@ export function LiveCallsScreen({
   mongoConnected,
   geminiConfigured,
   localPhase,
+  localFinalizing = false,
   localError,
   localMuted,
   localSeconds,
@@ -79,12 +81,14 @@ export function LiveCallsScreen({
 
   // Prefer local call if actively running in this browser, otherwise show remote active call
   const isLive = localActive || Boolean(selectedRemote);
+  const connectionLost =
+    !isLive && localPhase === 'error' && Boolean(localError);
   const details: CollectedDetails | null = localActive
     ? localDetails
-    : selectedRemote?.details ?? null;
+    : selectedRemote?.details ?? (connectionLost ? localDetails : null);
   const transcript: TranscriptEntry[] = localActive
     ? localTranscript
-    : selectedRemote?.transcript ?? [];
+    : selectedRemote?.transcript ?? (connectionLost ? localTranscript : []);
 
   // Tick elapsed timer for remote call
   useEffect(() => {
@@ -136,6 +140,10 @@ export function LiveCallsScreen({
                     {formatDurationClock(elapsedSeconds)}
                   </span>
                 </div>
+              ) : connectionLost ? (
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/35 text-[11px] font-mono font-semibold text-amber-700 dark:text-amber-300">
+                  Connection Lost — Call Ended
+                </span>
               ) : (
                 <span className="text-xs text-slate-500 dark:text-slate-400">
                   Idle · {modelName} · Voice: {voiceName}
@@ -194,18 +202,20 @@ export function LiveCallsScreen({
             <button
               type="button"
               onClick={onStartInboundTestCall}
-              disabled={!mongoConnected || !geminiConfigured}
+              disabled={!mongoConnected || !geminiConfigured || localFinalizing}
               title={
                 !mongoConnected
                   ? 'MongoDB must be connected'
                   : !geminiConfigured
                     ? 'GEMINI_API_KEY not configured'
-                    : 'Start a live inbound test call in your browser'
+                    : localFinalizing
+                      ? 'Finalizing previous call...'
+                      : 'Start a live inbound test call in your browser'
               }
-              className="btn-primary-glass inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-semibold whitespace-nowrap"
+              className="btn-primary-glass inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-semibold whitespace-nowrap disabled:opacity-50"
             >
               <PhoneCall className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>Start Inbound Test Call</span>
+              <span>{localFinalizing ? 'Ending...' : 'Start Inbound Test Call'}</span>
             </button>
           )}
         </div>

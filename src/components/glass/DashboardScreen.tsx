@@ -388,7 +388,10 @@ export function DashboardScreen({
                         )}
                       </td>
                       <td className="py-3 px-3 font-medium text-slate-950 dark:text-white whitespace-nowrap">
-                        {appt.patient_name}
+                        <div>{appt.patient_name}</div>
+                        <div className="text-[10px] font-mono text-slate-500 dark:text-slate-400">
+                          {appt.id}
+                        </div>
                       </td>
                       <td className="py-3 px-3 text-slate-600 dark:text-slate-300 whitespace-nowrap">
                         {appt.doctor_name || 'Any Available'}

@@ -166,7 +166,7 @@ export function SavedBookingsScreen({
                 <th className="py-3.5 px-3 whitespace-nowrap">Doctor</th>
                 <th className="py-3.5 px-3 whitespace-nowrap">Date &amp; Time</th>
                 <th className="py-3.5 px-3 whitespace-nowrap">Status</th>
-                <th className="py-3.5 px-3 whitespace-nowrap">Ref / Source</th>
+                <th className="py-3.5 px-3 whitespace-nowrap">Appointment ID</th>
                 <th className="py-3.5 px-3 whitespace-nowrap">Saved At</th>
                 <th className="py-3.5 pl-3 pr-5 text-right whitespace-nowrap">
                   Transcript

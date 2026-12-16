@@ -34,6 +34,7 @@ export interface HospitalSettings {
 
 export interface DoctorRecord {
   id: string;
+  code?: string;
   doctor_name: string;
   specializations_text: string;
   specialization_tags: string[];
@@ -145,12 +146,15 @@ export type CallPhase =
   | 'error';
 
 export type CallEndReason =
+  | 'in_progress'
   | 'inactivity_timeout'
   | 'max_duration'
   | 'closing_clear_goodbye'
   | 'closing_silence_timeout'
   | 'caller_ended'
   | 'transport_closed'
+  | 'connection_lost'
+  | 'server_restart'
   | 'gemini_closed'
   | 'error';
 
@@ -205,6 +209,7 @@ export type ServerWsEvent =
     }
   | { type: 'audio'; data: string; mimeType: string }
   | { type: 'transcript'; entry: TranscriptEntry }
+  | { type: 'transcript_remove'; id: string }
   | { type: 'details'; details: CollectedDetails }
   | { type: 'interrupted' }
   | { type: 'agent_turn_complete' }

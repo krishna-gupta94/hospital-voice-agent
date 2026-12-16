@@ -65,6 +65,21 @@ const END_REASON_META: Record<
     badgeClass:
       'bg-slate-500/15 text-slate-700 dark:text-slate-300 border-slate-500/30',
   },
+  in_progress: {
+    label: 'In Progress',
+    badgeClass:
+      'bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 border-cyan-500/30',
+  },
+  connection_lost: {
+    label: 'Connection Lost',
+    badgeClass:
+      'bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-500/30',
+  },
+  server_restart: {
+    label: 'Server Restart',
+    badgeClass:
+      'bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-500/30',
+  },
   error: {
     label: 'Error',
     badgeClass:
@@ -93,6 +108,7 @@ export function CallLogsScreen({
     const todayIso = getTodayIso();
     const monthPrefix = todayIso.slice(0, 7);
     return callLogs.filter((log) => {
+      if (!log?.session_id || !log.session_id.trim()) return false;
       if (outcomeFilter === 'booked' && !log.matched_booking_id) return false;
       if (outcomeFilter === 'no_booking' && log.matched_booking_id) return false;
       if (periodFilter === 'today') {
@@ -549,7 +565,9 @@ export function CallLogsScreen({
                 View Full Transcript
                 {selectedLog.matched_booking_id
                   ? ` (${selectedLog.matched_booking_id})`
-                  : ` (${selectedLog.session_id})`}
+                  : selectedLog.session_id
+                    ? ` (${selectedLog.session_id})`
+                    : ''}
               </button>
             </>
           )}

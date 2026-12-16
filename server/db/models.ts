@@ -46,6 +46,7 @@ const HospitalSettingsSchema = new Schema<HospitalSettingsDoc>(
 const DoctorSchema = new Schema<DoctorRecord>(
   {
     id: { type: String, required: true, unique: true, index: true },
+    code: { type: String, index: true, sparse: true },
     doctor_name: { type: String, required: true },
     specializations_text: { type: String, default: '' },
     specialization_tags: { type: [String], default: [] },
@@ -163,12 +164,15 @@ const CallLogSchema = new Schema<CallLogRecord>(
     end_reason: {
       type: String,
       enum: [
+        'in_progress',
         'inactivity_timeout',
         'max_duration',
         'closing_clear_goodbye',
         'closing_silence_timeout',
         'caller_ended',
         'transport_closed',
+        'connection_lost',
+        'server_restart',
         'gemini_closed',
         'error',
       ],
@@ -217,6 +221,23 @@ export const PortalAuthModel: Model<PortalAuthDoc> =
   (mongoose.models.PortalAuth as Model<PortalAuthDoc>) ||
   mongoose.model<PortalAuthDoc>('PortalAuth', PortalAuthSchema);
 
+export interface CounterDoc {
+  key: string;
+  seq: number;
+}
+
+const CounterSchema = new Schema<CounterDoc>(
+  {
+    key: { type: String, required: true, unique: true, index: true },
+    seq: { type: Number, required: true, default: 0 },
+  },
+  { collection: 'counters', versionKey: false }
+);
+
 export const CallLogModel: Model<CallLogRecord> =
   (mongoose.models.CallLog as Model<CallLogRecord>) ||
   mongoose.model<CallLogRecord>('CallLog', CallLogSchema);
+
+export const CounterModel: Model<CounterDoc> =
+  (mongoose.models.Counter as Model<CounterDoc>) ||
+  mongoose.model<CounterDoc>('Counter', CounterSchema);

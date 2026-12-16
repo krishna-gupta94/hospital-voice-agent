@@ -1173,7 +1173,7 @@ describe('Dec 12, 2026 Real Call Fixes — 6 Acceptance Tests', () => {
         'Happy-path booking must have ZERO guard interruptions'
       );
       assert.equal(SHORT_STEP_QUESTION.age, 'Aapki umar kitni hai?');
-      assert.ok(CLARIFICATION_LINE.includes('Sorry, sunai nahi diya'));
+      assert.equal(CLARIFICATION_LINE.includes('Sorry, sunai nahi diya'), false);
     } finally {
       await session.stop('test 6 done', 'caller_ended');
     }

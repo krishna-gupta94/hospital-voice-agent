@@ -44,11 +44,12 @@ export function TranscriptModal({
   const captured = log?.captured_details ?? null;
 
   const patientName =
-    activeBooking?.patient_name ||
-    log?.patient_name ||
-    captured?.name ||
+    activeBooking?.patient_name?.trim() ||
+    log?.patient_name?.trim() ||
+    captured?.name?.trim() ||
     'Inbound Caller';
-  const referenceId = activeBooking?.id || log?.session_id || '';
+  const referenceId =
+    activeBooking?.id?.trim() || log?.session_id?.trim() || '';
   const age =
     activeBooking?.age !== null && activeBooking?.age !== undefined
       ? String(activeBooking.age)
@@ -85,7 +86,13 @@ export function TranscriptModal({
                 {patientName} — Call Transcript
               </h2>
               {activeBooking ? (
-                <StatusBadge status={activeBooking.status} />
+                activeBooking.status === 'booked' ? (
+                  <span className="inline-flex items-center px-2.5 py-0.5 rounded-md text-xs font-medium border whitespace-nowrap bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30">
+                    Appointment Booked
+                  </span>
+                ) : (
+                  <StatusBadge status={activeBooking.status} />
+                )
               ) : (
                 <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-medium border bg-slate-500/15 text-slate-700 dark:text-slate-300 border-slate-500/30">
                   No Booking

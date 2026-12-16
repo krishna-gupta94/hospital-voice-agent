@@ -31,6 +31,9 @@ const END_REASON_LABELS: Record<CallLogRecord['end_reason'], string> = {
   caller_ended: 'Caller Hung Up',
   transport_closed: 'Disconnected',
   gemini_closed: 'Session Closed',
+  in_progress: 'In Progress',
+  connection_lost: 'Connection Lost',
+  server_restart: 'Server Restart',
   error: 'Error',
 };
 

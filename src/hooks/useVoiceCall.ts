@@ -29,6 +29,8 @@ export function useVoiceCall({ onBookingUpdated }: UseVoiceCallOptions) {
   const [details, setDetails] = useState<CollectedDetails>({
     ...INITIAL_COLLECTED_DETAILS,
   });
+  const [isFinalizing, setIsFinalizing] = useState(false);
+  const [endedSessionIds, setEndedSessionIds] = useState<string[]>([]);
   const [sessionMeta, setSessionMeta] = useState<{
     sessionId: string;
     model: string;
@@ -42,6 +44,7 @@ export function useVoiceCall({ onBookingUpdated }: UseVoiceCallOptions) {
   const audioRef = useRef<PcmAudioEngine | null>(null);
   const timerRef = useRef<number | null>(null);
   const phaseRef = useRef<CallPhase>('idle');
+  const sessionMetaRef = useRef<{ sessionId: string } | null>(null);
   const onBookingUpdatedRef = useRef(onBookingUpdated);
 
   useEffect(() => {
@@ -60,7 +63,15 @@ export function useVoiceCall({ onBookingUpdated }: UseVoiceCallOptions) {
     setPhase(next);
   }, []);
 
-  const cleanupResources = useCallback(() => {
+  const markCurrentSessionEnded = useCallback(() => {
+    const sid = sessionMetaRef.current?.sessionId;
+    if (!sid) return;
+    setEndedSessionIds((prev) =>
+      prev.includes(sid) ? prev : [...prev.slice(-19), sid]
+    );
+  }, []);
+
+  const stopAudioAndTimer = useCallback(() => {
     if (timerRef.current !== null) {
       window.clearInterval(timerRef.current);
       timerRef.current = null;
@@ -71,24 +82,44 @@ export function useVoiceCall({ onBookingUpdated }: UseVoiceCallOptions) {
       audioRef.current = null;
     }
 
-    if (wsRef.current) {
-      const ws = wsRef.current;
-      wsRef.current = null;
-      ws.onopen = null;
-      ws.onmessage = null;
-      ws.onerror = null;
-      ws.onclose = null;
-      if (
-        ws.readyState === WebSocket.OPEN ||
-        ws.readyState === WebSocket.CONNECTING
-      ) {
-        ws.close(1000, 'Client ended call');
-      }
-    }
-
     setInputLevel(0);
     setIsMuted(false);
   }, []);
+
+  const cleanupResources = useCallback(
+    (preserveCloseHandler = false) => {
+      setIsFinalizing(true);
+      markCurrentSessionEnded();
+      stopAudioAndTimer();
+
+      if (wsRef.current) {
+        const ws = wsRef.current;
+        if (!preserveCloseHandler) {
+          wsRef.current = null;
+          ws.onopen = null;
+          ws.onmessage = null;
+          ws.onerror = null;
+          ws.onclose = null;
+          if (
+            ws.readyState === WebSocket.OPEN ||
+            ws.readyState === WebSocket.CONNECTING
+          ) {
+            ws.close(1000, 'Client ended call');
+          }
+        } else {
+          ws.onopen = null;
+          ws.onmessage = null;
+        }
+      }
+
+      if (typeof queueMicrotask === 'function') {
+        queueMicrotask(() => setIsFinalizing(false));
+      } else {
+        window.setTimeout(() => setIsFinalizing(false), 0);
+      }
+    },
+    [markCurrentSessionEnded, stopAudioAndTimer]
+  );
 
   const endCall = useCallback(() => {
     sendWs({ type: 'end_call' });
@@ -104,6 +135,7 @@ export function useVoiceCall({ onBookingUpdated }: UseVoiceCallOptions) {
       setDetails({ ...INITIAL_COLLECTED_DETAILS });
       setCallSeconds(0);
       setSessionMeta(null);
+      sessionMetaRef.current = null;
       updatePhase('connecting');
 
       const engine = new PcmAudioEngine({
@@ -166,6 +198,7 @@ export function useVoiceCall({ onBookingUpdated }: UseVoiceCallOptions) {
 
         switch (msg.type) {
           case 'ready': {
+            sessionMetaRef.current = { sessionId: msg.sessionId };
             setSessionMeta({
               sessionId: msg.sessionId,
               model: msg.model,
@@ -201,6 +234,9 @@ export function useVoiceCall({ onBookingUpdated }: UseVoiceCallOptions) {
 
           case 'transcript': {
             const entry = msg.entry;
+            if (!entry.text || !entry.text.trim()) {
+              break;
+            }
             setTranscript((prev) => {
               const idx = prev.findIndex((item) => item.id === entry.id);
               if (idx >= 0) {
@@ -210,6 +246,11 @@ export function useVoiceCall({ onBookingUpdated }: UseVoiceCallOptions) {
               }
               return [...prev, entry];
             });
+            break;
+          }
+
+          case 'transcript_remove': {
+            setTranscript((prev) => prev.filter((item) => item.id !== msg.id));
             break;
           }
 
@@ -273,24 +314,29 @@ export function useVoiceCall({ onBookingUpdated }: UseVoiceCallOptions) {
       };
 
       ws.onerror = () => {
-        setErrorMessage(
-          'Voice WebSocket connection failed. Verify the local Node.js server is running on port 3000.'
+        const wasConnecting = phaseRef.current === 'connecting';
+        // Preserve ws.onclose so abnormal close codes (e.g. 1006) are captured immediately after onerror
+        cleanupResources(true);
+        setErrorMessage((prev) =>
+          prev ||
+          (wasConnecting
+            ? 'Voice WebSocket connection failed. Verify the local Node.js server is running on port 3000.'
+            : 'Connection closed unexpectedly (code 1006). Please try starting the call again.')
         );
-        cleanupResources();
         updatePhase('error');
       };
 
       ws.onclose = (ev) => {
-        if (
-          phaseRef.current !== 'idle' &&
-          phaseRef.current !== 'error' &&
-          ev.code !== 1000
-        ) {
+        const abnormal = ev.code !== 1000;
+        const wasIdle = phaseRef.current === 'idle';
+        cleanupResources(false);
+        if (abnormal && !wasIdle) {
           setErrorMessage(
-            `Connection closed unexpectedly (code ${ev.code}). Please try starting the call again.`
+            `Connection closed unexpectedly (code ${ev.code || 1006}). Please try starting the call again.`
           );
-          cleanupResources();
           updatePhase('error');
+        } else if (!wasIdle && phaseRef.current !== 'error') {
+          updatePhase('idle');
         }
       };
     },
@@ -320,6 +366,7 @@ export function useVoiceCall({ onBookingUpdated }: UseVoiceCallOptions) {
 
   return {
     phase,
+    isFinalizing,
     errorMessage,
     isMuted,
     callSeconds,
@@ -327,6 +374,7 @@ export function useVoiceCall({ onBookingUpdated }: UseVoiceCallOptions) {
     transcript,
     details,
     sessionMeta,
+    endedSessionIds,
     startCall,
     endCall,
     toggleMute,

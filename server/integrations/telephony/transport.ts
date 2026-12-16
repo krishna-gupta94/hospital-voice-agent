@@ -17,6 +17,11 @@ export interface AudioTransport {
   onCallerSpeechEnd(handler: () => void): void;
   onAgentPlaybackDone(handler: () => void): void;
   onEndCall(handler: () => void): void;
-  onClose(handler: (reason: string) => void): void;
+  onClose(
+    handler: (
+      reason: string,
+      info?: { code?: number; abnormal?: boolean }
+    ) => void
+  ): void;
   close(): void;
 }

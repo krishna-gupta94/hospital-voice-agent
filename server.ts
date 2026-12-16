@@ -66,6 +66,26 @@ async function bootstrap() {
       return;
     }
     try {
+      const recovered = await mongoRepo.markInterruptedCallLogsAsServerRestart();
+      if (recovered > 0) {
+        console.info(
+          `[ClinicVoice] Recovered ${recovered} orphaned in-progress call log(s) as server_restart`
+        );
+      }
+    } catch (err) {
+      console.error('[ClinicVoice] Startup call log recovery failed:', err);
+    }
+    try {
+      const backfill = await mongoRepo.backfillDoctorCodesAndAppointmentIds();
+      if (backfill.doctorsUpdated > 0 || backfill.appointmentsUpdated > 0) {
+        console.info(
+          `[ClinicVoice] Backfilled doctor codes=${backfill.doctorsUpdated}, appointment IDs=${backfill.appointmentsUpdated}`
+        );
+      }
+    } catch (err) {
+      console.error('[ClinicVoice] Startup ID backfill failed:', err);
+    }
+    try {
       const t0 = Date.now();
       await repo.prefetch(true);
       console.info(
@@ -128,6 +148,8 @@ async function bootstrap() {
     }
   });
 
+  const activeVoiceSessions = new Set<VoiceAgentSession>();
+
   const startVoiceSession = async (
     transport: AudioTransport,
     options: { mode: CallMode; followupId: string | null }
@@ -162,7 +184,8 @@ async function bootstrap() {
       );
     }
 
-    const session = new VoiceAgentSession({
+    let session!: VoiceAgentSession;
+    session = new VoiceAgentSession({
       transport,
       repo,
       syncHook,
@@ -172,7 +195,11 @@ async function bootstrap() {
       mode: options.mode,
       followupTask,
       followupAppointment,
+      onStopped: () => {
+        activeVoiceSessions.delete(session);
+      },
     });
+    activeVoiceSessions.add(session);
     void session.start().catch((err) => {
       const errMsg = err instanceof Error ? err.message : String(err);
       console.error(
@@ -180,6 +207,7 @@ async function bootstrap() {
         err
       );
       void session.stop(`Unhandled session error: ${errMsg}`, 'error').catch(() => {
+        activeVoiceSessions.delete(session);
         try {
           transport.close();
         } catch {
@@ -307,6 +335,44 @@ async function bootstrap() {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
+
+  let shuttingDown = false;
+  const gracefulShutdown = async (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.info(
+      `[ClinicVoice] Received ${signal}, finalizing ${activeVoiceSessions.size} active voice session(s)...`
+    );
+    try {
+      await Promise.race([
+        Promise.allSettled(
+          Array.from(activeVoiceSessions).map((session) =>
+            session.stop(`Server shutting down (${signal})`, 'server_restart')
+          )
+        ),
+        new Promise<void>((resolve) => setTimeout(resolve, 4_000)),
+      ]);
+      await repo.waitForPendingWrites();
+    } catch (err) {
+      console.error('[ClinicVoice] Error finalizing sessions on shutdown:', err);
+    }
+    try {
+      scheduler.stop();
+    } catch {
+      // Ignore scheduler stop errors
+    }
+    server.close(() => {
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(0), 1_500).unref();
+  };
+
+  process.once('SIGTERM', () => {
+    void gracefulShutdown('SIGTERM');
+  });
+  process.once('SIGINT', () => {
+    void gracefulShutdown('SIGINT');
+  });
 
   server.listen(config.port, '0.0.0.0', () => {
     console.info(

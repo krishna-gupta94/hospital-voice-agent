@@ -581,14 +581,136 @@ export function matchActiveDoctorsForProblem(
   return matchActiveDoctorsByProblems(doctors, problemOrSpecialization).doctors;
 }
 
+const DEVANAGARI_CONSONANTS: Record<string, string> = {
+  'क': 'k', 'ख': 'kh', 'ग': 'g', 'घ': 'gh', 'ङ': 'n',
+  'च': 'ch', 'छ': 'chh', 'ज': 'j', 'झ': 'jh', 'ञ': 'n',
+  'ट': 't', 'ठ': 'th', 'ड': 'd', 'ढ': 'dh', 'ण': 'n',
+  'त': 't', 'थ': 'th', 'द': 'd', 'ध': 'dh', 'न': 'n',
+  'प': 'p', 'फ': 'ph', 'ब': 'b', 'भ': 'bh', 'म': 'm',
+  'य': 'y', 'र': 'r', 'ल': 'l', 'व': 'v',
+  'श': 'sh', 'ष': 'sh', 'स': 's', 'ह': 'h',
+  'क़': 'q', 'ख़': 'kh', 'ग़': 'g', 'ज़': 'z', 'ड़': 'r', 'ढ़': 'rh', 'फ़': 'f',
+};
+
+const DEVANAGARI_INDEP_VOWELS: Record<string, string> = {
+  'अ': 'a', 'आ': 'aa', 'इ': 'i', 'ई': 'ee', 'उ': 'u', 'ऊ': 'oo',
+  'ऋ': 'ri', 'ए': 'e', 'ऐ': 'ai', 'ओ': 'o', 'औ': 'au', 'ऑ': 'o',
+};
+
+const DEVANAGARI_MATRAS: Record<string, string> = {
+  'ा': 'a', 'ि': 'i', 'ी': 'ee', 'ु': 'u', 'ू': 'oo',
+  'ृ': 'ri', 'े': 'e', 'ै': 'ai', 'ो': 'o', 'ौ': 'au', 'ॉ': 'o',
+};
+
 /**
- * Finds an active doctor by name (flexible matching on "Dr. Suresh", "Suresh", etc.).
+ * Lightweight deterministic Devanagari -> Latin transliterator for Indian names
+ * (e.g. "रोहन कुलकर्णी" -> "rohan kulkarni", "मीरा देशमुख" -> "meera deshmukh").
+ */
+export function transliterateDevanagariToLatin(input: string): string {
+  const src = String(input || '');
+  if (!/[\u0900-\u097F]/.test(src)) return src.toLowerCase();
+
+  let out = '';
+  const chars = Array.from(src);
+  for (let i = 0; i < chars.length; i += 1) {
+    const ch = chars[i];
+    if (ch in DEVANAGARI_INDEP_VOWELS) {
+      out += DEVANAGARI_INDEP_VOWELS[ch];
+      continue;
+    }
+    if (ch in DEVANAGARI_MATRAS) {
+      out += DEVANAGARI_MATRAS[ch];
+      continue;
+    }
+    if (ch === '्' || ch === '़') {
+      continue;
+    }
+    if (ch === 'ं' || ch === 'ँ') {
+      out += 'n';
+      continue;
+    }
+    if (ch === 'ः') {
+      out += 'h';
+      continue;
+    }
+    if (ch in DEVANAGARI_CONSONANTS) {
+      let base = DEVANAGARI_CONSONANTS[ch];
+      let nextIdx = i + 1;
+      if (chars[nextIdx] === '़') {
+        if (ch === 'ज') base = 'z';
+        else if (ch === 'फ') base = 'f';
+        else if (ch === 'ड') base = 'r';
+        else if (ch === 'ढ') base = 'rh';
+        else if (ch === 'क') base = 'q';
+        else if (ch === 'ख') base = 'kh';
+        else if (ch === 'ग') base = 'g';
+        nextIdx += 1;
+        i += 1;
+      }
+      out += base;
+      const next = chars[nextIdx] ?? '';
+      if (next === '्') {
+        i += 1;
+        continue;
+      }
+      if (next in DEVANAGARI_MATRAS) {
+        continue;
+      }
+      // Implicit schwa inside words (omit at end of word or before punctuation/space)
+      const isWordEnd =
+        !next || /[\s.,!?;:()\-।]/.test(next) || !(next in DEVANAGARI_CONSONANTS || next === 'ं' || next === 'ँ');
+      if (!isWordEnd) {
+        out += 'a';
+      }
+      continue;
+    }
+    out += ch.toLowerCase();
+  }
+  return out.toLowerCase();
+}
+
+export function normalizeDoctorPhoneticKey(word: string): string {
+  return transliterateDevanagariToLatin(word)
+    .toLowerCase()
+    .replace(/[^a-z]/g, '')
+    .replace(/aa+/g, 'a')
+    .replace(/ee+/g, 'i')
+    .replace(/oo+/g, 'u')
+    .replace(/v/g, 'w')
+    .replace(/sh/g, 's')
+    .replace(/([a-z])\1+/g, '$1');
+}
+
+function stripInternalSchwas(key: string): string {
+  if (!key) return '';
+  return key.charAt(0) + key.slice(1).replace(/a/g, '');
+}
+
+export function doctorNamePartsMatchToken(docPart: string, utterToken: string): boolean {
+  const a = normalizeDoctorPhoneticKey(docPart);
+  const b = normalizeDoctorPhoneticKey(utterToken);
+  if (!a || !b || a.length < 3 || b.length < 3) return false;
+  if (a === b) return true;
+  // Compare schwa-collapsed consonants/vowels when length >= 4 (e.g. "kulkarni" vs "kulakarni")
+  if (a.length >= 4 && b.length >= 4 && stripInternalSchwas(a) === stripInternalSchwas(b)) {
+    return true;
+  }
+  // Common Rao/Rav transliteration ("राव" -> "raw"/"rav" vs "rao")
+  if ((a === 'rao' && (b === 'raw' || b === 'raws' || b === 'raoa')) || (b === 'rao' && (a === 'raw' || a === 'raoa'))) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Finds an active doctor by name (flexible matching on "Dr. Suresh", "Suresh",
+ * bare first names like "Rohan", or Devanagari transcriptions like "रोहन" / "रोहन कुलकर्णी").
  */
 export function findActiveDoctorByName(
   doctors: DoctorRecord[],
   doctorNameQuery: string
 ): DoctorRecord | undefined {
-  const queryKey = normalizeDoctorKey(doctorNameQuery);
+  const queryKey = normalizeDoctorKey(transliterateDevanagariToLatin(doctorNameQuery));
   if (!queryKey) return undefined;
 
   const activeDoctors = doctors.filter((d) => d.active);
@@ -600,10 +722,45 @@ export function findActiveDoctorByName(
   if (exact) return exact;
 
   // 2. Substring match
-  return activeDoctors.find((d) => {
+  const sub = activeDoctors.find((d) => {
     const key = normalizeDoctorKey(d.doctor_name);
     return key.includes(queryKey) || queryKey.includes(key);
   });
+  if (sub) return sub;
+
+  // 3. Phonetic / Devanagari token match (e.g. "रोहन" -> "Dr. Rohan Kulkarni")
+  const queryWords = transliterateDevanagariToLatin(doctorNameQuery)
+    .replace(/^dr\.?\s*/i, '')
+    .split(/[^\p{L}a-z]+/iu)
+    .filter((w) => w.length >= 3);
+  if (queryWords.length === 0) return undefined;
+
+  let bestDoc: DoctorRecord | undefined;
+  let bestScore = 0;
+  let tie = false;
+
+  for (const d of activeDoctors) {
+    const docParts = normalizeDoctorKey(d.doctor_name)
+      .split(/\s+/)
+      .filter((p) => p.length >= 3);
+    let score = 0;
+    for (const qp of queryWords) {
+      if (docParts.some((dp) => doctorNamePartsMatchToken(dp, qp))) {
+        score += 1;
+      }
+    }
+    if (score > 0) {
+      if (score > bestScore) {
+        bestScore = score;
+        bestDoc = d;
+        tie = false;
+      } else if (score === bestScore) {
+        tie = true;
+      }
+    }
+  }
+
+  return !tie ? bestDoc : undefined;
 }
 
 const GENERAL_TRIAGE_SPECIALTY_RE =

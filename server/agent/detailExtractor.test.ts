@@ -19,11 +19,13 @@ test('normalizes Indian phone numbers and rejects incomplete numbers', () => {
   assert.equal(isValidPhone(''), false);
 });
 
-test('validates full name vs first name only', () => {
-  assert.equal(isFullName('Rohan'), false);
-  assert.equal(isFullName('Rohan A'), false);
+test('validates single-word and multi-word patient names while rejecting noise', () => {
+  assert.equal(isFullName('Krishna'), true);
+  assert.equal(isFullName('Rohan'), true);
   assert.equal(isFullName('Rohan Verma'), true);
   assert.equal(isFullName('Dr. Meera Kulkarni'), true);
+  assert.equal(isFullName(''), false);
+  assert.equal(isFullName('9876543210'), false);
 });
 
 test('parses valid patient ages and rejects out-of-range inputs', () => {

@@ -485,11 +485,11 @@ test('agent tools validate fields, block double-booking, query live doctors, res
     '₹600'
   );
 
-  // 2. Rejects first-name only and short phone
-  const shortNameRes = await executeAgentTool(
+  // 2. Rejects empty/invalid name and short phone
+  const emptyNameRes = await executeAgentTool(
     'save_booking',
     {
-      name: 'Kiran',
+      name: '',
       age: 28,
       phone: '9811122233',
       service: 'General Health Checkup',
@@ -499,7 +499,7 @@ test('agent tools validate fields, block double-booking, query live doctors, res
     },
     ctx
   );
-  assert.equal(shortNameRes.response.ok, false);
+  assert.equal(emptyNameRes.response.ok, false);
 
   const shortPhoneRes = await executeAgentTool(
     'save_booking',

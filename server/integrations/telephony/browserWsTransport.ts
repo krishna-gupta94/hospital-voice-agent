@@ -11,7 +11,10 @@ export class BrowserWebSocketTransport implements AudioTransport {
   private callerSpeechEndHandler: (() => void) | null = null;
   private playbackDoneHandler: (() => void) | null = null;
   private endCallHandler: (() => void) | null = null;
-  private closeHandler: ((reason: string) => void) | null = null;
+  private closeHandler:
+    | ((reason: string, info?: { code?: number; abnormal?: boolean }) => void)
+    | null = null;
+  private closeNotified = false;
 
   constructor(ws: WebSocket) {
     this.ws = ws;
@@ -48,13 +51,25 @@ export class BrowserWebSocketTransport implements AudioTransport {
 
     this.ws.on('close', (code, reasonBuf) => {
       const reason = reasonBuf?.toString() || `code ${code}`;
-      this.closeHandler?.(reason);
+      const abnormal = code !== 1000 && code !== 1001;
+      this.notifyCloseOnce(reason, { code, abnormal });
     });
 
     this.ws.on('error', (err) => {
       console.error('[BrowserWsTransport] WebSocket error:', err);
-      this.closeHandler?.(err.message);
+      this.notifyCloseOnce(err.message || 'WebSocket connection error', {
+        abnormal: true,
+      });
     });
+  }
+
+  private notifyCloseOnce(
+    reason: string,
+    info?: { code?: number; abnormal?: boolean }
+  ): void {
+    if (this.closeNotified) return;
+    this.closeNotified = true;
+    this.closeHandler?.(reason, info);
   }
 
   sendAudioPcm24k(base64Pcm24k: string): void {
@@ -94,7 +109,12 @@ export class BrowserWebSocketTransport implements AudioTransport {
     this.endCallHandler = handler;
   }
 
-  onClose(handler: (reason: string) => void): void {
+  onClose(
+    handler: (
+      reason: string,
+      info?: { code?: number; abnormal?: boolean }
+    ) => void
+  ): void {
     this.closeHandler = handler;
   }
 

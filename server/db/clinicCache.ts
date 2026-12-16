@@ -12,7 +12,10 @@ import type {
   TranscriptEntry,
 } from '../../shared/types.ts';
 import {
+  buildAppointmentId,
   computeDashboardCounts,
+  extractSeqFromAppointmentId,
+  findDoctorCode,
   type ClinicDataStore,
   type CreateAppointmentInput,
   type CreateDoctorInput,
@@ -78,6 +81,7 @@ export class CachedClinicDataStore implements ClinicDataStore {
   private hydratedAtMs = 0;
   private prefetchPromise: Promise<void> | null = null;
   private readonly pendingWrites = new Set<Promise<void>>();
+  private readonly dateSeqCounters = new Map<string, number>();
 
   constructor(
     base: ClinicDataStore,
@@ -99,6 +103,52 @@ export class CachedClinicDataStore implements ClinicDataStore {
     );
   }
 
+  private syncDateCountersFromAppointments(appointments: BookingRecord[]): void {
+    const countByDate = new Map<string, number>();
+    const maxSeqByDate = new Map<string, number>();
+    for (const appt of appointments) {
+      const dKey = normalizeDateKey(appt.appointment_date);
+      countByDate.set(dKey, (countByDate.get(dKey) ?? 0) + 1);
+      const seq = extractSeqFromAppointmentId(appt.id);
+      if (seq > (maxSeqByDate.get(dKey) ?? 0)) {
+        maxSeqByDate.set(dKey, seq);
+      }
+    }
+    for (const [dKey, count] of countByDate.entries()) {
+      const floor = Math.max(
+        this.dateSeqCounters.get(dKey) ?? 0,
+        maxSeqByDate.get(dKey) ?? 0,
+        count
+      );
+      this.dateSeqCounters.set(dKey, floor);
+    }
+  }
+
+  private allocateAppointmentIdInMemory(
+    normalizedDate: string,
+    doctorName: string
+  ): string {
+    const docCode = findDoctorCode(this.doctorsCache ?? [], doctorName);
+    let floor = this.dateSeqCounters.get(normalizedDate) ?? 0;
+    let countOnDate = 0;
+    for (const existing of this.appointmentsCache ?? []) {
+      if (normalizeDateKey(existing.appointment_date) !== normalizedDate) {
+        continue;
+      }
+      countOnDate += 1;
+      const existingSeq = extractSeqFromAppointmentId(existing.id);
+      if (existingSeq > floor) {
+        floor = existingSeq;
+      }
+    }
+    if (countOnDate > floor) {
+      floor = countOnDate;
+    }
+    const nextSeq = floor + 1;
+    this.dateSeqCounters.set(normalizedDate, nextSeq);
+    return buildAppointmentId(normalizedDate, docCode, nextSeq);
+  }
+
   /** Prefetches settings, doctors, and appointments into RAM in a single parallel round-trip. */
   async prefetch(force = false): Promise<void> {
     const staleMs = 5 * 60 * 1000; // 5 minutes safety TTL (portal mutations update immediately)
@@ -118,6 +168,7 @@ export class CachedClinicDataStore implements ClinicDataStore {
         this.settingsCache = settings;
         this.doctorsCache = doctors;
         this.appointmentsCache = sortAppointments(appointments);
+        this.syncDateCountersFromAppointments(this.appointmentsCache);
         this.hydratedAtMs = Date.now();
       } finally {
         this.prefetchPromise = null;
@@ -134,6 +185,7 @@ export class CachedClinicDataStore implements ClinicDataStore {
 
   syncAppointmentsFromExternal(appointments: BookingRecord[]): void {
     this.appointmentsCache = sortAppointments(appointments);
+    this.syncDateCountersFromAppointments(this.appointmentsCache);
     this.hydratedAtMs = Date.now();
   }
 
@@ -146,6 +198,7 @@ export class CachedClinicDataStore implements ClinicDataStore {
     this.settingsCache = null;
     this.doctorsCache = null;
     this.appointmentsCache = null;
+    this.dateSeqCounters.clear();
     this.hydratedAtMs = 0;
   }
 
@@ -253,7 +306,9 @@ export class CachedClinicDataStore implements ClinicDataStore {
         ? Math.max(1, Math.min(120, Math.round(Number(input.age))))
         : null;
     const now = new Date().toISOString();
-    const optimisticId = `APT-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+    const optimisticId = input.id
+      ? String(input.id).trim()
+      : this.allocateAppointmentIdInMemory(normalizedDate, cleanDoctor);
     const optimisticRecord: BookingRecord = {
       id: optimisticId,
       patient_name: String(input.patient_name || '').trim().slice(0, 120),
@@ -486,6 +541,7 @@ export class CachedClinicDataStore implements ClinicDataStore {
         ...this.appointmentsCache.filter((b) => b.id !== res.booking!.id),
         res.booking,
       ]);
+      this.syncDateCountersFromAppointments(this.appointmentsCache);
     }
     return res;
   }
@@ -519,6 +575,30 @@ export class CachedClinicDataStore implements ClinicDataStore {
     status: BookingStatus
   ): Promise<BookingRecord | null> {
     const updated = await this.base.updateAppointmentStatus(id, status);
+    if (updated && this.appointmentsCache) {
+      this.appointmentsCache = sortAppointments([
+        ...this.appointmentsCache.filter((b) => b.id !== updated.id),
+        updated,
+      ]);
+    }
+    return updated;
+  }
+
+  async updateAppointmentFields(
+    id: string,
+    patch: Partial<{
+      patient_name: string;
+      age: number | null;
+      phone: string;
+      service_or_problem: string;
+      doctor_name: string;
+      appointment_date: string;
+      appointment_time: string;
+    }>
+  ): Promise<BookingRecord | null> {
+    const updated = this.base.updateAppointmentFields
+      ? await this.base.updateAppointmentFields(id, patch)
+      : null;
     if (updated && this.appointmentsCache) {
       this.appointmentsCache = sortAppointments([
         ...this.appointmentsCache.filter((b) => b.id !== updated.id),
@@ -629,13 +709,26 @@ export class CachedClinicDataStore implements ClinicDataStore {
     return this.base.countAppointments();
   }
 
+  async upsertActiveCallLog(entry: CallLogRecord): Promise<void> {
+    if (!entry.session_id || !entry.session_id.trim()) return;
+    if (this.base.upsertActiveCallLog) {
+      await this.base.upsertActiveCallLog(entry);
+    } else if (this.base.saveCallLog) {
+      await this.base.saveCallLog(entry);
+    }
+  }
+
   async saveCallLog(entry: CallLogRecord): Promise<void> {
+    if (!entry.session_id || !entry.session_id.trim()) return;
     if (this.base.saveCallLog) {
       await this.base.saveCallLog(entry);
     }
   }
 
   async listCallLogs(options?: { limit?: number }): Promise<CallLogRecord[]> {
-    return this.base.listCallLogs ? this.base.listCallLogs(options) : [];
+    const rows = this.base.listCallLogs
+      ? await this.base.listCallLogs(options)
+      : [];
+    return rows.filter((r) => Boolean(r.session_id && r.session_id.trim()));
   }
 }

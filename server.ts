@@ -9,6 +9,7 @@ import {
   getMongoStatus,
   isMongoConnected,
 } from './server/db/mongooseConnection.ts';
+import { DemoDatabaseManager } from './server/db/demoDatabase.ts';
 import { MongoClinicRepository } from './server/db/clinicRepository.ts';
 import { CachedClinicDataStore } from './server/db/clinicCache.ts';
 import { LocalOnlySyncHook } from './server/integrations/sync/syncHook.ts';
@@ -26,6 +27,7 @@ import {
   PortalAuthService,
 } from './server/routes/portalAuth.ts';
 import { createPortalRouter } from './server/routes/portalRouter.ts';
+import { createDemoWsHandler } from './server/routes/demoWsHandler.ts';
 
 async function bootstrap() {
   const config = loadConfig();
@@ -37,6 +39,7 @@ async function bootstrap() {
   const syncHook = new LocalOnlySyncHook();
   const outboundBridge = new BrowserTestOutboundBridge();
   const syncHub = new RealtimeSyncHub();
+  const demoDb = new DemoDatabaseManager(config.mongodbUri, config.demoDbName);
   const auth = new PortalAuthService(config.adminPasscode);
   const repo = new CachedClinicDataStore(mongoRepo, {
     onBackgroundError: (failure) => {
@@ -104,6 +107,15 @@ async function bootstrap() {
     }
   };
 
+  const initDemoMongo = async () => {
+    const demoResult = await demoDb.connectAndSeed();
+    if (demoResult.connected) {
+      demoDb.startCleanupSchedule();
+    } else if (demoResult.error) {
+      console.warn(`[DemoDB] ${demoResult.error}`);
+    }
+  };
+
   // Automatic No-Show Follow-Up Background Scheduler (runs every 30s when MongoDB is online)
   const scheduler = new NoShowAutoCallScheduler({
     repo,
@@ -125,17 +137,31 @@ async function bootstrap() {
 
   // WebSocket endpoints:
   //   /ws/voice?mode=inbound|followup&followup_id=<id> (browser mic test)
+  //   /ws/demo (public website demo call -> isolated demo DB, 1 caller, 180s cap)
   //   /ws/exotel (Exotel Voicebot-applet inbound media stream)
   //   /ws/portal (real-time Admin Portal sync; auth via initial Bearer token frame)
   const voiceWss = new WebSocketServer({ noServer: true });
+  const demoWss = new WebSocketServer({ noServer: true });
   const exotelWss = new WebSocketServer({ noServer: true });
   const portalWss = new WebSocketServer({ noServer: true });
+
+  const demoWsHandler = createDemoWsHandler({
+    isDemoDbConnected: () => demoDb.isConnected(),
+    getDemoStore: () => demoDb.getStore(),
+    getDemoDbError: () => demoDb.getLastError(),
+    demoSyncHub: demoDb.getSyncHub(),
+    config,
+  });
 
   server.on('upgrade', (request, socket, head) => {
     const urlPath = (request.url || '').split('?')[0];
     if (urlPath === '/ws/voice') {
       voiceWss.handleUpgrade(request, socket, head, (ws) => {
         voiceWss.emit('connection', ws, request);
+      });
+    } else if (urlPath === '/ws/demo') {
+      demoWss.handleUpgrade(request, socket, head, (ws) => {
+        demoWss.emit('connection', ws, request);
       });
     } else if (urlPath === '/ws/exotel') {
       exotelWss.handleUpgrade(request, socket, head, (ws) => {
@@ -234,6 +260,10 @@ async function bootstrap() {
       console.error('[ClinicVoice] Failed to start browser voice session:', err);
       transport.close();
     }
+  });
+
+  demoWss.on('connection', (ws, request) => {
+    void demoWsHandler.handleConnection(ws, request);
   });
 
   exotelWss.on('connection', async (ws) => {
@@ -345,14 +375,21 @@ async function bootstrap() {
     );
     try {
       await Promise.race([
-        Promise.allSettled(
-          Array.from(activeVoiceSessions).map((session) =>
+        Promise.allSettled([
+          ...Array.from(activeVoiceSessions).map((session) =>
             session.stop(`Server shutting down (${signal})`, 'server_restart')
-          )
-        ),
+          ),
+          demoWsHandler.stopActiveSession(
+            `Server shutting down (${signal})`,
+            'server_restart'
+          ),
+        ]),
         new Promise<void>((resolve) => setTimeout(resolve, 4_000)),
       ]);
-      await repo.waitForPendingWrites();
+      await Promise.allSettled([
+        repo.waitForPendingWrites(),
+        demoDb.close(),
+      ]);
     } catch (err) {
       console.error('[ClinicVoice] Error finalizing sessions on shutdown:', err);
     }
@@ -379,9 +416,10 @@ async function bootstrap() {
       `[ClinicVoice] Server running on http://localhost:${config.port}`
     );
     console.info(
-      `[ClinicVoice] Model: ${config.geminiLiveModel} | Voice: ${config.geminiLiveVoice} | History: FULL (no compaction) | Transports: /ws/voice, /ws/exotel | Env: ${config.nodeEnv}`
+      `[ClinicVoice] Model: ${config.geminiLiveModel} | Voice: ${config.geminiLiveVoice} | History: FULL (no compaction) | Transports: /ws/voice, /ws/demo, /ws/exotel | Env: ${config.nodeEnv}`
     );
     void initMongo();
+    void initDemoMongo();
   });
 }
 

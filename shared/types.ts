@@ -71,6 +71,21 @@ export interface BookingRecord {
   full_transcript: TranscriptEntry[];
 }
 
+export interface DemoConfirmedBooking {
+  id: string;
+  appointment_id: string;
+  patient_name: string;
+  age: number | null;
+  phone: string;
+  service_or_problem: string;
+  problem: string;
+  doctor_name: string;
+  appointment_date: string;
+  date: string;
+  appointment_time: string;
+  time: string;
+}
+
 export interface FollowupCallTask {
   id: string;
   appointment_id: string;
@@ -218,6 +233,9 @@ export type ServerWsEvent =
       action: 'created' | 'updated' | 'cancelled' | 'no_show_reason_saved';
       booking?: BookingRecord;
     }
+  | { type: 'busy' }
+  | { type: 'booking_confirmed'; booking: DemoConfirmedBooking }
+  | { type: 'demo_ended'; reason: 'time_limit' }
   | {
       type: 'auto_hangup';
       reason:

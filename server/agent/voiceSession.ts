@@ -160,6 +160,10 @@ export interface VoiceAgentSessionOptions {
   callerSettleMs?: number;
   /** Optional reference clock for deterministic calendar/weekday resolution in tests. */
   now?: Date;
+  /** Marks session as public browser demo mode (emits booking_confirmed & demo_ended events). */
+  demoMode?: boolean;
+  /** Optional override for maximum call duration in ms (defaults to config.maxCallDurationSeconds * 1000). */
+  maxCallDurationMs?: number;
   /** Optional callback invoked once session stops cleanly. */
   onStopped?: () => void;
 }
@@ -215,6 +219,8 @@ export class VoiceAgentSession {
   private readonly waitingWatchdogMs: number;
   private readonly callerSettleMs: number;
   private readonly referenceNow: Date | null;
+  private readonly isDemoMode: boolean;
+  private readonly maxCallDurationMs: number;
   private readonly onStopped?: () => void;
   private lastCallerSpeechEndedAt = 0;
 
@@ -308,6 +314,9 @@ export class VoiceAgentSession {
       options.waitingWatchdogMs ?? WAITING_FOR_AGENT_WATCHDOG_MS;
     this.callerSettleMs = options.callerSettleMs ?? CALLER_UTTERANCE_SETTLE_MS;
     this.referenceNow = options.now ?? null;
+    this.isDemoMode = Boolean(options.demoMode);
+    this.maxCallDurationMs =
+      options.maxCallDurationMs ?? this.config.maxCallDurationSeconds * 1000;
     this.onStopped = options.onStopped;
 
     this.latency = new SessionLatencyTracker(this.sessionId, (line) =>
@@ -354,7 +363,7 @@ export class VoiceAgentSession {
         inactivityTimeoutMs: this.config.inactivityTimeoutSeconds * 1000,
         zeroHumanInteractionTimeoutMs: this.config.inactivityTimeoutSeconds * 1000,
         noAnswerHardTimeoutMs: NO_ANSWER_HARD_TIMEOUT_MS,
-        maxCallDurationMs: this.config.maxCallDurationSeconds * 1000,
+        maxCallDurationMs: this.maxCallDurationMs,
         mode: this.mode,
       }
     );
@@ -2356,6 +2365,9 @@ export class VoiceAgentSession {
             action: result.action,
             booking: result.booking,
           });
+          if (result.action === 'created' && result.booking) {
+            this.emitBookingConfirmedIfDemo(result.booking);
+          }
         }
 
         if (result.bookingsChanged) {
@@ -2533,6 +2545,7 @@ export class VoiceAgentSession {
           action: 'created',
           booking: result.booking,
         });
+        this.emitBookingConfirmedIfDemo(result.booking);
         this.syncHub.notifyBookingCreated(result.booking);
         const allAppointments = await this.repo.listAppointments();
         this.syncHub.notifyAppointmentsChanged(allAppointments);
@@ -3075,12 +3088,37 @@ export class VoiceAgentSession {
     }
   }
 
+  private emitBookingConfirmedIfDemo(booking: BookingRecord): void {
+    if (!this.isDemoMode) return;
+    this.transport.sendEvent({
+      type: 'booking_confirmed',
+      booking: {
+        id: booking.id,
+        appointment_id: booking.id,
+        patient_name: booking.patient_name,
+        age: booking.age,
+        phone: booking.phone,
+        service_or_problem: booking.service_or_problem,
+        problem: booking.service_or_problem,
+        doctor_name: booking.doctor_name,
+        appointment_date: booking.appointment_date,
+        date: booking.appointment_date,
+        appointment_time: booking.appointment_time,
+        time: booking.appointment_time,
+      },
+    });
+  }
+
   private handleWatchdogTimeout(action: WatchdogTimeoutAction): void {
     if (this.stopped) return;
     this.clearBridgingTimer();
     this.clearTurnStallTimer();
+    const closingLine =
+      action.reason === 'max_duration' && this.callerLanguage === 'english'
+        ? 'Thank you for calling. Our demo call time limit is complete, so I will wrap up the call now. Goodbye!'
+        : action.closingLine;
     this.sendClientContent(
-      `Speak this exact polite closing line cleanly and stop: "${action.closingLine}"`,
+      `Speak this exact polite closing line cleanly and stop: "${closingLine}" ${this.getLanguageDirective()}`,
       true
     );
   }
@@ -3108,6 +3146,12 @@ export class VoiceAgentSession {
         type: 'auto_hangup',
         reason: endReasonCode,
         message: reason,
+      });
+    }
+    if (this.isDemoMode && endReasonCode === 'max_duration') {
+      this.transport.sendEvent({
+        type: 'demo_ended',
+        reason: 'time_limit',
       });
     }
     await this.stop(reason, endReasonCode);

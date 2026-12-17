@@ -13,6 +13,7 @@ import type {
   HospitalSettings,
   TranscriptEntry,
 } from '../../shared/types.ts';
+import type { Model } from 'mongoose';
 import {
   AppointmentModel,
   CallLogModel,
@@ -20,6 +21,8 @@ import {
   DoctorModel,
   FollowupCallModel,
   HospitalSettingsModel,
+  type CounterDoc,
+  type HospitalSettingsDoc,
 } from './models.ts';
 import {
   doctorsConflictForSlot,
@@ -353,9 +356,33 @@ export function computeDashboardCounts(
   };
 }
 
+export interface ClinicMongoModels {
+  HospitalSettingsModel: Model<HospitalSettingsDoc>;
+  DoctorModel: Model<DoctorRecord>;
+  AppointmentModel: Model<BookingRecord>;
+  FollowupCallModel: Model<FollowupCallTask>;
+  CallLogModel: Model<CallLogRecord>;
+  CounterModel: Model<CounterDoc>;
+}
+
+const DEFAULT_PRODUCTION_MODELS: ClinicMongoModels = {
+  HospitalSettingsModel,
+  DoctorModel,
+  AppointmentModel,
+  FollowupCallModel,
+  CallLogModel,
+  CounterModel,
+};
+
 export class MongoClinicRepository implements ClinicDataStore {
+  private readonly models: ClinicMongoModels;
+
+  constructor(models: ClinicMongoModels = DEFAULT_PRODUCTION_MODELS) {
+    this.models = models;
+  }
+
   async getSettings(): Promise<HospitalSettings> {
-    const doc = await HospitalSettingsModel.findOne({ key: SETTINGS_KEY })
+    const doc = await this.models.HospitalSettingsModel.findOne({ key: SETTINGS_KEY })
       .lean()
       .exec();
     if (!doc) {
@@ -428,7 +455,7 @@ export class MongoClinicRepository implements ClinicDataStore {
       updated_at: now,
     };
 
-    await HospitalSettingsModel.updateOne(
+    await this.models.HospitalSettingsModel.updateOne(
       { key: SETTINGS_KEY },
       { $set: { key: SETTINGS_KEY, ...next } },
       { upsert: true }
@@ -444,7 +471,7 @@ export class MongoClinicRepository implements ClinicDataStore {
     if (options?.activeOnly) {
       query.active = true;
     }
-    const docs = await DoctorModel.find(query)
+    const docs = await this.models.DoctorModel.find(query)
       .sort({ active: -1, doctor_name: 1 })
       .lean()
       .exec();
@@ -452,7 +479,7 @@ export class MongoClinicRepository implements ClinicDataStore {
   }
 
   async getDoctorById(doctorId: string): Promise<DoctorRecord | null> {
-    const doc = await DoctorModel.findOne({
+    const doc = await this.models.DoctorModel.findOne({
       id: sanitizeString(doctorId, 80),
     })
       .lean()
@@ -461,7 +488,7 @@ export class MongoClinicRepository implements ClinicDataStore {
   }
 
   private async allocateNextDoctorCode(): Promise<string> {
-    const existingDocs = await DoctorModel.find({}, { code: 1 }).lean().exec();
+    const existingDocs = await this.models.DoctorModel.find({}, { code: 1 }).lean().exec();
     let maxExisting = 0;
     for (const d of existingDocs) {
       const parsed = Number.parseInt(String(d.code || ''), 10);
@@ -473,13 +500,13 @@ export class MongoClinicRepository implements ClinicDataStore {
       maxExisting = existingDocs.length;
     }
 
-    await CounterModel.updateOne(
+    await this.models.CounterModel.updateOne(
       { key: 'doctor_code' },
       { $max: { seq: maxExisting } },
       { upsert: true }
     ).exec();
 
-    const counter = await CounterModel.findOneAndUpdate(
+    const counter = await this.models.CounterModel.findOneAndUpdate(
       { key: 'doctor_code' },
       { $inc: { seq: 1 } },
       { upsert: true, new: true }
@@ -501,7 +528,7 @@ export class MongoClinicRepository implements ClinicDataStore {
 
     const [doctors, sameDateDocs] = await Promise.all([
       this.listDoctors(),
-      AppointmentModel.find({ appointment_date: dateKey }, { id: 1 })
+      this.models.AppointmentModel.find({ appointment_date: dateKey }, { id: 1 })
         .lean()
         .exec(),
     ]);
@@ -516,13 +543,13 @@ export class MongoClinicRepository implements ClinicDataStore {
     }
 
     const counterKey = `apt_seq:${yyyymmdd}`;
-    await CounterModel.updateOne(
+    await this.models.CounterModel.updateOne(
       { key: counterKey },
       { $max: { seq: minFloor } },
       { upsert: true }
     ).exec();
 
-    const counter = await CounterModel.findOneAndUpdate(
+    const counter = await this.models.CounterModel.findOneAndUpdate(
       { key: counterKey },
       { $inc: { seq: 1 } },
       { upsert: true, new: true }
@@ -567,7 +594,7 @@ export class MongoClinicRepository implements ClinicDataStore {
       updated_at: now,
     };
 
-    await DoctorModel.create(record);
+    await this.models.DoctorModel.create(record);
     return record;
   }
 
@@ -613,7 +640,7 @@ export class MongoClinicRepository implements ClinicDataStore {
       update.active = patch.active;
     }
 
-    const updated = await DoctorModel.findOneAndUpdate(
+    const updated = await this.models.DoctorModel.findOneAndUpdate(
       { id: did },
       { $set: update },
       { new: true }
@@ -625,7 +652,7 @@ export class MongoClinicRepository implements ClinicDataStore {
   }
 
   async deleteDoctor(doctorId: string): Promise<boolean> {
-    const result = await DoctorModel.deleteOne({
+    const result = await this.models.DoctorModel.deleteOne({
       id: sanitizeString(doctorId, 80),
     }).exec();
     return (result.deletedCount ?? 0) > 0;
@@ -652,7 +679,7 @@ export class MongoClinicRepository implements ClinicDataStore {
       query.appointment_date = normalizeDateKey(filter.date);
     }
 
-    const docs = await AppointmentModel.find(query).lean().exec();
+    const docs = await this.models.AppointmentModel.find(query).lean().exec();
     let records = docs.map((d) => stripMongoFields(d));
 
     if (filter?.search && filter.search.trim()) {
@@ -676,7 +703,7 @@ export class MongoClinicRepository implements ClinicDataStore {
   }
 
   async getAppointmentById(id: string): Promise<BookingRecord | null> {
-    const doc = await AppointmentModel.findOne({
+    const doc = await this.models.AppointmentModel.findOne({
       id: sanitizeString(id, 80),
     })
       .lean()
@@ -690,7 +717,7 @@ export class MongoClinicRepository implements ClinicDataStore {
     name?: string;
     includeCancelled?: boolean;
   }): Promise<BookingRecord[]> {
-    const docs = await AppointmentModel.find({})
+    const docs = await this.models.AppointmentModel.find({})
       .sort({ updated_at: -1 })
       .lean()
       .exec();
@@ -709,7 +736,7 @@ export class MongoClinicRepository implements ClinicDataStore {
     const timeKey = normalizeSlotTimeKey(input.time);
     const candidateDoctor = sanitizeString(input.doctor_name, 120);
 
-    const sameDayDocs = await AppointmentModel.find({
+    const sameDayDocs = await this.models.AppointmentModel.find({
       appointment_date: dateKey,
       status: { $ne: 'cancelled' },
     })
@@ -763,7 +790,7 @@ export class MongoClinicRepository implements ClinicDataStore {
       const yyyymmdd = normalizedDate.replace(/-/g, '').match(/^\d{8}$/)?.[0];
       const seqNum = extractSeqFromAppointmentId(assignedId);
       if (yyyymmdd && seqNum > 0) {
-        await CounterModel.updateOne(
+        await this.models.CounterModel.updateOne(
           { key: `apt_seq:${yyyymmdd}` },
           { $max: { seq: seqNum } },
           { upsert: true }
@@ -791,7 +818,7 @@ export class MongoClinicRepository implements ClinicDataStore {
     };
 
     try {
-      await AppointmentModel.create(record);
+      await this.models.AppointmentModel.create(record);
     } catch (err: unknown) {
       const isDuplicateKey =
         Boolean(err && typeof err === 'object' && 'code' in err && (err as { code?: number }).code === 11000);
@@ -800,7 +827,7 @@ export class MongoClinicRepository implements ClinicDataStore {
         normalizedDate,
         cleanDoctor
       );
-      await AppointmentModel.create(record);
+      await this.models.AppointmentModel.create(record);
     }
     return { booking: record };
   }
@@ -851,7 +878,7 @@ export class MongoClinicRepository implements ClinicDataStore {
     const nextFollowupStatus: FollowupStatus =
       existing.followup_status !== 'none' ? 'done' : existing.followup_status;
 
-    const updated = await AppointmentModel.findOneAndUpdate(
+    const updated = await this.models.AppointmentModel.findOneAndUpdate(
       { id: aid },
       {
         $set: {
@@ -869,7 +896,7 @@ export class MongoClinicRepository implements ClinicDataStore {
       .lean()
       .exec();
 
-    await FollowupCallModel.updateMany(
+    await this.models.FollowupCallModel.updateMany(
       {
         appointment_id: aid,
         status: { $in: ['queued', 'calling'] },
@@ -888,7 +915,7 @@ export class MongoClinicRepository implements ClinicDataStore {
     const now = new Date().toISOString();
 
     if (status === 'completed' || status === 'cancelled') {
-      await FollowupCallModel.updateMany(
+      await this.models.FollowupCallModel.updateMany(
         {
           appointment_id: aid,
           status: { $in: ['queued', 'calling'] },
@@ -897,7 +924,7 @@ export class MongoClinicRepository implements ClinicDataStore {
       ).exec();
     }
 
-    const updated = await AppointmentModel.findOneAndUpdate(
+    const updated = await this.models.AppointmentModel.findOneAndUpdate(
       { id: aid },
       { $set: { status, updated_at: now } },
       { new: true }
@@ -952,7 +979,7 @@ export class MongoClinicRepository implements ClinicDataStore {
       if (cleanTime) setFields.appointment_time = cleanTime;
     }
 
-    const updated = await AppointmentModel.findOneAndUpdate(
+    const updated = await this.models.AppointmentModel.findOneAndUpdate(
       { id: aid },
       { $set: setFields },
       { new: true }
@@ -977,7 +1004,7 @@ export class MongoClinicRepository implements ClinicDataStore {
         ? [...existing.full_transcript, ...transcript]
         : existing.full_transcript;
 
-    const updated = await AppointmentModel.findOneAndUpdate(
+    const updated = await this.models.AppointmentModel.findOneAndUpdate(
       { id: aid },
       {
         $set: {
@@ -991,7 +1018,7 @@ export class MongoClinicRepository implements ClinicDataStore {
       .lean()
       .exec();
 
-    await FollowupCallModel.updateMany(
+    await this.models.FollowupCallModel.updateMany(
       {
         appointment_id: aid,
         status: { $in: ['queued', 'calling'] },
@@ -1021,7 +1048,7 @@ export class MongoClinicRepository implements ClinicDataStore {
     const nextStatus: BookingStatus =
       existing.status === 'booked' ? 'no_show' : existing.status;
 
-    const updated = await AppointmentModel.findOneAndUpdate(
+    const updated = await this.models.AppointmentModel.findOneAndUpdate(
       { id: aid },
       {
         $set: {
@@ -1042,7 +1069,7 @@ export class MongoClinicRepository implements ClinicDataStore {
       followupFilter.id = sanitizeString(options.followupId, 80);
     }
 
-    await FollowupCallModel.updateMany(followupFilter, {
+    await this.models.FollowupCallModel.updateMany(followupFilter, {
       $set: {
         no_show_reason: cleanReason,
         status: 'done',
@@ -1067,7 +1094,7 @@ export class MongoClinicRepository implements ClinicDataStore {
     if (filter?.statuses && filter.statuses.length > 0) {
       query.status = { $in: filter.statuses };
     }
-    const docs = await FollowupCallModel.find(query)
+    const docs = await this.models.FollowupCallModel.find(query)
       .sort({ created_at: -1 })
       .lean()
       .exec();
@@ -1075,7 +1102,7 @@ export class MongoClinicRepository implements ClinicDataStore {
   }
 
   async getFollowupById(followupId: string): Promise<FollowupCallTask | null> {
-    const doc = await FollowupCallModel.findOne({
+    const doc = await this.models.FollowupCallModel.findOne({
       id: sanitizeString(followupId, 80),
     })
       .lean()
@@ -1107,7 +1134,7 @@ export class MongoClinicRepository implements ClinicDataStore {
       return { alreadyActive: true };
     }
 
-    const existingActive = await FollowupCallModel.findOne({
+    const existingActive = await this.models.FollowupCallModel.findOne({
       appointment_id: aid,
       status: { $in: ['queued', 'calling'] },
     })
@@ -1134,12 +1161,12 @@ export class MongoClinicRepository implements ClinicDataStore {
       completed_at: null,
     };
 
-    await FollowupCallModel.create(task);
+    await this.models.FollowupCallModel.create(task);
 
     const nextApptFollowupStatus: FollowupStatus =
       trigger === 'automatic_scheduler' ? 'auto_triggered' : 'queued';
 
-    await AppointmentModel.updateOne(
+    await this.models.AppointmentModel.updateOne(
       { id: aid },
       {
         $set: {
@@ -1168,7 +1195,7 @@ export class MongoClinicRepository implements ClinicDataStore {
       update.no_show_reason = reason ? sanitizeString(reason, 400) : null;
     }
 
-    const updated = await FollowupCallModel.findOneAndUpdate(
+    const updated = await this.models.FollowupCallModel.findOneAndUpdate(
       { id: fid },
       { $set: update },
       { new: true }
@@ -1189,7 +1216,7 @@ export class MongoClinicRepository implements ClinicDataStore {
       apptUpdate.no_show_reason = sanitizeString(reason, 400);
     }
 
-    await AppointmentModel.updateOne(
+    await this.models.AppointmentModel.updateOne(
       { id: updated.appointment_id },
       { $set: apptUpdate }
     ).exec();
@@ -1198,7 +1225,7 @@ export class MongoClinicRepository implements ClinicDataStore {
   }
 
   async countAppointments(): Promise<number> {
-    return AppointmentModel.countDocuments({}).exec();
+    return this.models.AppointmentModel.countDocuments({}).exec();
   }
 
   async upsertActiveCallLog(entry: CallLogRecord): Promise<void> {
@@ -1211,7 +1238,7 @@ export class MongoClinicRepository implements ClinicDataStore {
       console.warn('[ClinicRepo] Refusing to persist CallLog with blank session_id');
       return;
     }
-    await CallLogModel.updateOne(
+    await this.models.CallLogModel.updateOne(
       { session_id: sid },
       { $set: { ...entry, session_id: sid } },
       { upsert: true }
@@ -1221,7 +1248,7 @@ export class MongoClinicRepository implements ClinicDataStore {
   async listCallLogs(options?: { limit?: number }): Promise<CallLogRecord[]> {
     const limit =
       options?.limit && options.limit > 0 ? Math.min(options.limit, 500) : 200;
-    const docs = await CallLogModel.find({
+    const docs = await this.models.CallLogModel.find({
       session_id: { $exists: true, $type: 'string', $ne: '' },
     })
       .sort({ started_at: -1 })
@@ -1294,7 +1321,7 @@ export class MongoClinicRepository implements ClinicDataStore {
     let appointmentsUpdated = 0;
 
     // Step 1: Doctor codes
-    const allDoctors = await DoctorModel.find({})
+    const allDoctors = await this.models.DoctorModel.find({})
       .sort({ created_at: 1, _id: 1 })
       .lean()
       .exec();
@@ -1320,7 +1347,7 @@ export class MongoClinicRepository implements ClinicDataStore {
       usedDocNums.add(nextNum);
       maxDocNum = nextNum;
       const newCode = formatDoctorCode(nextNum);
-      await DoctorModel.updateOne(
+      await this.models.DoctorModel.updateOne(
         { _id: d._id },
         { $set: { code: newCode } }
       ).exec();
@@ -1329,7 +1356,7 @@ export class MongoClinicRepository implements ClinicDataStore {
     }
 
     if (maxDocNum > 0) {
-      await CounterModel.updateOne(
+      await this.models.CounterModel.updateOne(
         { key: 'doctor_code' },
         { $max: { seq: maxDocNum } },
         { upsert: true }
@@ -1339,7 +1366,7 @@ export class MongoClinicRepository implements ClinicDataStore {
     const cleanDoctors = allDoctors.map((d) => stripMongoFields(d));
 
     // Step 2: Appointments YYYYMMDD-DOC-SEQ backfill in chronological order
-    const allAppts = await AppointmentModel.find({})
+    const allAppts = await this.models.AppointmentModel.find({})
       .sort({ appointment_date: 1, created_at: 1, _id: 1 })
       .lean()
       .exec();
@@ -1380,18 +1407,18 @@ export class MongoClinicRepository implements ClinicDataStore {
       const docCode = findDoctorCode(cleanDoctors, appt.doctor_name);
       const newId = buildAppointmentId(dateKey, docCode, nextSeq);
 
-      await AppointmentModel.updateOne(
+      await this.models.AppointmentModel.updateOne(
         { _id: appt._id },
         { $set: { id: newId } }
       ).exec();
 
       if (oldId) {
         await Promise.all([
-          CallLogModel.updateMany(
+          this.models.CallLogModel.updateMany(
             { matched_booking_id: oldId },
             { $set: { matched_booking_id: newId } }
           ).exec(),
-          FollowupCallModel.updateMany(
+          this.models.FollowupCallModel.updateMany(
             { appointment_id: oldId },
             { $set: { appointment_id: newId } }
           ).exec(),
@@ -1404,7 +1431,7 @@ export class MongoClinicRepository implements ClinicDataStore {
     for (const [dateKey, maxSeq] of maxSeqByDate.entries()) {
       const yyyymmdd = dateKey.replace(/-/g, '').match(/^\d{8}$/)?.[0];
       if (yyyymmdd && maxSeq > 0) {
-        await CounterModel.updateOne(
+        await this.models.CounterModel.updateOne(
           { key: `apt_seq:${yyyymmdd}` },
           { $max: { seq: maxSeq } },
           { upsert: true }
@@ -1421,11 +1448,11 @@ export class MongoClinicRepository implements ClinicDataStore {
    * and deletes malformed rows with blank session_id so UI never renders `undefined`.
    */
   async markInterruptedCallLogsAsServerRestart(): Promise<number> {
-    await CallLogModel.deleteMany({
+    await this.models.CallLogModel.deleteMany({
       $or: [{ session_id: null }, { session_id: '' }, { session_id: { $exists: false } }],
     }).exec();
 
-    const orphaned = await CallLogModel.find({ end_reason: 'in_progress' })
+    const orphaned = await this.models.CallLogModel.find({ end_reason: 'in_progress' })
       .lean()
       .exec();
     if (orphaned.length === 0) return 0;
@@ -1443,7 +1470,7 @@ export class MongoClinicRepository implements ClinicDataStore {
           ? Math.max(0, Math.round((endedMs - startedMs) / 1000))
           : 0;
 
-      await CallLogModel.updateOne(
+      await this.models.CallLogModel.updateOne(
         { _id: doc._id },
         {
           $set: {

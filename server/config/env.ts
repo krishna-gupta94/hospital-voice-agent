@@ -30,6 +30,7 @@ export interface AppConfig {
   inactivityTimeoutSeconds: number;
   maxCallDurationSeconds: number;
   mongodbUri: string;
+  demoDbName?: string;
   adminPasscode: string;
   adminPortalPassword: string;
   portalSessionSecret: string;
@@ -137,6 +138,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       env.MONGODB_URI ||
       'mongodb://127.0.0.1:27017/clinic_voice_receptionist'
     ).trim(),
+    demoDbName: (env.DEMO_DB_NAME || 'dociscan_demo').trim() || 'dociscan_demo',
     adminPasscode,
     adminPortalPassword: adminPasscode,
     portalSessionSecret: (env.PORTAL_SESSION_SECRET || '').trim(),

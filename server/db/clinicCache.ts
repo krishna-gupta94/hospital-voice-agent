@@ -553,7 +553,7 @@ export class CachedClinicDataStore implements ClinicDataStore {
       new_time: string;
       doctor_name?: string;
       transcript?: TranscriptEntry[];
-      source?: 'agent_call' | 'portal_manual' | 'followup_call';
+      source?: import('../../shared/types.ts').BookingSource;
     }
   ): Promise<{
     booking?: BookingRecord;

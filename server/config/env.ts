@@ -52,6 +52,7 @@ export interface AppConfig {
       authToken: string;
       phoneNumber: string;
     };
+    sip?: SipConfig;
   };
   externalSync: {
     googleCalendarId: string;
@@ -59,6 +60,59 @@ export interface AppConfig {
     googleSheetsRange: string;
   };
   timezone: string;
+}
+
+export interface SipConfig {
+  enabled: boolean;
+  username: string;
+  password: string;
+  domain: string;
+  proxy: string;
+  proxyHost: string;
+  proxyPort: number;
+  port: number;
+  transport: 'udp' | 'tcp';
+  publicIp: string;
+  localPort: number;
+}
+
+export function parseSipProxyTarget(
+  rawProxy: string | undefined,
+  fallbackHost: string,
+  defaultPort: number
+): { host: string; port: number } {
+  const cleaned = String(rawProxy || '')
+    .trim()
+    .replace(/^sips?:/i, '')
+    .split(';')[0]
+    .trim();
+  if (!cleaned) {
+    return { host: fallbackHost, port: defaultPort };
+  }
+  const bracketMatch = cleaned.match(/^\[([^\]]+)\](?::(\d+))?$/);
+  if (bracketMatch) {
+    const portNum = Number(bracketMatch[2]);
+    return {
+      host: bracketMatch[1],
+      port:
+        Number.isFinite(portNum) && portNum >= 1 && portNum <= 65535
+          ? Math.round(portNum)
+          : defaultPort,
+    };
+  }
+  const colonIdx = cleaned.lastIndexOf(':');
+  if (colonIdx > 0 && cleaned.indexOf(':') === colonIdx) {
+    const host = cleaned.slice(0, colonIdx).trim();
+    const portNum = Number(cleaned.slice(colonIdx + 1).trim());
+    return {
+      host: host || fallbackHost,
+      port:
+        Number.isFinite(portNum) && portNum >= 1 && portNum <= 65535
+          ? Math.round(portNum)
+          : defaultPort,
+    };
+  }
+  return { host: cleaned, port: defaultPort };
 }
 
 function parsePositiveInt(
@@ -95,6 +149,22 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     env.ADMIN_PORTAL_PASSWORD ||
     'admin123'
   ).trim();
+
+  const sipUsername = (env.SIP_USERNAME || '').trim();
+  const sipPassword = (env.SIP_PASSWORD || '').trim();
+  const sipDomain = (env.SIP_DOMAIN || '').trim();
+  const sipPort = parsePositiveInt(env.SIP_PORT, 5060, 1, 65535);
+  const sipProxyRaw = (env.SIP_PROXY || '').trim();
+  const sipProxyTarget = parseSipProxyTarget(sipProxyRaw, sipDomain, sipPort);
+  const sipTransportRaw = (env.SIP_TRANSPORT || 'udp').trim().toLowerCase();
+  const sipTransport: 'udp' | 'tcp' = sipTransportRaw === 'tcp' ? 'tcp' : 'udp';
+  const sipLocalPortRaw = Number((env.SIP_LOCAL_PORT || '0').trim());
+  const sipLocalPort =
+    Number.isFinite(sipLocalPortRaw) &&
+    sipLocalPortRaw >= 1 &&
+    sipLocalPortRaw <= 65535
+      ? Math.round(sipLocalPortRaw)
+      : 0;
 
   return {
     port: parsePositiveInt(env.PORT, 3000, 1, 65535),
@@ -159,6 +229,19 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
         accountSid: (env.TWILIO_ACCOUNT_SID || '').trim(),
         authToken: (env.TWILIO_AUTH_TOKEN || '').trim(),
         phoneNumber: (env.TWILIO_PHONE_NUMBER || '').trim(),
+      },
+      sip: {
+        enabled: Boolean(sipUsername && sipPassword && sipDomain),
+        username: sipUsername,
+        password: sipPassword,
+        domain: sipDomain,
+        proxy: sipProxyRaw,
+        proxyHost: sipProxyTarget.host,
+        proxyPort: sipProxyTarget.port,
+        port: sipPort,
+        transport: sipTransport,
+        publicIp: (env.SIP_PUBLIC_IP || '').trim(),
+        localPort: sipLocalPort,
       },
     },
     externalSync: {

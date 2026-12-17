@@ -240,7 +240,7 @@ export function AdminPortalView({
             return [created, ...prev];
           });
           setActionNotice({
-            message: `New booking saved (${created.source === 'agent_call' ? 'Voice Agent' : created.source === 'followup_call' ? 'Follow-Up Call' : 'Portal'}): ${created.patient_name} on ${created.appointment_date} at ${created.appointment_time}${created.doctor_name ? ` (${created.doctor_name})` : ''}.`,
+            message: `New booking saved (${created.source === 'sip_call' ? 'SIP Call' : created.source === 'agent_call' ? 'Voice Agent' : created.source === 'followup_call' ? 'Follow-Up Call' : 'Portal'}): ${created.patient_name} on ${created.appointment_date} at ${created.appointment_time}${created.doctor_name ? ` (${created.doctor_name})` : ''}.`,
             jumpToDate: created.appointment_date,
           });
           break;
@@ -1297,7 +1297,9 @@ export function AdminPortalView({
                                 ? 'Portal'
                                 : b.source === 'followup_call'
                                   ? 'Follow-up'
-                                  : 'Voice Agent'}
+                                  : b.source === 'sip_call'
+                                    ? 'SIP Call'
+                                    : 'Voice Agent'}
                             </div>
                             {b.no_show_reason && (
                               <div className="text-xs text-amber-800 mt-0.5">

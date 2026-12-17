@@ -240,6 +240,8 @@ export function sourceDisplayLabel(source: BookingRecord['source']): string {
   switch (source) {
     case 'agent_call':
       return 'Call';
+    case 'sip_call':
+      return 'SIP Call';
     case 'portal_manual':
       return 'Portal';
     case 'followup_call':

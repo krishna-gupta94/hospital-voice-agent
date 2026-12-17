@@ -78,7 +78,7 @@ const AppointmentSchema = new Schema<BookingRecord>(
     },
     source: {
       type: String,
-      enum: ['agent_call', 'portal_manual', 'followup_call'],
+      enum: ['agent_call', 'portal_manual', 'followup_call', 'sip_call'],
       default: 'agent_call',
     },
     no_show_reason: { type: String, default: null },
@@ -156,6 +156,7 @@ const CallLogSchema = new Schema<CallLogRecord>(
   {
     session_id: { type: String, required: true, unique: true, index: true },
     mode: { type: String, enum: ['inbound', 'followup'], required: true },
+    call_source: { type: String, default: null },
     model_name: { type: String, default: '' },
     patient_name: { type: String, default: null },
     started_at: { type: String, required: true, index: true },

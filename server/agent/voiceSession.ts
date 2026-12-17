@@ -7,6 +7,7 @@ import type {
 import {
   type ActiveCallSnapshot,
   type BookingRecord,
+  type BookingSource,
   type CallEndReason,
   type CallLogRecord,
   type CallMode,
@@ -2244,6 +2245,8 @@ export class VoiceAgentSession {
           repo: this.repo,
           syncHook: this.syncHook,
           mode: this.mode,
+          bookingSource:
+            this.transport.transportType === 'sip' ? 'sip_call' : 'agent_call',
           followupId: this.followupTask?.id ?? null,
           followupAppointmentId: this.followupTask?.appointment_id ?? null,
           requireCapturedInCall: this.mode === 'inbound',
@@ -2507,6 +2510,8 @@ export class VoiceAgentSession {
           repo: this.repo,
           syncHook: this.syncHook,
           mode: this.mode,
+          bookingSource:
+            this.transport.transportType === 'sip' ? 'sip_call' : 'agent_call',
           requireCapturedInCall: this.mode === 'inbound',
           isReconfirmationRequired: () =>
             this.collectedState.isReconfirmationRequired(),
@@ -3221,6 +3226,12 @@ export class VoiceAgentSession {
     return {
       session_id: this.sessionId,
       mode: this.mode,
+      call_source:
+        this.transport.transportType === 'sip'
+          ? 'sip'
+          : this.transport.transportType === 'exotel'
+            ? 'exotel'
+            : 'browser',
       model_name: this.getModelName(),
       patient_name:
         finalDetails.name || this.followupTask?.patient_name || null,

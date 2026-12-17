@@ -5,7 +5,11 @@ export type BookingStatus =
   | 'cancelled'
   | 'rescheduled';
 
-export type BookingSource = 'agent_call' | 'portal_manual' | 'followup_call';
+export type BookingSource =
+  | 'agent_call'
+  | 'portal_manual'
+  | 'followup_call'
+  | 'sip_call';
 
 export type FollowupStatus =
   | 'none'
@@ -176,6 +180,7 @@ export type CallEndReason =
 export interface CallLogRecord {
   session_id: string;
   mode: CallMode;
+  call_source?: 'browser' | 'exotel' | 'sip' | string;
   model_name: string;
   patient_name: string | null;
   started_at: string;

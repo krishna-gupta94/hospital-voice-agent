@@ -1,6 +1,7 @@
 import { Behavior, Type, type FunctionDeclaration } from '@google/genai';
 import type {
   BookingRecord,
+  BookingSource,
   CallMode,
   CollectedDetails,
   ConversationIntent,
@@ -174,6 +175,7 @@ export interface ToolExecutionContext {
   repo: ClinicDataStore;
   syncHook: BookingSyncHook;
   mode?: CallMode;
+  bookingSource?: BookingSource;
   followupId?: string | null;
   followupAppointmentId?: string | null;
   /**
@@ -810,7 +812,7 @@ export async function executeAgentTool(
         doctor_name: authoritativeDoctor,
         appointment_date: date,
         appointment_time: authoritativeTime,
-        source: 'agent_call' as const,
+        source: ctx.bookingSource ?? ('agent_call' as const),
         full_transcript: ctx.getTranscript(),
       };
 

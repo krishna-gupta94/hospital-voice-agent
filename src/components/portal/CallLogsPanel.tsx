@@ -107,7 +107,11 @@ export function CallLogsPanel({ callLogs }: CallLogsPanelProps) {
                         <div className="text-[11px] text-slate-500 mt-0.5">
                           {log.mode === 'followup'
                             ? 'No-Show Follow-Up'
-                            : 'Inbound Call'}
+                            : log.call_source === 'sip'
+                              ? 'Inbound Call (SIP)'
+                              : log.call_source === 'exotel'
+                                ? 'Inbound Call (Exotel)'
+                                : 'Inbound Call'}
                         </div>
                       </td>
                       <td className="py-3.5 px-4 align-top font-mono text-slate-800 tabular-nums whitespace-nowrap">

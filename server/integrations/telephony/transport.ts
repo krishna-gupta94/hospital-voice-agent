@@ -9,7 +9,7 @@ import type { ServerWsEvent } from '../../../shared/types.ts';
  * resampling inside the bridge) without modifying a single line of core agent logic.
  */
 export interface AudioTransport {
-  readonly transportType: 'browser-ws' | 'exotel' | 'plivo' | 'twilio';
+  readonly transportType: 'browser-ws' | 'exotel' | 'plivo' | 'twilio' | 'sip';
   sendAudioPcm24k(base64Pcm24k: string): void;
   sendEvent(event: ServerWsEvent): void;
   onAudioPcm16k(handler: (base64Pcm16k: string) => void): void;

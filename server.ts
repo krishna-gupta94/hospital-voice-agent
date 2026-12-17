@@ -16,6 +16,7 @@ import { LocalOnlySyncHook } from './server/integrations/sync/syncHook.ts';
 import { BrowserWebSocketTransport } from './server/integrations/telephony/browserWsTransport.ts';
 import { ExotelMediaStreamTransport } from './server/integrations/telephony/exotelStreamTransport.ts';
 import { BrowserTestOutboundBridge } from './server/integrations/telephony/outboundBridge.ts';
+import { SipBridgeService } from './server/integrations/sip/sipBridge.ts';
 import type { AudioTransport } from './server/integrations/telephony/transport.ts';
 import { RealtimeSyncHub } from './server/realtime/syncHub.ts';
 import { NoShowAutoCallScheduler } from './server/scheduler/noShowScheduler.ts';
@@ -130,7 +131,11 @@ async function bootstrap() {
     '/api/portal',
     createPortalRouter({ repo, auth, syncHub, outboundBridge })
   );
-  app.use('/api', createBookingsRouter(repo, config));
+  let sipBridge: SipBridgeService | null = null;
+  app.use(
+    '/api',
+    createBookingsRouter(repo, config, () => sipBridge?.getStatus() ?? null)
+  );
 
   // Create HTTP server so Express and WebSockets share port 3000 cleanly
   const server = http.createServer(app);
@@ -277,6 +282,15 @@ async function bootstrap() {
     }
   });
 
+  if (config.telephony.sip) {
+    sipBridge = new SipBridgeService({
+      sipConfig: config.telephony.sip,
+      onIncomingCall: async (transport) => {
+        await startVoiceSession(transport, { mode: 'inbound', followupId: null });
+      },
+    });
+  }
+
   portalWss.on('connection', (ws) => {
     let authenticated = false;
     let unregister: (() => void) | null = null;
@@ -389,6 +403,7 @@ async function bootstrap() {
       await Promise.allSettled([
         repo.waitForPendingWrites(),
         demoDb.close(),
+        sipBridge?.stop() ?? Promise.resolve(),
       ]);
     } catch (err) {
       console.error('[ClinicVoice] Error finalizing sessions on shutdown:', err);
@@ -416,10 +431,11 @@ async function bootstrap() {
       `[ClinicVoice] Server running on http://localhost:${config.port}`
     );
     console.info(
-      `[ClinicVoice] Model: ${config.geminiLiveModel} | Voice: ${config.geminiLiveVoice} | History: FULL (no compaction) | Transports: /ws/voice, /ws/demo, /ws/exotel | Env: ${config.nodeEnv}`
+      `[ClinicVoice] Model: ${config.geminiLiveModel} | Voice: ${config.geminiLiveVoice} | History: FULL (no compaction) | Transports: /ws/voice, /ws/demo, /ws/exotel, SIP (${config.telephony.sip?.enabled ? config.telephony.sip.transport.toUpperCase() : 'disabled'}) | Env: ${config.nodeEnv}`
     );
     void initMongo();
     void initDemoMongo();
+    void sipBridge?.start();
   });
 }
 

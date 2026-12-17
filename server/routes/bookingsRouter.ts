@@ -8,6 +8,7 @@ import {
   isMongoConnected,
   requireMongoMiddleware,
 } from '../db/mongooseConnection.ts';
+import type { SipRegistrationStatus } from '../integrations/sip/sipBridge.ts';
 
 const VALID_STATUSES: ReadonlySet<string> = new Set<BookingStatus>([
   'booked',
@@ -19,7 +20,8 @@ const VALID_STATUSES: ReadonlySet<string> = new Set<BookingStatus>([
 
 export function createBookingsRouter(
   repo: ClinicDataStore,
-  config: AppConfig
+  config: AppConfig,
+  getSipStatus?: () => SipRegistrationStatus | null
 ): Router {
   const router = Router();
 
@@ -47,6 +49,7 @@ export function createBookingsRouter(
       }
     }
 
+    const sipStatus = getSipStatus?.() ?? null;
     res.json({
       ok: mongoConnected,
       phase: 2,
@@ -61,6 +64,16 @@ export function createBookingsRouter(
       bookingCount,
       activeDoctorCount,
       hospitalName,
+      sip: sipStatus
+        ? {
+            enabled: sipStatus.enabled,
+            registered: sipStatus.registered,
+            domain: sipStatus.domain,
+            transport: sipStatus.transport,
+            activeCallId: sipStatus.activeCallId,
+            lastError: sipStatus.lastError,
+          }
+        : undefined,
     });
   });
 

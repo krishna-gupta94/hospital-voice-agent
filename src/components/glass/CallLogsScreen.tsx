@@ -385,9 +385,19 @@ export function CallLogsScreen({
                         </td>
                         <td
                           title={callerLabel}
-                          className="py-3 px-2 text-slate-800 dark:text-slate-200 max-w-[130px] truncate"
+                          className="py-3 px-2 text-slate-800 dark:text-slate-200 max-w-[140px]"
                         >
-                          {callerLabel}
+                          <div className="truncate">{callerLabel}</div>
+                          {log.call_source === 'sip' && (
+                            <div className="text-[10px] font-medium text-indigo-600 dark:text-indigo-300">
+                              SIP Call
+                            </div>
+                          )}
+                          {log.call_source === 'exotel' && (
+                            <div className="text-[10px] font-medium text-slate-500 dark:text-slate-400">
+                              Exotel
+                            </div>
+                          )}
                         </td>
                         <td className="py-3 px-2 font-mono text-[11px] tabular-nums text-slate-700 dark:text-slate-300 whitespace-nowrap">
                           {formatDurationClock(log.duration_seconds)}

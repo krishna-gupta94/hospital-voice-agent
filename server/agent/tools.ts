@@ -37,6 +37,12 @@ import {
   formatSpokenTimeHindi,
   parseHindiTime,
 } from './hindiTimeParser.ts';
+import {
+  buildClosedDaySpokenMessage,
+  findNextOpenDate,
+  isDateClosed,
+  resolveDoctorCodeFromDirectory,
+} from '../../shared/closedDayGuard.ts';
 
 export function buildAgentFunctionDeclarations(
   settings: HospitalSettings,
@@ -186,6 +192,10 @@ export interface ToolExecutionContext {
   requireCapturedInCall?: boolean;
   /** Returns true when caller changed date/time after confirming and must re-confirm before saving. */
   isReconfirmationRequired?: () => boolean;
+  /** True when live WhatsApp confirmation is configured, enabled in settings, and caller has not opted out. */
+  whatsappConfirmationEnabled?: boolean;
+  /** Optional clock override for deterministic date wording in tests. */
+  now?: Date;
   getTranscript: () => TranscriptEntry[];
   getDetails: () => CollectedDetails;
   setDetails: (next: CollectedDetails) => void;
@@ -242,9 +252,20 @@ export async function executeAgentTool(
           hospital_type: liveSettings.hospital_type || 'hospital',
           services: liveSettings.services,
           clinic_timings: liveSettings.clinic_timings.trim() || 'Offer callback',
-          address: liveSettings.address.trim() || 'Offer callback',
+          address:
+            (liveSettings.hospitalAddress || liveSettings.address || '').trim() ||
+            'Offer callback',
+          landmark: (liveSettings.hospitalLandmark || '').trim() || null,
+          google_maps_link: (liveSettings.googleMapsLink || '').trim() || null,
+          whatsapp_location_available: Boolean(
+            liveSettings.whatsappLocationEnabled !== false &&
+              typeof liveSettings.hospitalLatitude === 'number' &&
+              typeof liveSettings.hospitalLongitude === 'number'
+          ),
           human_callback_number:
             liveSettings.human_callback_number.trim() || null,
+          emergency_number: (liveSettings.emergencyNumber || '').trim() || null,
+          closed_days: liveSettings.closedDays || [],
         },
         summary: `Fetched hospital info for ${name}`,
         bookingsChanged: false,
@@ -470,18 +491,24 @@ export async function executeAgentTool(
           ? ' IMPORTANT: The caller has NOT chosen a time yet — do NOT speak any specific slot time as if chosen by the caller.'
           : '';
 
+        const liveSettings = await ctx.repo.getSettings();
+        const docLeaveDates = (liveSettings.closedDays || []).filter(
+          (c) => !c.doctorCode || (doc.code && c.doctorCode === doc.code)
+        );
         return {
           response: {
             ok: true,
             found: true,
             doctor: {
               doctor_name: doc.doctor_name,
+              code: doc.code || null,
               specializations: doc.specializations_text,
               consultation_days: doc.consultation_days,
               consultation_timings: doc.consultation_timings,
               consultation_fee: doc.consultation_fee,
             },
             booked_slots_today_and_tomorrow: bookedSlots,
+            closed_or_leave_dates: docLeaveDates,
             ...(mismatchedChosenDoctor
               ? {
                   selected_doctor_in_this_call: chosenInCall,
@@ -804,6 +831,71 @@ export async function executeAgentTool(
           ? captured.time.trim()
           : time;
 
+      // HARD GUARD (Prompt 2): NEVER save an appointment on a hospital-closed or doctor-leave day!
+      const liveSettingsForSave = await ctx.repo.getSettings();
+      const activeDoctorsForSave = await ctx.repo.listDoctors({ activeOnly: true });
+      const doctorCodeForSave = resolveDoctorCodeFromDirectory(
+        activeDoctorsForSave,
+        authoritativeDoctor
+      );
+      const closedCheck = isDateClosed(
+        date,
+        liveSettingsForSave.closedDays,
+        doctorCodeForSave
+      );
+      if (closedCheck.closed && closedCheck.scope) {
+        const nextOpenDate = findNextOpenDate(
+          date,
+          liveSettingsForSave.closedDays,
+          closedCheck.scope === 'doctor' ? doctorCodeForSave : undefined
+        );
+        const altDoctor =
+          closedCheck.scope === 'doctor'
+            ? activeDoctorsForSave.find(
+                (d) =>
+                  d.doctor_name.toLowerCase() !== authoritativeDoctor.toLowerCase() &&
+                  !isDateClosed(date, liveSettingsForSave.closedDays, d.code).closed
+              )
+            : undefined;
+        const msgHi = buildClosedDaySpokenMessage({
+          closedDateIso: date,
+          nextOpenDateIso: nextOpenDate,
+          scope: closedCheck.scope,
+          doctorName: authoritativeDoctor,
+          reason: closedCheck.entry?.reason,
+          alternativeDoctorName: altDoctor?.doctor_name,
+          language: 'hindi',
+          now: ctx.now,
+        });
+        const msgEn = buildClosedDaySpokenMessage({
+          closedDateIso: date,
+          nextOpenDateIso: nextOpenDate,
+          scope: closedCheck.scope,
+          doctorName: authoritativeDoctor,
+          reason: closedCheck.entry?.reason,
+          alternativeDoctorName: altDoctor?.doctor_name,
+          language: 'english',
+          now: ctx.now,
+        });
+        return {
+          response: {
+            ok: false,
+            closed_day: true,
+            do_not_confirm: true,
+            scope: closedCheck.scope,
+            closed_date: date,
+            reason: closedCheck.entry?.reason || null,
+            next_open_date: nextOpenDate,
+            readable_next_open_date: formatReadableCalendarDate(nextOpenDate),
+            alternative_doctor_available_that_day: altDoctor?.doctor_name || null,
+            instruction: `CLOSED DAY BLOCK: Do NOT confirm or say booked. Speak plainly and offer the next open day. Hindi: "${msgHi}" English: "${msgEn}"`,
+          },
+          summary: `Blocked save_booking on ${closedCheck.scope}-closed date ${date} (next open: ${nextOpenDate})`,
+          bookingsChanged: false,
+          cached: false,
+        };
+      }
+
       const createInput = {
         patient_name: name,
         age,
@@ -929,7 +1021,9 @@ export async function executeAgentTool(
             spoken_appointment_number_hi: spokenNumberHi,
             spoken_appointment_number_en: spokenNumberEn,
           },
-          instruction: `Booking SAVED (${created.id}). Speak the final confirmation EXACTLY ONCE from these saved details only: ${created.patient_name}, ${created.doctor_name || hospitalName}, ${readableDate} at ${created.appointment_time} (Hindi: "${spokenTimeHi}", English: "${spokenTimeEn}"). Also speak the appointment number in simple words (${spokenNumberHi ? `"${spokenNumberHi}"` : created.id} / ${spokenNumberEn ? `"${spokenNumberEn}"` : created.id}). Do NOT promise any SMS or WhatsApp confirmation message. Then thank the caller and stop.`,
+          instruction: ctx.whatsappConfirmationEnabled
+            ? `Booking SAVED (${created.id}). Speak the final confirmation EXACTLY ONCE from these saved details only: ${created.patient_name}, ${created.doctor_name || hospitalName}, ${readableDate} at ${created.appointment_time} (Hindi: "${spokenTimeHi}", English: "${spokenTimeEn}"). Also speak the appointment number in simple words (${spokenNumberHi ? `"${spokenNumberHi}"` : created.id} / ${spokenNumberEn ? `"${spokenNumberEn}"` : created.id}). Then add this ONE line in Devanagari: "आपके नंबर पर WhatsApp पर confirmation भी भेज दिया जाएगा।" Then thank the caller and stop.`
+            : `Booking SAVED (${created.id}). Speak the final confirmation EXACTLY ONCE from these saved details only: ${created.patient_name}, ${created.doctor_name || hospitalName}, ${readableDate} at ${created.appointment_time} (Hindi: "${spokenTimeHi}", English: "${spokenTimeEn}"). Also speak the appointment number in simple words (${spokenNumberHi ? `"${spokenNumberHi}"` : created.id} / ${spokenNumberEn ? `"${spokenNumberEn}"` : created.id}). Do NOT promise any SMS or WhatsApp confirmation message. Then thank the caller and stop.`,
         },
         summary: `Saved booking ${created.id} for ${created.patient_name} (${created.appointment_date} at ${created.appointment_time})`,
         booking: created,
@@ -1133,6 +1227,63 @@ export async function executeAgentTool(
               'Booking id, a valid calendar new_date (YYYY-MM-DD), and new_time are required to reschedule.',
           },
           summary: 'Validation: missing id, valid new_date, or new_time',
+          bookingsChanged: false,
+          cached: false,
+        };
+      }
+
+      // HARD GUARD (Prompt 2): NEVER reschedule onto a hospital-closed or doctor-leave day!
+      const liveSettingsForUpdate = await ctx.repo.getSettings();
+      const activeDoctorsForUpdate = await ctx.repo.listDoctors({ activeOnly: true });
+      const targetApptForUpdate = await ctx.repo.getAppointmentById(id);
+      const effectiveDoctorName =
+        doctorName || targetApptForUpdate?.doctor_name || '';
+      const doctorCodeForUpdate = resolveDoctorCodeFromDirectory(
+        activeDoctorsForUpdate,
+        effectiveDoctorName
+      );
+      const closedCheckUpdate = isDateClosed(
+        newDate,
+        liveSettingsForUpdate.closedDays,
+        doctorCodeForUpdate
+      );
+      if (closedCheckUpdate.closed && closedCheckUpdate.scope) {
+        const nextOpenDate = findNextOpenDate(
+          newDate,
+          liveSettingsForUpdate.closedDays,
+          closedCheckUpdate.scope === 'doctor' ? doctorCodeForUpdate : undefined
+        );
+        const msgHi = buildClosedDaySpokenMessage({
+          closedDateIso: newDate,
+          nextOpenDateIso: nextOpenDate,
+          scope: closedCheckUpdate.scope,
+          doctorName: effectiveDoctorName,
+          reason: closedCheckUpdate.entry?.reason,
+          language: 'hindi',
+          now: ctx.now,
+        });
+        const msgEn = buildClosedDaySpokenMessage({
+          closedDateIso: newDate,
+          nextOpenDateIso: nextOpenDate,
+          scope: closedCheckUpdate.scope,
+          doctorName: effectiveDoctorName,
+          reason: closedCheckUpdate.entry?.reason,
+          language: 'english',
+          now: ctx.now,
+        });
+        return {
+          response: {
+            ok: false,
+            closed_day: true,
+            do_not_confirm: true,
+            scope: closedCheckUpdate.scope,
+            closed_date: newDate,
+            reason: closedCheckUpdate.entry?.reason || null,
+            next_open_date: nextOpenDate,
+            readable_next_open_date: formatReadableCalendarDate(nextOpenDate),
+            instruction: `CLOSED DAY BLOCK: Do NOT confirm or say rescheduled. Hindi: "${msgHi}" English: "${msgEn}"`,
+          },
+          summary: `Blocked update_booking on ${closedCheckUpdate.scope}-closed date ${newDate} (next open: ${nextOpenDate})`,
           bookingsChanged: false,
           cached: false,
         };

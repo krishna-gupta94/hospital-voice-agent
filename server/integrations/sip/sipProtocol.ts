@@ -30,6 +30,27 @@ export interface ParsedSdpOffer {
   telephoneEventPt: number | null;
 }
 
+export interface ParsedSdpIceOffer {
+  isIceOffer: boolean;
+  remoteIceUfrag: string;
+  remoteIcePwd: string;
+  hasBundle: boolean;
+  hasRtcpMux: boolean;
+}
+
+export interface BuildSdpIceAnswerOptions {
+  iceUfrag: string;
+  icePwd: string;
+  hostCandidateIp: string;
+  hostCandidatePort: number;
+  srflxCandidateIp?: string;
+  srflxCandidatePort?: number;
+  srflxRelAddr?: string;
+  srflxRelPort?: number;
+  includeBundle?: boolean;
+  includeRtcpMux?: boolean;
+}
+
 const COMPACT_HEADER_MAP: Record<string, string> = {
   i: 'call-id',
   m: 'contact',
@@ -369,8 +390,73 @@ export function buildDigestAuthorizationHeader(params: {
 }
 
 /**
+ * Generates RFC 8839 / RFC 8445 compliant ICE credentials (`ice-ufrag` >= 4 chars,
+ * `ice-pwd` >= 22 chars) using strictly valid `ice-char` characters `[A-Za-z0-9+/]`.
+ */
+export function generateIceCredentials(): { iceUfrag: string; icePwd: string } {
+  return {
+    iceUfrag: crypto.randomBytes(6).toString('base64'),
+    icePwd: crypto.randomBytes(18).toString('base64'),
+  };
+}
+
+/**
+ * Extracts ICE, BUNDLE, and rtcp-mux attributes from an incoming SDP offer.
+ */
+export function parseSdpIceOffer(sdp: string): ParsedSdpIceOffer {
+  const lines = sdp
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  let inAudioSection = false;
+  let seenMediaLine = false;
+  let sessionIceUfrag = '';
+  let sessionIcePwd = '';
+  let mediaIceUfrag = '';
+  let mediaIcePwd = '';
+  let hasBundle = false;
+  let hasRtcpMux = false;
+
+  for (const line of lines) {
+    if (line.startsWith('m=')) {
+      seenMediaLine = true;
+      inAudioSection = line.startsWith('m=audio ');
+      continue;
+    }
+
+    if (!seenMediaLine && /^a=group:BUNDLE\b/i.test(line)) {
+      hasBundle = true;
+    } else if (line.startsWith('a=ice-ufrag:')) {
+      const val = line.slice('a=ice-ufrag:'.length).trim();
+      if (inAudioSection) mediaIceUfrag = val;
+      else if (!seenMediaLine) sessionIceUfrag = val;
+    } else if (line.startsWith('a=ice-pwd:')) {
+      const val = line.slice('a=ice-pwd:'.length).trim();
+      if (inAudioSection) mediaIcePwd = val;
+      else if (!seenMediaLine) sessionIcePwd = val;
+    } else if ((inAudioSection || !seenMediaLine) && /^a=rtcp-mux\b/i.test(line)) {
+      hasRtcpMux = true;
+    }
+  }
+
+  const remoteIceUfrag = mediaIceUfrag || sessionIceUfrag;
+  const remoteIcePwd = mediaIcePwd || sessionIcePwd;
+
+  return {
+    isIceOffer: remoteIceUfrag.length > 0,
+    remoteIceUfrag,
+    remoteIcePwd,
+    hasBundle,
+    hasRtcpMux,
+  };
+}
+
+/**
  * Parses an incoming SDP offer to extract remote RTP IP, port, and supported
  * G.711 codec (PCMA = PT 8 or PCMU = PT 0).
+ * Supports IPv6 session addresses (`c=IN IP6`) by falling back to IPv4 ICE candidates
+ * or the IPv6 address when no `c=IN IP4` line is present.
  */
 export function parseSdpAudioOffer(sdp: string): ParsedSdpOffer | null {
   const lines = sdp
@@ -378,24 +464,33 @@ export function parseSdpAudioOffer(sdp: string): ParsedSdpOffer | null {
     .map((l) => l.trim())
     .filter(Boolean);
 
-  let sessionIp = '';
-  let mediaIp = '';
+  let sessionIp4 = '';
+  let sessionIp6 = '';
+  let mediaIp4 = '';
+  let mediaIp6 = '';
   let inAudioSection = false;
+  let seenMediaLine = false;
   let mediaPort = 0;
   let offeredPts: number[] = [];
   const rtpmap = new Map<number, string>();
+  let bestCandidateIpv4: { ip: string; port: number; priority: number } | null = null;
 
   for (const line of lines) {
     if (line.startsWith('c=IN IP4 ')) {
       const ip = line.slice('c=IN IP4 '.length).split('/')[0].trim();
-      if (inAudioSection) mediaIp = ip;
-      else sessionIp = ip;
+      if (inAudioSection) mediaIp4 = ip;
+      else if (!seenMediaLine) sessionIp4 = ip;
+    } else if (line.startsWith('c=IN IP6 ')) {
+      const ip = line.slice('c=IN IP6 '.length).split('/')[0].trim();
+      if (inAudioSection) mediaIp6 = ip;
+      else if (!seenMediaLine) sessionIp6 = ip;
     } else if (line.startsWith('m=')) {
+      seenMediaLine = true;
       if (line.startsWith('m=audio ')) {
         inAudioSection = true;
         const tokens = line.slice('m=audio '.length).trim().split(/\s+/);
         mediaPort = Number.parseInt(tokens[0] || '0', 10) || 0;
-        // tokens[1] is proto (RTP/AVP or RTP/SAVP)
+        // tokens[1] is proto (RTP/AVP, RTP/SAVP, UDP/TLS/RTP/SAVPF, etc.)
         offeredPts = tokens
           .slice(2)
           .map((t) => Number.parseInt(t, 10))
@@ -408,11 +503,29 @@ export function parseSdpAudioOffer(sdp: string): ParsedSdpOffer | null {
       if (m) {
         rtpmap.set(Number(m[1]), m[2].toUpperCase());
       }
+    } else if (inAudioSection && line.startsWith('a=candidate:')) {
+      const m = line.match(
+        /^a=candidate:\S+\s+1\s+UDP\s+(\d+)\s+(\d+\.\d+\.\d+\.\d+)\s+(\d+)\s+typ\s+\S+/i
+      );
+      if (m) {
+        const priority = Number.parseInt(m[1], 10) || 0;
+        const ip = m[2];
+        const port = Number.parseInt(m[3], 10) || 0;
+        if (
+          ip !== '0.0.0.0' &&
+          port > 0 &&
+          (!bestCandidateIpv4 || priority > bestCandidateIpv4.priority)
+        ) {
+          bestCandidateIpv4 = { ip, port, priority };
+        }
+      }
     }
   }
 
-  const connectionIp = mediaIp || sessionIp;
-  if (!connectionIp || !mediaPort || offeredPts.length === 0) {
+  const connectionIp =
+    mediaIp4 || sessionIp4 || bestCandidateIpv4?.ip || mediaIp6 || sessionIp6;
+  const effectivePort = mediaPort || bestCandidateIpv4?.port || 0;
+  if (!connectionIp || !effectivePort || offeredPts.length === 0) {
     return null;
   }
 
@@ -443,7 +556,7 @@ export function parseSdpAudioOffer(sdp: string): ParsedSdpOffer | null {
 
   return {
     connectionIp,
-    mediaPort,
+    mediaPort: effectivePort,
     codec: selectedCodec,
     payloadType: selectedPt,
     telephoneEventPt,
@@ -457,6 +570,7 @@ export function buildSdpAudioAnswer(params: {
   payloadType: number;
   telephoneEventPt?: number | null;
   sessionId?: string;
+  ice?: BuildSdpIceAnswerOptions | null;
 }): string {
   const sid = params.sessionId || `${Math.floor(Date.now() / 1000)}`;
   const codecName = params.codec === 'PCMA' ? 'PCMA' : 'PCMU';
@@ -471,14 +585,54 @@ export function buildSdpAudioAnswer(params: {
     's=DentLine Voice Receptionist',
     `c=IN IP4 ${params.publicIp}`,
     't=0 0',
+  ];
+
+  if (params.ice) {
+    lines.push('a=ice-lite');
+    if (params.ice.includeBundle) {
+      lines.push('a=group:BUNDLE audio');
+    }
+  }
+
+  lines.push(
     `m=audio ${params.rtpPort} RTP/AVP ${formats}`,
     `a=rtpmap:${params.payloadType} ${codecName}/8000`,
-    'a=ptime:20',
-  ];
+    'a=ptime:20'
+  );
   if (params.telephoneEventPt !== null && params.telephoneEventPt !== undefined) {
     lines.push(`a=rtpmap:${params.telephoneEventPt} telephone-event/8000`);
     lines.push(`a=fmtp:${params.telephoneEventPt} 0-16`);
   }
   lines.push('a=sendrecv');
+
+  if (params.ice) {
+    if (params.ice.includeBundle) {
+      lines.push('a=mid:0');
+    }
+    if (params.ice.includeRtcpMux) {
+      lines.push('a=rtcp-mux');
+    }
+    lines.push(`a=ice-ufrag:${params.ice.iceUfrag}`);
+    lines.push(`a=ice-pwd:${params.ice.icePwd}`);
+    lines.push(
+      `a=candidate:1 1 UDP 2130706431 ${params.ice.hostCandidateIp} ${params.ice.hostCandidatePort} typ host`
+    );
+    if (
+      params.ice.srflxCandidateIp &&
+      params.ice.srflxCandidatePort &&
+      (params.ice.srflxCandidateIp !== params.ice.hostCandidateIp ||
+        params.ice.srflxCandidatePort !== params.ice.hostCandidatePort ||
+        (params.ice.srflxRelAddr &&
+          params.ice.srflxRelAddr !== params.ice.srflxCandidateIp))
+    ) {
+      const raddr = params.ice.srflxRelAddr || params.ice.hostCandidateIp;
+      const rport = params.ice.srflxRelPort || params.ice.hostCandidatePort;
+      lines.push(
+        `a=candidate:2 1 UDP 1694498815 ${params.ice.srflxCandidateIp} ${params.ice.srflxCandidatePort} typ srflx raddr ${raddr} rport ${rport}`
+      );
+    }
+    lines.push('a=end-of-candidates');
+  }
+
   return `${lines.join('\r\n')}\r\n`;
 }

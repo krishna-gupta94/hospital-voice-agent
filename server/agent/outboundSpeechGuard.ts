@@ -129,6 +129,9 @@ export interface OutboundSpeechGuardInput {
   confirmationLocked: boolean;
   pendingChangeField?: LockableField | null;
   hospitalCallbackNumber?: string;
+  hospitalEmergencyNumber?: string;
+  isEmergencyTurn?: boolean;
+  isLocationTurn?: boolean;
   isSlotConflictTurn?: boolean;
   /** True while validating incremental streaming outputTranscription chunks (before turnComplete). */
   isStreaming?: boolean;
@@ -140,6 +143,8 @@ export interface OutboundSpeechGuardInput {
   pendingTimeClarification?: PendingTimeClarification | null;
   /** Non-empty when awaiting caller confirmation of digit-by-digit phone readback. */
   pendingPhoneReadbackConfirm?: string;
+  /** True only when live WhatsApp booking confirmation is enabled and caller has not opted out. */
+  whatsappConfirmationEnabled?: boolean;
   now?: Date;
 }
 
@@ -266,7 +271,8 @@ export function mapLockableFieldToIntakeStep(
  */
 export function extractPhoneDigitSequences(
   rawText: string,
-  hospitalCallbackNumber = ''
+  hospitalCallbackNumber = '',
+  hospitalEmergencyNumber = ''
 ): string[] {
   const ascii = toAsciiDigits(rawText);
   if (!ascii) return [];
@@ -288,6 +294,8 @@ export function extractPhoneDigitSequences(
 
   const allowedCallback = normalizePhoneDigits(toAsciiDigits(hospitalCallbackNumber));
   const rawCallbackDigits = toAsciiDigits(hospitalCallbackNumber).replace(/\D/g, '');
+  const allowedEmergency = normalizePhoneDigits(toAsciiDigits(hospitalEmergencyNumber));
+  const rawEmergencyDigits = toAsciiDigits(hospitalEmergencyNumber).replace(/\D/g, '');
 
   const matches = scrubbed.match(/(?:\+?\d[\d\s\-.,]{4,}\d|\d{6,})/g) ?? [];
   const results: string[] = [];
@@ -295,10 +303,12 @@ export function extractPhoneDigitSequences(
   for (const m of matches) {
     const digitsOnly = m.replace(/\D/g, '');
     if (digitsOnly.length < 6) continue;
-    // Ignore sequences that match the hospital's own callback/reception number
+    // Ignore sequences that match the hospital's own callback/emergency numbers
     if (
       (allowedCallback && normalizePhoneDigits(digitsOnly) === allowedCallback) ||
-      (rawCallbackDigits.length >= 6 && digitsOnly === rawCallbackDigits)
+      (rawCallbackDigits.length >= 6 && digitsOnly === rawCallbackDigits) ||
+      (allowedEmergency && normalizePhoneDigits(digitsOnly) === allowedEmergency) ||
+      (rawEmergencyDigits.length >= 6 && digitsOnly === rawEmergencyDigits)
     ) {
       continue;
     }
@@ -391,6 +401,11 @@ export function validateOutboundSpeech(
     return { allowed: true, askedStep: null };
   }
 
+  // Emergency guidance and location help turns must NOT be blocked by booking step/readback guards
+  if (input.isEmergencyTurn || input.isLocationTurn) {
+    return { allowed: true, askedStep: null };
+  }
+
   const askedStep = detectAskedFieldInAgentText(text);
   const now = input.now ?? new Date();
   const expectedPhone = normalizePhoneDigits(
@@ -464,7 +479,10 @@ export function validateOutboundSpeech(
     };
   }
 
-  if (UNSENT_CONFIRMATION_PROMISE_CUE.test(text)) {
+  if (
+    UNSENT_CONFIRMATION_PROMISE_CUE.test(text) &&
+    !(input.whatsappConfirmationEnabled && input.savedBooking)
+  ) {
     return {
       allowed: false,
       reason: 'unsent_confirmation_promise',
@@ -493,7 +511,8 @@ export function validateOutboundSpeech(
 
   const spokenPhoneSeqs = extractPhoneDigitSequences(
     text,
-    input.hospitalCallbackNumber
+    input.hospitalCallbackNumber,
+    input.hospitalEmergencyNumber
   );
   if (spokenPhoneSeqs.length > 0) {
     if (allowedPhones.size === 0) {

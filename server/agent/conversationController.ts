@@ -46,6 +46,9 @@ export interface OutboundGuardContextSnapshot {
   foundBookings?: readonly BookingRecord[];
   lockedFields: ReadonlySet<LockableField>;
   hospitalCallbackNumber?: string;
+  hospitalEmergencyNumber?: string;
+  isEmergencyTurn?: boolean;
+  isLocationTurn?: boolean;
   isSlotConflictTurn?: boolean;
   lastCallerInvalidPhoneDigits?: string;
   pendingTimeClarification?: PendingTimeClarification | null;
@@ -1360,6 +1363,9 @@ export class ConversationController {
           confirmationLocked: this.confirmationLocked,
           pendingChangeField: this.pendingChangeField,
           hospitalCallbackNumber: this.guardContext.hospitalCallbackNumber,
+          hospitalEmergencyNumber: this.guardContext.hospitalEmergencyNumber,
+          isEmergencyTurn: this.guardContext.isEmergencyTurn,
+          isLocationTurn: this.guardContext.isLocationTurn,
           isSlotConflictTurn: this.guardContext.isSlotConflictTurn,
           lastCallerInvalidPhoneDigits: this.guardContext.lastCallerInvalidPhoneDigits,
           clarificationUsedForStep: this.clarificationUsedForStep,

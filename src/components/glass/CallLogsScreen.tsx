@@ -87,6 +87,25 @@ const END_REASON_META: Record<
   },
 };
 
+const EMERGENCY_LABELS: Record<string, string> = {
+  heart: 'Heart / Chest Pain',
+  stroke_brain: 'Brain / Stroke / Unconscious',
+  breathing_choking: 'Breathing / Choking',
+  trauma_accident: 'Trauma / Accident',
+  bleeding: 'Severe Bleeding',
+  burns: 'Burns / Fire',
+  poisoning_bites: 'Poisoning / Bite / Shock',
+  fits: 'Fits / Seizures',
+  pregnancy: 'Pregnancy Emergency',
+  other_critical: 'Critical / Urgent',
+  general_emergency: 'Emergency',
+};
+
+function formatEmergencyCategory(category?: string | null): string {
+  if (!category) return 'Emergency';
+  return EMERGENCY_LABELS[category] ?? category.replace(/_/g, ' ');
+}
+
 export function CallLogsScreen({
   callLogs,
   appointments,
@@ -409,6 +428,25 @@ export function CallLogsScreen({
                             >
                               {meta.label}
                             </span>
+                            {log.emergencyDetected && (
+                              <span
+                                data-testid={`emergency-badge-${log.session_id}`}
+                                title={
+                                  log.emergencyPhrase
+                                    ? `Emergency (${formatEmergencyCategory(log.emergencyCategory)}): "${log.emergencyPhrase}"`
+                                    : formatEmergencyCategory(log.emergencyCategory)
+                                }
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-semibold bg-red-600/20 text-red-700 dark:text-red-300 border border-red-500/45"
+                              >
+                                <AlertTriangle
+                                  className="w-3 h-3 shrink-0"
+                                  aria-hidden="true"
+                                />
+                                <span>
+                                  Emergency · {formatEmergencyCategory(log.emergencyCategory)}
+                                </span>
+                              </span>
+                            )}
                             {log.recording_objection && (
                               <span
                                 title={log.recording_objection_note || undefined}
@@ -552,6 +590,28 @@ export function CallLogsScreen({
                   </dd>
                 </div>
               </dl>
+
+              {selectedLog.emergencyDetected && (
+                <div
+                  role="alert"
+                  className="p-3 rounded-xl bg-red-600/15 border border-red-500/40 text-xs text-red-800 dark:text-red-200 space-y-1"
+                >
+                  <div className="font-semibold flex items-center gap-1.5">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                    <span>
+                      Emergency Detected — {formatEmergencyCategory(selectedLog.emergencyCategory)}
+                    </span>
+                  </div>
+                  {selectedLog.emergencyPhrase && (
+                    <div className="opacity-90">
+                      Matched phrase: &ldquo;{selectedLog.emergencyPhrase}&rdquo;
+                    </div>
+                  )}
+                  <div className="text-[11px] opacity-80">
+                    Emergency guidance was spoken immediately. Manual staff follow-up recommended.
+                  </div>
+                </div>
+              )}
 
               {selectedLog.recording_objection && (
                 <div className="p-3 rounded-xl bg-amber-500/12 border border-amber-500/30 text-xs text-amber-800 dark:text-amber-200">

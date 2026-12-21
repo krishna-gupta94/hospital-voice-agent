@@ -59,7 +59,18 @@ export interface AppConfig {
     googleSheetsSpreadsheetId: string;
     googleSheetsRange: string;
   };
+  whatsapp?: WhatsAppConfig;
   timezone: string;
+}
+
+export interface WhatsAppConfig {
+  enabled: boolean;
+  phoneNumberId: string;
+  accessToken: string;
+  verifyToken: string;
+  appSecret: string;
+  apiVersion: string;
+  reviewTemplateCategory: 'UTILITY' | 'MARKETING';
 }
 
 export interface SipConfig {
@@ -74,6 +85,8 @@ export interface SipConfig {
   transport: 'udp' | 'tcp';
   publicIp: string;
   localPort: number;
+  rtpPortMin: number;
+  rtpPortMax: number;
 }
 
 export function parseSipProxyTarget(
@@ -165,6 +178,21 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     sipLocalPortRaw <= 65535
       ? Math.round(sipLocalPortRaw)
       : 0;
+  const parsedRtpMin = parsePositiveInt(env.SIP_RTP_PORT_MIN, 10000, 1, 65535);
+  const parsedRtpMax = parsePositiveInt(env.SIP_RTP_PORT_MAX, 20000, 1, 65535);
+  const sipRtpPortMin = Math.min(parsedRtpMin, parsedRtpMax);
+  const sipRtpPortMax = Math.max(parsedRtpMin, parsedRtpMax);
+
+  const waPhoneNumberId = (env.WHATSAPP_PHONE_NUMBER_ID || '').trim();
+  const waAccessToken = (env.WHATSAPP_ACCESS_TOKEN || '').trim();
+  const waVerifyToken = (env.WHATSAPP_VERIFY_TOKEN || '').trim();
+  const waAppSecret = (env.WHATSAPP_APP_SECRET || '').trim();
+  const waApiVersion = (env.WHATSAPP_API_VERSION || 'v21.0').trim() || 'v21.0';
+  const waReviewCatRaw = (env.WHATSAPP_REVIEW_TEMPLATE_CATEGORY || 'UTILITY')
+    .trim()
+    .toUpperCase();
+  const waReviewTemplateCategory: 'UTILITY' | 'MARKETING' =
+    waReviewCatRaw === 'MARKETING' ? 'MARKETING' : 'UTILITY';
 
   return {
     port: parsePositiveInt(env.PORT, 3000, 1, 65535),
@@ -242,12 +270,23 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
         transport: sipTransport,
         publicIp: (env.SIP_PUBLIC_IP || '').trim(),
         localPort: sipLocalPort,
+        rtpPortMin: sipRtpPortMin,
+        rtpPortMax: sipRtpPortMax,
       },
     },
     externalSync: {
       googleCalendarId: (env.GOOGLE_CALENDAR_ID || '').trim(),
       googleSheetsSpreadsheetId: (env.GOOGLE_SHEETS_SPREADSHEET_ID || '').trim(),
       googleSheetsRange: (env.GOOGLE_SHEETS_RANGE || '').trim(),
+    },
+    whatsapp: {
+      enabled: Boolean(waPhoneNumberId && waAccessToken && waVerifyToken),
+      phoneNumberId: waPhoneNumberId,
+      accessToken: waAccessToken,
+      verifyToken: waVerifyToken,
+      appSecret: waAppSecret,
+      apiVersion: waApiVersion,
+      reviewTemplateCategory: waReviewTemplateCategory,
     },
     timezone: (env.CLINIC_TIMEZONE || 'Asia/Kolkata').trim(),
   };

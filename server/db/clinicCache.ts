@@ -622,6 +622,28 @@ export class CachedClinicDataStore implements ClinicDataStore {
     return cancelled;
   }
 
+  async updateAppointmentMeta(
+    id: string,
+    patch: Partial<{
+      reminderSentAt: string | null;
+      patientConfirmed: boolean;
+      patientConfirmedAt: string | null;
+      cancelledVia: 'voice' | 'admin' | 'whatsapp' | null;
+      needsReschedule: boolean;
+    }>
+  ): Promise<BookingRecord | null> {
+    const updated = this.base.updateAppointmentMeta
+      ? await this.base.updateAppointmentMeta(id, patch)
+      : null;
+    if (updated && this.appointmentsCache) {
+      this.appointmentsCache = sortAppointments([
+        ...this.appointmentsCache.filter((b) => b.id !== updated.id),
+        updated,
+      ]);
+    }
+    return updated;
+  }
+
   async saveNoShowReason(
     appointmentId: string,
     reason: string,

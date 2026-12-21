@@ -17,15 +17,18 @@ import {
   extractSipUriFromHeader,
   extractTagParam,
   extractSipTcpFrames,
+  generateIceCredentials,
   getHeader,
   getHeaderValues,
   parseCseq,
   parseDigestChallenge,
   parseSdpAudioOffer,
+  parseSdpIceOffer,
   parseSipMessage,
   parseViaRportAndReceived,
   serializeSipRequest,
   serializeSipResponse,
+  type BuildSdpIceAnswerOptions,
   type SipMessage,
 } from './sipProtocol.ts';
 
@@ -81,6 +84,9 @@ interface ActiveSipDialog {
   ended: boolean;
   remoteSourceHost: string;
   remoteSourcePort: number;
+  advertisedMediaIp?: string;
+  advertisedMediaPort?: number;
+  iceAnswer?: BuildSdpIceAnswerOptions | null;
 }
 
 function makeBranch(): string {
@@ -783,11 +789,14 @@ export class SipBridgeService {
       const offer = parseSdpAudioOffer(req.body);
       if (offer && this.activeDialog.answered) {
         const sdp = buildSdpAudioAnswer({
-          publicIp: this.advertisedIp,
-          rtpPort: this.activeDialog.transport.getLocalPort(),
+          publicIp: this.activeDialog.advertisedMediaIp || this.advertisedIp,
+          rtpPort:
+            this.activeDialog.advertisedMediaPort ||
+            this.activeDialog.transport.getLocalPort(),
           codec: this.activeDialog.transport.codec,
           payloadType: this.activeDialog.transport.payloadType,
           telephoneEventPt: offer.telephoneEventPt,
+          ice: this.activeDialog.iceAnswer ?? null,
         });
         const contact = `<sip:${this.cfg.username}@${this.advertisedIp}:${this.advertisedPort};transport=${this.cfg.transport}>`;
         await this.sendSimpleResponse(
@@ -845,12 +854,15 @@ export class SipBridgeService {
       return;
     }
 
+    const iceOffer = parseSdpIceOffer(req.body);
+    const localIceCreds = iceOffer.isIceOffer ? generateIceCredentials() : null;
+
     this.startingCall = true;
     let rtpTransport: SipRtpAudioTransport | null = null;
 
     try {
       console.info(
-        `[SIP] Incoming call | callId=${callId} | from=${callerUri} | offeredCodec=${offer.codec} (${offer.payloadType}) | remoteRtp=${offer.connectionIp}:${offer.mediaPort}`
+        `[SIP] Incoming call | callId=${callId} | from=${callerUri} | offeredCodec=${offer.codec} (${offer.payloadType}) | remoteRtp=${offer.connectionIp}:${offer.mediaPort} | ice=${iceOffer.isIceOffer ? 'ice-lite' : 'none'}`
       );
 
       rtpTransport = new SipRtpAudioTransport({
@@ -859,6 +871,11 @@ export class SipBridgeService {
         payloadType: offer.payloadType,
         remoteEndpoint: { host: offer.connectionIp, port: offer.mediaPort },
         publicIpOverride: this.cfg.publicIp || this.advertisedIp,
+        rtpPortMin: this.cfg.rtpPortMin,
+        rtpPortMax: this.cfg.rtpPortMax,
+        iceUfrag: localIceCreds?.iceUfrag,
+        icePwd: localIceCreds?.icePwd,
+        remoteIceUfrag: iceOffer.remoteIceUfrag,
         onHangupRequested: () => {
           void this.handleAgentInitiatedHangup(callId);
         },
@@ -911,12 +928,32 @@ export class SipBridgeService {
         return;
       }
 
+      const iceAnswer: BuildSdpIceAnswerOptions | null = localIceCreds
+        ? {
+            iceUfrag: localIceCreds.iceUfrag,
+            icePwd: localIceCreds.icePwd,
+            hostCandidateIp: mediaEndpoint.ip,
+            hostCandidatePort: mediaEndpoint.localPort,
+            srflxCandidateIp: mediaEndpoint.stunIp,
+            srflxCandidatePort: mediaEndpoint.stunPort,
+            srflxRelAddr: mediaEndpoint.localIp,
+            srflxRelPort: mediaEndpoint.localPort,
+            includeBundle: iceOffer.hasBundle,
+            includeRtcpMux: iceOffer.hasRtcpMux,
+          }
+        : null;
+
+      dialog.advertisedMediaIp = mediaEndpoint.ip;
+      dialog.advertisedMediaPort = mediaEndpoint.port;
+      dialog.iceAnswer = iceAnswer;
+
       const sdpAnswer = buildSdpAudioAnswer({
         publicIp: mediaEndpoint.ip,
         rtpPort: mediaEndpoint.port,
         codec: offer.codec,
         payloadType: offer.payloadType,
         telephoneEventPt: offer.telephoneEventPt,
+        ice: iceAnswer,
       });
 
       const localContact = `<sip:${this.cfg.username}@${this.advertisedIp}:${this.advertisedPort};transport=${this.cfg.transport}>`;
@@ -937,10 +974,10 @@ export class SipBridgeService {
       dialog.answered = true;
 
       console.info(
-        `[SIP] Call answered | callId=${callId} | from=${callerUri} | codec=${offer.codec}/8000 | localRtp=${mediaEndpoint.ip}:${mediaEndpoint.port} (localPort=${mediaEndpoint.localPort}) -> remoteRtp=${offer.connectionIp}:${offer.mediaPort}`
+        `[SIP] Call answered | callId=${callId} | from=${callerUri} | codec=${offer.codec}/8000 | localRtp=${mediaEndpoint.ip}:${mediaEndpoint.port} (localPort=${mediaEndpoint.localPort}) -> remoteRtp=${offer.connectionIp}:${offer.mediaPort} | ice=${iceAnswer ? 'ice-lite' : 'none'}`
       );
 
-      // Punch NAT pinhole immediately with silence packet
+      // Punch NAT pinhole immediately and maintain 500 ms keepalive silence
       rtpTransport.sendNatKeepaliveSilence();
 
       // Start the standard VoiceAgentSession (same prompt, guards, MongoDB, Gemini Live!)

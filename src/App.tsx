@@ -31,6 +31,7 @@ import { DoctorsScreen } from './components/glass/DoctorsScreen';
 import { CallLogsScreen } from './components/glass/CallLogsScreen';
 import { SavedBookingsScreen } from './components/glass/SavedBookingsScreen';
 import { NoShowScreen } from './components/glass/NoShowScreen';
+import { WhatsAppScreen } from './components/glass/WhatsAppScreen';
 import {
   SettingsScreen,
   type SystemHealthInfo,
@@ -626,6 +627,7 @@ export default function App() {
             token={token}
             appointments={appointments}
             doctors={doctors}
+            settings={settings ?? undefined}
             onRefresh={fetchDashboard}
             onSelectTranscript={setSelectedTranscript}
             onNotify={showToast}
@@ -702,6 +704,11 @@ export default function App() {
             onRefresh={fetchDashboard}
             onNotify={showToast}
           />
+        )}
+
+        {/* Screen 7b: WhatsApp Logs, Opt-Outs & Return Coupons (NO COSTS) */}
+        {activeSection === 'whatsapp' && (
+          <WhatsAppScreen token={token} onNotify={showToast} />
         )}
 
         {/* Screen 8: Settings — Hospital & System */}

@@ -1755,6 +1755,13 @@ export class CallCollectedState {
     return JSON.stringify(this.details) !== before;
   }
 
+  /** Clear a rejected closed/leave date so the caller can pick the next open date. */
+  clearDateForClosedDay(): void {
+    this.details = { ...this.details, date: '', confirmed: false };
+    this.lockedFields.delete('date');
+    this.reconfirmationRequired = false;
+  }
+
   /**
    * Immediately updates the single source of truth from a caller utterance.
    * Returns `{ changed, newlyCaptured }` so the server can push `{ type: 'details' }`

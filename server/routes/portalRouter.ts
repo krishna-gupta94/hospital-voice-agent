@@ -1,14 +1,20 @@
 import { Router } from 'express';
-import type { BookingStatus } from '../../shared/types.ts';
+import type { BookingStatus, DoctorNoticeType, WhatsAppFlowType } from '../../shared/types.ts';
 import type {
   ClinicDataStore,
   UpdateHospitalSettingsInput,
 } from '../db/clinicRepository.ts';
 import { requireMongoMiddleware } from '../db/mongooseConnection.ts';
 import type { OutboundCallBridge } from '../integrations/telephony/outboundBridge.ts';
+import type { WhatsAppService } from '../integrations/whatsapp/whatsappService.ts';
+import {
+  isValidHttpsReviewUrl,
+  maskPhoneNumber,
+} from '../integrations/whatsapp/templates.ts';
 import type { RealtimeSyncHub } from '../realtime/syncHub.ts';
 import { computeCallCostSummary } from '../agent/geminiCostTracker.ts';
 import { formatLocalDateIso } from '../storage/slotUtils.ts';
+import { sanitizeClosedDays } from '../../shared/closedDayGuard.ts';
 import type { PortalAuthService } from './portalAuth.ts';
 
 const ALLOWED_PORTAL_STATUSES: ReadonlySet<BookingStatus> = new Set([
@@ -24,10 +30,11 @@ export interface PortalRouterOptions {
   auth: PortalAuthService;
   syncHub: RealtimeSyncHub;
   outboundBridge: OutboundCallBridge;
+  whatsappService?: WhatsAppService | null;
 }
 
 export function createPortalRouter(options: PortalRouterOptions): Router {
-  const { repo, auth, syncHub, outboundBridge } = options;
+  const { repo, auth, syncHub, outboundBridge, whatsappService } = options;
   const router = Router();
 
   // Every Admin Portal route strictly requires MongoDB + Bearer auth
@@ -159,6 +166,11 @@ export function createPortalRouter(options: PortalRouterOptions): Router {
 
       if (result.booking) {
         syncHub.notifyBookingCreated(result.booking);
+        if (whatsappService) {
+          void whatsappService
+            .sendBookingConfirmation(result.booking, 'created')
+            .catch(() => {});
+        }
       }
       const allAppointments = await repo.listAppointments();
       syncHub.notifyAppointmentsChanged(allAppointments);
@@ -218,6 +230,12 @@ export function createPortalRouter(options: PortalRouterOptions): Router {
       syncHub.notifyAppointmentsChanged(allAppointments);
       syncHub.notifyFollowupsChanged(followups);
 
+      if (result.booking && whatsappService) {
+        void whatsappService
+          .sendBookingConfirmation(result.booking, 'rescheduled')
+          .catch(() => {});
+      }
+
       res.json({ booking: result.booking });
     } catch (error) {
       res.status(500).json({
@@ -240,6 +258,7 @@ export function createPortalRouter(options: PortalRouterOptions): Router {
     }
 
     try {
+      const existingBefore = await repo.getAppointmentById(id);
       const updated =
         status === 'cancelled'
           ? await repo.cancelAppointment(id)
@@ -248,6 +267,20 @@ export function createPortalRouter(options: PortalRouterOptions): Router {
       if (!updated) {
         res.status(404).json({ error: 'Appointment not found.' });
         return;
+      }
+
+      if (status === 'cancelled' && repo.updateAppointmentMeta) {
+        await repo.updateAppointmentMeta(id, { cancelledVia: 'admin' });
+      }
+
+      if (whatsappService) {
+        void whatsappService
+          .handleAppointmentStatusChanged(
+            updated,
+            status,
+            existingBefore?.status
+          )
+          .catch(() => {});
       }
 
       const [allAppointments, followups] = await Promise.all([
@@ -527,6 +560,134 @@ export function createPortalRouter(options: PortalRouterOptions): Router {
       patch.autocall_grace_minutes = parsed;
     }
 
+    // WhatsApp & review & coupon settings (effective immediately without restart)
+    if (req.body?.hospitalAddress !== undefined) {
+      patch.hospitalAddress = String(req.body.hospitalAddress).trim().slice(0, 300);
+    }
+    if (req.body?.googleReviewLink !== undefined) {
+      const link = String(req.body.googleReviewLink).trim().slice(0, 500);
+      if (!isValidHttpsReviewUrl(link)) {
+        res.status(400).json({
+          error: 'Google review link must be a valid https:// URL.',
+        });
+        return;
+      }
+      patch.googleReviewLink = link;
+    }
+    if (typeof req.body?.whatsappConfirmationEnabled === 'boolean') {
+      patch.whatsappConfirmationEnabled = req.body.whatsappConfirmationEnabled;
+    }
+    if (typeof req.body?.whatsappReminderEnabled === 'boolean') {
+      patch.whatsappReminderEnabled = req.body.whatsappReminderEnabled;
+    }
+    if (typeof req.body?.whatsappReviewEnabled === 'boolean') {
+      patch.whatsappReviewEnabled = req.body.whatsappReviewEnabled;
+    }
+    if (typeof req.body?.whatsappDoctorNoticeEnabled === 'boolean') {
+      patch.whatsappDoctorNoticeEnabled = req.body.whatsappDoctorNoticeEnabled;
+    }
+    if (req.body?.reminderHoursBefore !== undefined) {
+      const hours = Number(req.body.reminderHoursBefore);
+      if (!Number.isFinite(hours) || hours < 1 || hours > 48) {
+        res.status(400).json({
+          error: 'Reminder hours before must be between 1 and 48.',
+        });
+        return;
+      }
+      patch.reminderHoursBefore = Math.round(hours);
+    }
+    if (req.body?.reviewDelayMinutes !== undefined) {
+      const mins = Number(req.body.reviewDelayMinutes);
+      if (!Number.isFinite(mins) || mins < 1 || mins > 1440) {
+        res.status(400).json({
+          error: 'Review delay minutes must be between 1 and 1440.',
+        });
+        return;
+      }
+      patch.reviewDelayMinutes = Math.round(mins);
+    }
+    if (typeof req.body?.returnCouponEnabled === 'boolean') {
+      patch.returnCouponEnabled = req.body.returnCouponEnabled;
+    }
+    if (req.body?.returnCouponPercent !== undefined) {
+      const pct = Number(req.body.returnCouponPercent);
+      if (!Number.isFinite(pct) || pct < 1 || pct > 50) {
+        res.status(400).json({
+          error: 'Return coupon percent must be between 1 and 50.',
+        });
+        return;
+      }
+      patch.returnCouponPercent = Math.round(pct);
+    }
+    if (req.body?.returnCouponValidityDays !== undefined) {
+      const days = Number(req.body.returnCouponValidityDays);
+      if (!Number.isFinite(days) || days < 1 || days > 365) {
+        res.status(400).json({
+          error: 'Coupon validity days must be between 1 and 365.',
+        });
+        return;
+      }
+      patch.returnCouponValidityDays = Math.round(days);
+    }
+
+    // Emergency number & closed-day guard settings (effective on very next call without restart)
+    if (req.body?.emergencyNumber !== undefined) {
+      patch.emergencyNumber = String(req.body.emergencyNumber).trim().slice(0, 40);
+    }
+    if (req.body?.closedDays !== undefined) {
+      if (!Array.isArray(req.body.closedDays)) {
+        res.status(400).json({ error: 'closedDays must be an array.' });
+        return;
+      }
+      patch.closedDays = sanitizeClosedDays(req.body.closedDays);
+    }
+
+    // Location help settings (Prompt 3 of 3 — effective immediately without restart)
+    if (req.body?.hospitalLandmark !== undefined) {
+      patch.hospitalLandmark = String(req.body.hospitalLandmark).trim().slice(0, 200);
+    }
+    if (req.body?.hospitalLatitude !== undefined) {
+      if (req.body.hospitalLatitude === null || req.body.hospitalLatitude === '') {
+        patch.hospitalLatitude = null;
+      } else {
+        const lat = Number(req.body.hospitalLatitude);
+        if (!Number.isFinite(lat) || lat < -90 || lat > 90) {
+          res.status(400).json({
+            error: 'Hospital latitude must be a valid number between -90 and 90.',
+          });
+          return;
+        }
+        patch.hospitalLatitude = lat;
+      }
+    }
+    if (req.body?.hospitalLongitude !== undefined) {
+      if (req.body.hospitalLongitude === null || req.body.hospitalLongitude === '') {
+        patch.hospitalLongitude = null;
+      } else {
+        const lng = Number(req.body.hospitalLongitude);
+        if (!Number.isFinite(lng) || lng < -180 || lng > 180) {
+          res.status(400).json({
+            error: 'Hospital longitude must be a valid number between -180 and 180.',
+          });
+          return;
+        }
+        patch.hospitalLongitude = lng;
+      }
+    }
+    if (req.body?.googleMapsLink !== undefined) {
+      const mapsUrl = String(req.body.googleMapsLink).trim().slice(0, 500);
+      if (mapsUrl && !isValidHttpsReviewUrl(mapsUrl)) {
+        res.status(400).json({
+          error: 'Google Maps link must be a valid https:// URL.',
+        });
+        return;
+      }
+      patch.googleMapsLink = mapsUrl;
+    }
+    if (typeof req.body?.whatsappLocationEnabled === 'boolean') {
+      patch.whatsappLocationEnabled = req.body.whatsappLocationEnabled;
+    }
+
     try {
       const updated = await repo.updateSettings(patch);
       syncHub.notifySettingsChanged(updated);
@@ -535,6 +696,289 @@ export function createPortalRouter(options: PortalRouterOptions): Router {
       res.status(500).json({
         error:
           error instanceof Error ? error.message : 'Failed to update settings.',
+      });
+    }
+  });
+
+  // ---- WhatsApp Logs, Opt-Outs, Coupons & Doctor Notice Broadcast (NO COSTS) ----
+
+  router.get('/whatsapp/messages', async (req, res) => {
+    if (!whatsappService) {
+      res.json({
+        configured: false,
+        messages: [],
+        summary: { sent: 0, delivered: 0, read: 0, failed: 0, pending: 0, skipped: 0 },
+      });
+      return;
+    }
+    try {
+      const flowRaw = String(req.query.flowType || '').trim();
+      const validFlows = new Set<WhatsAppFlowType>([
+        'confirmation',
+        'reminder',
+        'review',
+        'coupon',
+        'doctor_notice',
+        'location',
+      ]);
+      const flowType = validFlows.has(flowRaw as WhatsAppFlowType)
+        ? (flowRaw as WhatsAppFlowType)
+        : undefined;
+      const apptId =
+        typeof req.query.appointmentId === 'string' &&
+        req.query.appointmentId.trim()
+          ? req.query.appointmentId.trim().slice(0, 80)
+          : undefined;
+      const rawLimit = Number(req.query.limit ?? 150);
+      const limit = Number.isFinite(rawLimit)
+        ? Math.max(1, Math.min(500, Math.round(rawLimit)))
+        : 150;
+
+      const messages = await whatsappService.listMessages({
+        limit,
+        appointmentId: apptId,
+        flowType,
+      });
+
+      const summary = {
+        sent: 0,
+        delivered: 0,
+        read: 0,
+        failed: 0,
+        pending: 0,
+        skipped: 0,
+      };
+      const maskedMessages = messages.map((m) => {
+        if (m.status === 'sent') summary.sent += 1;
+        else if (m.status === 'delivered') summary.delivered += 1;
+        else if (m.status === 'read') summary.read += 1;
+        else if (m.status === 'failed') summary.failed += 1;
+        else if (m.status === 'pending') summary.pending += 1;
+        else if (m.status === 'skipped') summary.skipped += 1;
+
+        return {
+          id: m.id,
+          appointmentId: m.appointmentId ?? null,
+          phoneMasked: maskPhoneNumber(m.phone),
+          flowType: m.flowType,
+          templateName: m.templateName,
+          status: m.status,
+          scheduledFor: m.scheduledFor ?? null,
+          sentAt: m.sentAt ?? null,
+          deliveredAt: m.deliveredAt ?? null,
+          readAt: m.readAt ?? null,
+          failedAt: m.failedAt ?? null,
+          error: m.error ?? null,
+          metadata: m.metadata ?? null,
+          createdAt: m.createdAt,
+          updatedAt: m.updatedAt,
+        };
+      });
+
+      res.json({
+        configured: whatsappService.isConfigured(),
+        messages: maskedMessages,
+        summary,
+      });
+    } catch (error) {
+      res.status(500).json({
+        error:
+          error instanceof Error
+            ? error.message
+            : 'Failed to load WhatsApp message logs.',
+      });
+    }
+  });
+
+  router.get('/whatsapp/opt-outs', async (_req, res) => {
+    if (!whatsappService) {
+      res.json({ optOuts: [] });
+      return;
+    }
+    try {
+      const optOuts = await whatsappService.listOptOuts();
+      res.json({
+        optOuts: optOuts.map((o) => ({
+          phoneMasked: maskPhoneNumber(o.phone),
+          source: o.source,
+          reason: o.reason ?? null,
+          optedOutAt: o.optedOutAt,
+        })),
+      });
+    } catch (error) {
+      res.status(500).json({
+        error:
+          error instanceof Error
+            ? error.message
+            : 'Failed to load WhatsApp opt-outs.',
+      });
+    }
+  });
+
+  router.get('/coupons', async (_req, res) => {
+    if (!whatsappService) {
+      res.json({ coupons: [] });
+      return;
+    }
+    try {
+      const coupons = await whatsappService.listCoupons({ limit: 200 });
+      res.json({
+        coupons: coupons.map((c) => ({
+          ...c,
+          phoneMasked: maskPhoneNumber(c.phone),
+        })),
+      });
+    } catch (error) {
+      res.status(500).json({
+        error:
+          error instanceof Error ? error.message : 'Failed to load coupons.',
+      });
+    }
+  });
+
+  router.post('/coupons/lookup', async (req, res) => {
+    if (!whatsappService) {
+      res.status(503).json({ error: 'WhatsApp coupon service is unavailable.' });
+      return;
+    }
+    const code = String(req.body?.code ?? '').trim().toUpperCase();
+    if (!code || !/^[A-Z0-9-]{4,24}$/.test(code)) {
+      res.status(400).json({ error: 'Please enter a valid coupon code.' });
+      return;
+    }
+    try {
+      const coupon = await whatsappService.lookupCoupon(code);
+      if (!coupon) {
+        res.status(404).json({ error: `Coupon "${code}" not found.` });
+        return;
+      }
+      res.json({
+        coupon: {
+          ...coupon,
+          phoneMasked: maskPhoneNumber(coupon.phone),
+        },
+      });
+    } catch (error) {
+      res.status(500).json({
+        error:
+          error instanceof Error ? error.message : 'Failed to lookup coupon.',
+      });
+    }
+  });
+
+  router.post('/coupons/redeem', async (req, res) => {
+    if (!whatsappService) {
+      res.status(503).json({ error: 'WhatsApp coupon service is unavailable.' });
+      return;
+    }
+    const code = String(req.body?.code ?? '').trim().toUpperCase();
+    if (!code || !/^[A-Z0-9-]{4,24}$/.test(code)) {
+      res.status(400).json({ error: 'Please enter a valid coupon code.' });
+      return;
+    }
+    const redeemedBy = String(req.body?.redeemedBy ?? 'admin')
+      .trim()
+      .slice(0, 80);
+    try {
+      const result = await whatsappService.redeemCoupon(code, redeemedBy || 'admin');
+      if (!result.ok) {
+        res.status(400).json({
+          error: result.error || 'Could not redeem coupon.',
+          coupon: result.coupon,
+        });
+        return;
+      }
+      res.json({
+        ok: true,
+        coupon: result.coupon
+          ? {
+              ...result.coupon,
+              phoneMasked: maskPhoneNumber(result.coupon.phone),
+            }
+          : null,
+      });
+    } catch (error) {
+      res.status(500).json({
+        error:
+          error instanceof Error ? error.message : 'Failed to redeem coupon.',
+      });
+    }
+  });
+
+  router.post('/doctors/:id/notice/preview', async (req, res) => {
+    if (!whatsappService) {
+      res.status(503).json({ error: 'WhatsApp service is unavailable.' });
+      return;
+    }
+    const doctorId = String(req.params.id || '').trim().slice(0, 80);
+    const noticeTypeRaw = String(req.body?.noticeType || '').trim();
+    if (noticeTypeRaw !== 'late' && noticeTypeRaw !== 'absent') {
+      res.status(400).json({ error: 'noticeType must be "late" or "absent".' });
+      return;
+    }
+    try {
+      const preview = await whatsappService.previewDoctorNotice(
+        doctorId,
+        noticeTypeRaw as DoctorNoticeType
+      );
+      if (!preview) {
+        res.status(404).json({ error: 'Doctor not found.' });
+        return;
+      }
+      res.json({
+        configured: whatsappService.isConfigured(),
+        preview,
+      });
+    } catch (error) {
+      res.status(500).json({
+        error:
+          error instanceof Error
+            ? error.message
+            : 'Failed to preview doctor notice.',
+      });
+    }
+  });
+
+  router.post('/doctors/:id/notice/send', async (req, res) => {
+    if (!whatsappService) {
+      res.status(503).json({ error: 'WhatsApp service is unavailable.' });
+      return;
+    }
+    const doctorId = String(req.params.id || '').trim().slice(0, 80);
+    const noticeTypeRaw = String(req.body?.noticeType || '').trim();
+    if (noticeTypeRaw !== 'late' && noticeTypeRaw !== 'absent') {
+      res.status(400).json({ error: 'noticeType must be "late" or "absent".' });
+      return;
+    }
+    const delayMinutes =
+      req.body?.delayMinutes !== undefined
+        ? Number(req.body.delayMinutes)
+        : undefined;
+    const newStartTime =
+      typeof req.body?.newStartTime === 'string'
+        ? req.body.newStartTime.trim().slice(0, 40)
+        : undefined;
+    const confirmFollowUp = req.body?.confirmFollowUp === true;
+
+    try {
+      const result = await whatsappService.sendDoctorNotice({
+        doctorId,
+        noticeType: noticeTypeRaw as DoctorNoticeType,
+        delayMinutes: Number.isFinite(delayMinutes) ? delayMinutes : undefined,
+        newStartTime,
+        confirmFollowUp,
+      });
+      if (!result.ok) {
+        res.status(result.requiresFollowUpConfirm ? 409 : 400).json(result);
+        return;
+      }
+      res.json(result);
+    } catch (error) {
+      res.status(500).json({
+        error:
+          error instanceof Error
+            ? error.message
+            : 'Failed to send doctor notice.',
       });
     }
   });

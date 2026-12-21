@@ -13,15 +13,40 @@ import {
   type CallMode,
   type CollectedDetails,
   type DoctorRecord,
+  type EmergencyCategory,
   type FollowupCallTask,
   type HospitalSettings,
   type TranscriptEntry,
 } from '../../shared/types.ts';
+import {
+  buildClosedDaySpokenMessage,
+  findNextOpenDate,
+  isDateClosed,
+  resolveDoctorCodeFromDirectory,
+} from '../../shared/closedDayGuard.ts';
+import {
+  buildEmergencyGuidanceLine,
+  detectEmergency,
+} from './emergencyDetector.ts';
+import {
+  buildAskPhoneForLocationLine,
+  buildLocationConsentLine,
+  buildLocationSentLine,
+  buildOralLocationLine,
+  hasValidCoordinates,
+  isLocationConsentNo,
+  isLocationConsentYes,
+  isLocationPhoneRequest,
+  isLocationQuestion,
+  isUnsureAfterOralLocation,
+} from './locationHelper.ts';
 import type { AppConfig } from '../config/env.ts';
 import type { ClinicDataStore } from '../db/clinicRepository.ts';
 import type { BookingSyncHook } from '../integrations/sync/syncHook.ts';
 import type { AudioTransport } from '../integrations/telephony/transport.ts';
 import type { RealtimeSyncHub } from '../realtime/syncHub.ts';
+import type { WhatsAppService } from '../integrations/whatsapp/whatsappService.ts';
+import { isCallerWhatsAppObjection } from '../integrations/whatsapp/templates.ts';
 import { getLiveAiClient } from './geminiLiveClient.ts';
 import {
   buildFollowupSystemInstruction,
@@ -165,6 +190,8 @@ export interface VoiceAgentSessionOptions {
   demoMode?: boolean;
   /** Optional override for maximum call duration in ms (defaults to config.maxCallDurationSeconds * 1000). */
   maxCallDurationMs?: number;
+  /** Optional WhatsApp notification service (outbound confirmation & opt-out only). */
+  whatsappService?: WhatsAppService | null;
   /** Optional callback invoked once session stops cleanly. */
   onStopped?: () => void;
 }
@@ -222,6 +249,7 @@ export class VoiceAgentSession {
   private readonly referenceNow: Date | null;
   private readonly isDemoMode: boolean;
   private readonly maxCallDurationMs: number;
+  private readonly whatsappService: WhatsAppService | null;
   private readonly onStopped?: () => void;
   private lastCallerSpeechEndedAt = 0;
 
@@ -259,6 +287,23 @@ export class VoiceAgentSession {
   private alternativeDoctorOffered = false;
   private recordingObjection = false;
   private recordingObjectionNote: string | null = null;
+  private whatsappObjection = false;
+  private emergencyDetected = false;
+  private emergencyCategory: EmergencyCategory | null = null;
+  private emergencyPhrase: string | null = null;
+  private emergencyTurnActive = false;
+  private pendingSuggestedOpenDate: string | null = null;
+  // Location help state (Prompt 3 of 3)
+  private locationSentThisCall = false;
+  private locationStage:
+    | 'none'
+    | 'oral_explained'
+    | 'awaiting_consent'
+    | 'awaiting_phone'
+    | 'sent'
+    | 'declined' = 'none';
+  private locationTurnActive = false;
+  private savedLocationResumeStep: IntakeFieldKey | null = null;
   private readonly phoneReadbackPromptCount = new Map<string, number>();
 
   private activeCallerDraftId: string | null = null;
@@ -318,6 +363,7 @@ export class VoiceAgentSession {
     this.isDemoMode = Boolean(options.demoMode);
     this.maxCallDurationMs =
       options.maxCallDurationMs ?? this.config.maxCallDurationSeconds * 1000;
+    this.whatsappService = options.whatsappService ?? null;
     this.onStopped = options.onStopped;
 
     this.latency = new SessionLatencyTracker(this.sessionId, (line) =>
@@ -514,9 +560,14 @@ export class VoiceAgentSession {
             this.settings,
             this.activeDoctors,
             this.followupTask,
-            this.followupAppointment
+            this.followupAppointment,
+            this.getNowDate()
           )
-        : buildSystemInstruction(this.settings, this.activeDoctors);
+        : buildSystemInstruction(
+            this.settings,
+            this.activeDoctors,
+            this.getNowDate()
+          );
 
     const functionDeclarations = buildAgentFunctionDeclarations(
       this.settings,
@@ -1237,12 +1288,253 @@ export class VoiceAgentSession {
       );
     }
 
+    // If caller objects to WhatsApp messages, mark opted out and never send
+    if (isCallerWhatsAppObjection(utterance)) {
+      this.whatsappObjection = true;
+      const phoneNow = this.collectedState.getDetails().phone;
+      if (phoneNow && this.whatsappService && !this.isDemoMode) {
+        void this.whatsappService
+          .optOutPhone(phoneNow, 'voice_objection', utterance)
+          .catch((err) =>
+            console.warn(
+              `[VoiceSession ${this.sessionId}] WhatsApp opt-out failed:`,
+              err instanceof Error ? err.message : err
+            )
+          );
+      }
+      console.info(
+        `[VoiceSession ${this.sessionId}] Caller objected to WhatsApp messages — opted out`
+      );
+    }
+
+    // EMERGENCY DETECTION (Prompt 2): runs FIRST at any point in the call (even mid-booking)
+    // and stops booking questions immediately with calm guidance + slow digit-by-digit repeat.
+    const emergencyMatch = detectEmergency(utterance);
+    if (emergencyMatch.detected) {
+      this.emergencyDetected = true;
+      if (!this.emergencyCategory) {
+        this.emergencyCategory = emergencyMatch.category;
+        this.emergencyPhrase = emergencyMatch.matchedPhrase;
+      }
+      this.emergencyTurnActive = true;
+      this.syncControllerGuardContext();
+      this.syncActiveCallLogInBackground();
+
+      const guidanceLine = buildEmergencyGuidanceLine(
+        this.settings.emergencyNumber,
+        this.callerLanguage === 'english' ? 'english' : 'hindi'
+      );
+      console.warn(
+        `[VoiceSession ${this.sessionId}] EMERGENCY DETECTED | category=${emergencyMatch.category} | phrase="${emergencyMatch.matchedPhrase}"`
+      );
+      this.clearInterruptedRecoveryTimer();
+      this.currentTurnInterruptedByServer = false;
+      this.recoveryAttemptsThisTurn = 0;
+      this.stallNudgesThisTurn = 0;
+      this.controller.onCallerActivity('state_update');
+      this.controller.beginForcedCleanStepLineTurn();
+      this.sendClientContent(
+        `EMERGENCY DETECTED (${emergencyMatch.category}): STOP the booking flow immediately! Do NOT ask any booking question (name/age/phone/doctor/date/time) and give NO medical advice, NO diagnosis, and NO medicine suggestions. Speak ONLY this calm emergency guidance verbatim: "${guidanceLine}". ${this.getLanguageDirective()}`,
+        true
+      );
+      this.armTurnStallTimer(this.waitingWatchdogMs);
+      return;
+    }
+
+    // Reset single-turn emergency bypass on the caller's next non-emergency utterance
+    // (preserves emergencyDetected/category on call log AND resumes booking without re-asking captured fields!)
+    if (this.emergencyTurnActive) {
+      this.emergencyTurnActive = false;
+      this.syncControllerGuardContext();
+    }
+
+    // Reset single-turn location guard bypass on the next turn
+    if (this.locationTurnActive) {
+      this.locationTurnActive = false;
+      this.syncControllerGuardContext();
+    }
+
     // Handle 5-second post-completion CLOSING state first
     if (this.controller.getState() === 'CLOSING') {
       const closingOutcome = this.controller.onClosingCallerTranscript(utterance);
       if (closingOutcome === 'ignored' || closingOutcome === 'end_call_immediately') {
         return;
       }
+    }
+
+    // LOCATION HELP DURING A CALL (Prompt 3 of 3):
+    // Reuses Prompt 1 WhatsApp transport, checks settings & coordinates live, asks consent,
+    // reuses the existing 10-digit phone hard gate + digit-by-digit readback if phone is missing,
+    // sends at most once per call, and returns cleanly to the exact booking step without re-asking fields.
+    if (!isCallerWhatsAppObjection(utterance)) {
+      const lang: 'hindi' | 'english' =
+        this.callerLanguage === 'english' ? 'english' : 'hindi';
+      const resumeStep = this.savedLocationResumeStep ?? preField;
+      const oralLine = buildOralLocationLine(this.settings, lang);
+      const canOfferWaLocation = this.isWhatsAppLocationCapable();
+
+      if (this.locationStage === 'awaiting_consent') {
+        if (isLocationConsentNo(utterance)) {
+          this.locationStage = 'declined';
+          this.locationTurnActive = true;
+          this.savedLocationResumeStep = null;
+          this.syncControllerGuardContext();
+          this.controller.beginForcedCleanStepLineTurn();
+          this.sendClientContent(
+            `LOCATION HELP (DECLINED): Do NOT send any WhatsApp location message. Acknowledge politely and give the oral note briefly ("${oralLine}"), then continue directly at step "${resumeStep}" without re-asking any already-captured booking detail. ${this.getLanguageDirective()}`,
+            true
+          );
+          this.armTurnStallTimer(this.waitingWatchdogMs);
+          return;
+        }
+        if (isLocationConsentYes(utterance)) {
+          if (!canOfferWaLocation || this.locationSentThisCall) {
+            this.locationStage = 'oral_explained';
+            this.locationTurnActive = true;
+            this.savedLocationResumeStep = null;
+            this.syncControllerGuardContext();
+            this.controller.beginForcedCleanStepLineTurn();
+            this.sendClientContent(
+              `LOCATION HELP (ORAL ONLY): WhatsApp location sending is currently unavailable or already sent. Do NOT promise a WhatsApp message. Explain orally verbatim: "${oralLine}". Then continue directly at step "${resumeStep}" without re-asking captured details. ${this.getLanguageDirective()}`,
+              true
+            );
+            this.armTurnStallTimer(this.waitingWatchdogMs);
+            return;
+          }
+
+          const currentPhoneDigits = this.collectedState
+            .getDetails()
+            .phone.replace(/\D/g, '')
+            .slice(-10);
+          const phoneConfirmed =
+            /^[6-9]\d{9}$/.test(currentPhoneDigits) &&
+            !this.collectedState.getPendingPhoneReadbackConfirm();
+
+          if (phoneConfirmed) {
+            this.savedLocationResumeStep = resumeStep;
+            this.locationTurnActive = true;
+            this.syncControllerGuardContext();
+            void this.executeLocationSendFlow(currentPhoneDigits, resumeStep, lang);
+            return;
+          }
+
+          // Phone not yet captured/confirmed -> use existing phone hard gate & digit-by-digit readback!
+          this.locationStage = 'awaiting_phone';
+          this.savedLocationResumeStep = resumeStep;
+          this.locationTurnActive = true;
+          this.syncControllerGuardContext();
+          const askPhoneLine = buildAskPhoneForLocationLine(lang);
+          this.controller.beginForcedCleanStepLineTurn();
+          this.sendClientContent(
+            `LOCATION HELP (PHONE REQUIRED): Before sending location on WhatsApp, ask for the caller's 10-digit mobile number verbatim: "${askPhoneLine}". Apply the exact 10-digit phone hard gate and digit-by-digit readback before sending. ${this.getLanguageDirective()}`,
+            true
+          );
+          this.armTurnStallTimer(this.waitingWatchdogMs);
+          return;
+        }
+      }
+
+      const asksPhoneLocation = isLocationPhoneRequest(utterance);
+      const asksLocation = isLocationQuestion(utterance);
+      const unsureAfterOral =
+        this.locationStage === 'oral_explained' && isUnsureAfterOralLocation(utterance);
+
+      if (
+        this.locationStage !== 'awaiting_phone' &&
+        (asksPhoneLocation || asksLocation || unsureAfterOral)
+      ) {
+        this.savedLocationResumeStep = this.savedLocationResumeStep ?? preField;
+        this.locationTurnActive = true;
+        this.syncControllerGuardContext();
+
+        if (this.locationSentThisCall) {
+          this.controller.beginForcedCleanStepLineTurn();
+          this.sendClientContent(
+            `LOCATION HELP (ALREADY SENT ONCE): Do NOT send another WhatsApp location message in this call. Repeat orally briefly: "${oralLine}" and tell the caller the location has already been sent on WhatsApp. Then continue directly at step "${this.savedLocationResumeStep}" without re-asking captured details. ${this.getLanguageDirective()}`,
+            true
+          );
+          this.armTurnStallTimer(this.waitingWatchdogMs);
+          return;
+        }
+
+        if (unsureAfterOral) {
+          if (canOfferWaLocation) {
+            this.locationStage = 'awaiting_consent';
+            const consentLine = buildLocationConsentLine(lang);
+            this.controller.beginForcedCleanStepLineTurn();
+            this.sendClientContent(
+              `LOCATION HELP (CONSENT): Caller is still unsure about the location. Ask consent verbatim: "${consentLine}". Do NOT send yet. ${this.getLanguageDirective()}`,
+              true
+            );
+            this.armTurnStallTimer(this.waitingWatchdogMs);
+            return;
+          }
+          this.controller.beginForcedCleanStepLineTurn();
+          this.sendClientContent(
+            `LOCATION HELP (ORAL ONLY): WhatsApp location is disabled or coordinates are missing. Do NOT promise any WhatsApp message. Explain orally verbatim: "${oralLine}". Then continue directly at step "${this.savedLocationResumeStep}" without re-asking captured details. ${this.getLanguageDirective()}`,
+            true
+          );
+          this.armTurnStallTimer(this.waitingWatchdogMs);
+          return;
+        }
+
+        if (asksPhoneLocation) {
+          if (canOfferWaLocation) {
+            this.locationStage = 'awaiting_consent';
+            const consentLine = buildLocationConsentLine(lang);
+            this.controller.beginForcedCleanStepLineTurn();
+            this.sendClientContent(
+              `LOCATION HELP (ORAL + CONSENT): First give the oral location using live settings, then ask consent before sending WhatsApp location. Speak verbatim: "${oralLine} ${consentLine}". Do NOT send yet. ${this.getLanguageDirective()}`,
+              true
+            );
+            this.armTurnStallTimer(this.waitingWatchdogMs);
+            return;
+          }
+          this.locationStage = 'oral_explained';
+          this.controller.beginForcedCleanStepLineTurn();
+          this.sendClientContent(
+            `LOCATION HELP (ORAL ONLY): WhatsApp location is disabled or coordinates are missing. Do NOT promise any WhatsApp message. Speak ONLY orally verbatim: "${oralLine}". Then continue directly at step "${this.savedLocationResumeStep}" without re-asking captured details. ${this.getLanguageDirective()}`,
+            true
+          );
+          this.armTurnStallTimer(this.waitingWatchdogMs);
+          return;
+        }
+
+        // First oral location explanation
+        this.locationStage = 'oral_explained';
+        this.controller.beginForcedCleanStepLineTurn();
+        this.sendClientContent(
+          `LOCATION HELP (ORAL FIRST): Explain the hospital location orally in simple words using live settings verbatim: "${oralLine}". Do NOT promise a WhatsApp message yet and do NOT re-ask any already-captured booking detail (booking step remains "${this.savedLocationResumeStep}"). ${this.getLanguageDirective()}`,
+          true
+        );
+        this.armTurnStallTimer(this.waitingWatchdogMs);
+        return;
+      }
+    }
+
+    // If caller was just offered the next open date after a closed day and agrees, accept it immediately!
+    let acceptedSuggestedOpenDate = false;
+    if (
+      this.pendingSuggestedOpenDate &&
+      /\b(?:haan|han|ha|ji|yes|yeah|yep|ok|okay|sure|theek|thik|bilkul|de\s+do|de\s+dijiye|book\s+kar\s+do|book\s+kar\s+dijiye|chalega|sahi\s+hai)\b|(?:हाँ|हां|जी|ठीक|बिल्कुल|दे\s+दो|दे\s+दीजिए|बुक\s+कर\s+दो|चलेगा)/iu.test(
+        utterance
+      ) &&
+      !/\b(?:nahi|nahin|no|nope|mat|dusra|doosra)\b|(?:नहीं|नही|मत|दूसरा)/iu.test(
+        utterance
+      )
+    ) {
+      const suggested = this.pendingSuggestedOpenDate;
+      this.pendingSuggestedOpenDate = null;
+      this.collectedState.applyToolPatch({ date: suggested });
+      acceptedSuggestedOpenDate = true;
+      const acceptedDetails = this.collectedState.getDetails();
+      this.syncControllerGuardContext();
+      this.controller.syncDetails(
+        acceptedDetails,
+        Boolean(this.collectedState.getPendingPhoneReadbackConfirm())
+      );
+      this.transport.sendEvent({ type: 'details', details: acceptedDetails });
+      this.syncHub.notifyCallDetailsUpdated(this.buildActiveCallSnapshot());
     }
 
     // Instant state capture BEFORE any outbound speech guard runs
@@ -1255,9 +1547,15 @@ export class VoiceAgentSession {
       this.collectedState.getPendingPhoneReadbackConfirm();
     const prevPhoneFragment = this.collectedState.getPendingPhoneFragment();
     const prevPhoneFails = this.collectedState.getPhoneFailedAttempts();
+    const effectivePreField: IntakeFieldKey =
+      this.locationStage === 'awaiting_phone'
+        ? 'phone'
+        : acceptedSuggestedOpenDate && (preField === 'name' || preField === 'date')
+          ? 'greeting'
+          : preField;
     const capture = this.collectedState.ingestCallerUtterance(
       utterance,
-      preField,
+      effectivePreField,
       this.activeDoctors,
       this.getNowDate()
     );
@@ -1268,6 +1566,97 @@ export class VoiceAgentSession {
       this.collectedState.getPendingPhoneReadbackConfirm();
     const phoneFragmentAfter = this.collectedState.getPendingPhoneFragment();
     const phoneFailsAfter = this.collectedState.getPhoneFailedAttempts();
+
+    // Prompt 3: If we were waiting for a valid 10-digit phone + readback confirmation to send location,
+    // fire send ONLY once the 10-digit number is confirmed (never for invalid numbers or unconfirmed readback!).
+    if (this.locationStage === 'awaiting_phone') {
+      const digitsNow = this.collectedState
+        .getDetails()
+        .phone.replace(/\D/g, '')
+        .slice(-10);
+      if (/^[6-9]\d{9}$/.test(digitsNow) && !pendingPhoneReadbackAfter) {
+        const resumeStep = this.savedLocationResumeStep ?? preField;
+        const lang: 'hindi' | 'english' =
+          this.callerLanguage === 'english' ? 'english' : 'hindi';
+        this.locationTurnActive = true;
+        this.syncControllerGuardContext();
+        const detailsSync = this.collectedState.getDetails();
+        this.controller.syncDetails(detailsSync, false);
+        this.transport.sendEvent({ type: 'details', details: detailsSync });
+        this.syncHub.notifyCallDetailsUpdated(this.buildActiveCallSnapshot());
+        void this.executeLocationSendFlow(digitsNow, resumeStep, lang);
+        return;
+      }
+    }
+
+    // CLOSED-DAY & DOCTOR-LEAVE GUARD (Prompt 2):
+    // Immediately check live settings.closedDays whenever a date or doctor is captured (including "kal"/"parson").
+    const candidateDetailsAfterIngest = this.collectedState.getDetails();
+    const shouldCheckClosedDay =
+      Boolean(candidateDetailsAfterIngest.date) &&
+      (acceptedSuggestedOpenDate === false) &&
+      (capture.newlyCaptured.includes('date') ||
+        capture.newlyCaptured.includes('doctor_name') ||
+        (capture.latestCorrection?.field === 'date'));
+    if (shouldCheckClosedDay) {
+      const docCode = resolveDoctorCodeFromDirectory(
+        this.activeDoctors,
+        candidateDetailsAfterIngest.doctor_name
+      );
+      const closedCheck = isDateClosed(
+        candidateDetailsAfterIngest.date,
+        this.settings.closedDays,
+        docCode
+      );
+      if (closedCheck.closed && closedCheck.scope) {
+        const closedDateIso = candidateDetailsAfterIngest.date;
+        const nextOpenDateIso = findNextOpenDate(
+          closedDateIso,
+          this.settings.closedDays,
+          closedCheck.scope === 'doctor' ? docCode : undefined
+        );
+        const altDoctor =
+          closedCheck.scope === 'doctor'
+            ? this.activeDoctors.find(
+                (d) =>
+                  d.doctor_name.toLowerCase() !==
+                    candidateDetailsAfterIngest.doctor_name.trim().toLowerCase() &&
+                  !isDateClosed(closedDateIso, this.settings.closedDays, d.code).closed
+              )
+            : undefined;
+        this.collectedState.clearDateForClosedDay();
+        this.pendingSuggestedOpenDate = nextOpenDateIso;
+        const detailsCleared = this.collectedState.getDetails();
+        this.syncControllerGuardContext();
+        this.controller.syncDetails(detailsCleared, Boolean(pendingPhoneReadbackAfter));
+        this.transport.sendEvent({ type: 'details', details: detailsCleared });
+        this.syncHub.notifyCallDetailsUpdated(this.buildActiveCallSnapshot());
+
+        const closedLine = buildClosedDaySpokenMessage({
+          closedDateIso,
+          nextOpenDateIso,
+          scope: closedCheck.scope,
+          doctorName: candidateDetailsAfterIngest.doctor_name,
+          reason: closedCheck.entry?.reason,
+          alternativeDoctorName: altDoctor?.doctor_name,
+          language: this.callerLanguage === 'english' ? 'english' : 'hindi',
+          now: this.getNowDate(),
+        });
+        console.info(
+          `[VoiceSession ${this.sessionId}] Closed-day guard blocked ${closedDateIso} (scope=${closedCheck.scope}) — offering ${nextOpenDateIso}`
+        );
+        this.controller.beginForcedCleanStepLineTurn();
+        this.sendClientContent(
+          `CLOSED DAY GUARD: Do NOT accept or book ${closedDateIso}. Speak ONLY this plain message offering the next open day verbatim: "${closedLine}". ${this.getLanguageDirective()}`,
+          true
+        );
+        this.armTurnStallTimer(this.waitingWatchdogMs);
+        return;
+      }
+      if (this.pendingSuggestedOpenDate) {
+        this.pendingSuggestedOpenDate = null;
+      }
+    }
 
     const pendingChange = this.collectedState.getPendingFieldChange();
     if (pendingChange) {
@@ -1298,6 +1687,12 @@ export class VoiceAgentSession {
     const updatedDetails = this.collectedState.getDetails();
     this.syncControllerGuardContext();
     this.controller.syncDetails(updatedDetails, Boolean(pendingPhoneReadbackAfter));
+
+    if (acceptedSuggestedOpenDate) {
+      this.controller.onCallerActivity('state_update');
+      this.transport.sendEvent({ type: 'details', details: updatedDetails });
+      this.syncHub.notifyCallDetailsUpdated(this.buildActiveCallSnapshot());
+    }
 
     if (capture.newlyCaptured.length > 0) {
       const capturedSummary = capture.newlyCaptured
@@ -2086,11 +2481,20 @@ export class VoiceAgentSession {
         confirmationLocked: this.controller.isConfirmationLocked(),
         pendingChangeField: this.controller.getPendingChangeField(),
         hospitalCallbackNumber: this.settings.human_callback_number,
+        hospitalEmergencyNumber: this.settings.emergencyNumber,
+        isEmergencyTurn: this.emergencyTurnActive,
+        isLocationTurn: this.locationTurnActive,
         isSlotConflictTurn: this.isSlotConflictTurn,
         lastCallerInvalidPhoneDigits: this.collectedState.getLastCallerInvalidPhoneDigits(),
         clarificationUsedForStep: this.controller.getClarificationUsedForStep(),
         pendingTimeClarification: this.collectedState.getPendingTimeClarification(),
         pendingPhoneReadbackConfirm: this.collectedState.getPendingPhoneReadbackConfirm(),
+        whatsappConfirmationEnabled: Boolean(
+          this.whatsappService?.isConfigured() &&
+            !this.isDemoMode &&
+            !this.whatsappObjection &&
+            this.settings.whatsappConfirmationEnabled !== false
+        ),
         isStreaming: false,
         now: this.getNowDate(),
       });
@@ -2252,6 +2656,13 @@ export class VoiceAgentSession {
           requireCapturedInCall: this.mode === 'inbound',
           isReconfirmationRequired: () =>
             this.collectedState.isReconfirmationRequired(),
+          whatsappConfirmationEnabled: Boolean(
+            this.whatsappService?.isConfigured() &&
+              !this.isDemoMode &&
+              !this.whatsappObjection &&
+              this.settings.whatsappConfirmationEnabled !== false
+          ),
+          now: this.getNowDate(),
           getTranscript: () => [...this.transcript],
           getDetails: () => this.collectedState.getDetails(),
           setDetails: (next) => {
@@ -2370,6 +2781,32 @@ export class VoiceAgentSession {
           });
           if (result.action === 'created' && result.booking) {
             this.emitBookingConfirmedIfDemo(result.booking);
+          }
+          if (
+            !this.isDemoMode &&
+            this.whatsappService &&
+            result.booking &&
+            (result.action === 'created' || result.action === 'updated')
+          ) {
+            const eventBooking = result.booking;
+            const eventAction = result.action;
+            if (this.whatsappObjection) {
+              void this.whatsappService
+                .optOutPhone(eventBooking.phone, 'voice_objection')
+                .catch(() => {});
+            } else {
+              void this.whatsappService
+                .sendBookingConfirmation(
+                  eventBooking,
+                  eventAction === 'updated' ? 'rescheduled' : 'created'
+                )
+                .catch((err) =>
+                  console.warn(
+                    `[VoiceSession ${this.sessionId}] WhatsApp confirmation error:`,
+                    err instanceof Error ? err.message : err
+                  )
+                );
+            }
           }
         }
 
@@ -3188,6 +3625,9 @@ export class VoiceAgentSession {
       foundBookings: this.foundBookings,
       lockedFields: this.collectedState.getLockedFieldSet(),
       hospitalCallbackNumber: this.settings.human_callback_number,
+      hospitalEmergencyNumber: this.settings.emergencyNumber,
+      isEmergencyTurn: this.emergencyTurnActive,
+      isLocationTurn: this.locationTurnActive,
       isSlotConflictTurn: this.isSlotConflictTurn,
       lastCallerInvalidPhoneDigits:
         this.collectedState.getLastCallerInvalidPhoneDigits(),
@@ -3196,6 +3636,76 @@ export class VoiceAgentSession {
         this.collectedState.getPendingPhoneReadbackConfirm(),
       now: this.getNowDate(),
     });
+  }
+
+  private isWhatsAppLocationCapable(): boolean {
+    if (this.isDemoMode) return false;
+    if (this.whatsappObjection) return false;
+    if (!this.whatsappService?.isConfigured()) return false;
+    if (this.settings.whatsappLocationEnabled === false) return false;
+    return hasValidCoordinates(
+      this.settings.hospitalLatitude,
+      this.settings.hospitalLongitude
+    );
+  }
+
+  private async executeLocationSendFlow(
+    confirmedPhone10: string,
+    resumeStep: IntakeFieldKey,
+    lang: 'hindi' | 'english'
+  ): Promise<void> {
+    if (this.stopped || this.locationSentThisCall) return;
+    const oralLine = buildOralLocationLine(this.settings, lang);
+
+    if (!this.whatsappService) {
+      this.locationStage = 'oral_explained';
+      this.savedLocationResumeStep = null;
+      this.controller.beginForcedCleanStepLineTurn();
+      this.sendClientContent(
+        `LOCATION HELP (ORAL ONLY): WhatsApp is unavailable. Do NOT promise any message. Explain orally verbatim: "${oralLine}". Then continue directly at step "${resumeStep}". ${this.getLanguageDirective()}`,
+        true
+      );
+      this.armTurnStallTimer(this.waitingWatchdogMs);
+      return;
+    }
+
+    const res = await this.whatsappService.sendHospitalLocation({
+      phone: confirmedPhone10,
+      appointmentId: this.savedBooking?.id || null,
+    });
+    if (this.stopped) return;
+
+    if (res.skippedReason) {
+      this.locationStage = 'oral_explained';
+      this.savedLocationResumeStep = null;
+      this.controller.beginForcedCleanStepLineTurn();
+      this.sendClientContent(
+        `LOCATION HELP (ORAL ONLY - ${res.skippedReason}): Do NOT promise or claim a WhatsApp message was sent. Explain orally verbatim: "${oralLine}". Then continue directly at step "${resumeStep}" without re-asking already-captured booking details. ${this.getLanguageDirective()}`,
+        true
+      );
+      this.armTurnStallTimer(this.waitingWatchdogMs);
+      return;
+    }
+
+    this.locationSentThisCall = true;
+    this.locationStage = 'sent';
+    this.savedLocationResumeStep = null;
+    this.controller.beginForcedCleanStepLineTurn();
+
+    if (res.record?.status === 'sent') {
+      const sentLine = buildLocationSentLine(lang);
+      this.sendClientContent(
+        `LOCATION HELP (SENT): The WhatsApp location pin has been sent. Speak verbatim: "${sentLine}". Then smoothly return to booking step "${resumeStep}" without re-asking any already-captured detail. ${this.getLanguageDirective()}`,
+        true
+      );
+    } else {
+      // Failed attempt queued for single 60s retry — never block or fail the call!
+      this.sendClientContent(
+        `LOCATION HELP (RETRY QUEUED): Do NOT mention technical errors or fail the call. Give the oral location verbatim: "${oralLine}". Then smoothly continue at booking step "${resumeStep}" without re-asking any already-captured detail. ${this.getLanguageDirective()}`,
+        true
+      );
+    }
+    this.armTurnStallTimer(this.waitingWatchdogMs);
   }
 
   private buildActiveCallSnapshot(): ActiveCallSnapshot {
@@ -3254,6 +3764,9 @@ export class VoiceAgentSession {
       gemini_cost_inr: usage.gemini_cost_inr,
       recording_objection: this.recordingObjection,
       recording_objection_note: this.recordingObjectionNote,
+      emergencyDetected: this.emergencyDetected,
+      emergencyCategory: this.emergencyCategory,
+      emergencyPhrase: this.emergencyPhrase,
     };
   }
 

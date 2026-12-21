@@ -2,10 +2,14 @@ import mongoose, { Schema, type Model } from 'mongoose';
 import type {
   BookingRecord,
   CallLogRecord,
+  ClosedDayEntry,
+  CouponRecord,
   DoctorRecord,
   FollowupCallTask,
   HospitalSettings,
   TranscriptEntry,
+  WhatsAppMessageRecord,
+  WhatsAppOptOutRecord,
 } from '../../shared/types.ts';
 
 export interface HospitalSettingsDoc extends HospitalSettings {
@@ -38,6 +42,36 @@ const HospitalSettingsSchema = new Schema<HospitalSettingsDoc>(
     default_language: { type: String, default: 'English' },
     autocall_enabled: { type: Boolean, default: true },
     autocall_grace_minutes: { type: Number, default: 0, min: 0, max: 180 },
+    hospitalAddress: { type: String, default: '' },
+    googleReviewLink: { type: String, default: '' },
+    whatsappConfirmationEnabled: { type: Boolean, default: true },
+    whatsappReminderEnabled: { type: Boolean, default: true },
+    whatsappReviewEnabled: { type: Boolean, default: true },
+    whatsappDoctorNoticeEnabled: { type: Boolean, default: true },
+    reminderHoursBefore: { type: Number, default: 2, min: 1, max: 48 },
+    reviewDelayMinutes: { type: Number, default: 60, min: 1, max: 1440 },
+    returnCouponEnabled: { type: Boolean, default: false },
+    returnCouponPercent: { type: Number, default: 5, min: 1, max: 50 },
+    returnCouponValidityDays: { type: Number, default: 90, min: 1, max: 365 },
+    emergencyNumber: { type: String, default: '' },
+    closedDays: {
+      type: [
+        new Schema<ClosedDayEntry>(
+          {
+            date: { type: String, required: true },
+            doctorCode: { type: String, default: undefined },
+            reason: { type: String, default: undefined },
+          },
+          { _id: false }
+        ),
+      ],
+      default: [],
+    },
+    hospitalLandmark: { type: String, default: '' },
+    hospitalLatitude: { type: Number, default: null },
+    hospitalLongitude: { type: Number, default: null },
+    googleMapsLink: { type: String, default: '' },
+    whatsappLocationEnabled: { type: Boolean, default: true },
     updated_at: { type: String, required: true },
   },
   { collection: 'hospital_settings', versionKey: false }
@@ -94,6 +128,15 @@ const AppointmentSchema = new Schema<BookingRecord>(
       ],
       default: 'none',
     },
+    reminderSentAt: { type: String, default: null },
+    patientConfirmed: { type: Boolean, default: false },
+    patientConfirmedAt: { type: String, default: null },
+    cancelledVia: {
+      type: String,
+      enum: ['voice', 'admin', 'whatsapp', null],
+      default: null,
+    },
+    needsReschedule: { type: Boolean, default: false },
     full_transcript: { type: [TranscriptEntrySchema], default: [] },
     created_at: { type: String, required: true },
     updated_at: { type: String, required: true },
@@ -195,6 +238,9 @@ const CallLogSchema = new Schema<CallLogRecord>(
     gemini_cost_inr: { type: Number, default: null },
     recording_objection: { type: Boolean, default: false },
     recording_objection_note: { type: String, default: null },
+    emergencyDetected: { type: Boolean, default: false },
+    emergencyCategory: { type: String, default: null },
+    emergencyPhrase: { type: String, default: null },
   },
   { collection: 'call_logs', versionKey: false }
 );
@@ -242,3 +288,87 @@ export const CallLogModel: Model<CallLogRecord> =
 export const CounterModel: Model<CounterDoc> =
   (mongoose.models.Counter as Model<CounterDoc>) ||
   mongoose.model<CounterDoc>('Counter', CounterSchema);
+
+const WhatsAppMessageSchema = new Schema<WhatsAppMessageRecord>(
+  {
+    id: { type: String, required: true, unique: true, index: true },
+    appointmentId: { type: String, default: null, index: true },
+    phone: { type: String, required: true, index: true },
+    flowType: {
+      type: String,
+      enum: ['confirmation', 'reminder', 'review', 'coupon', 'doctor_notice', 'location'],
+      required: true,
+      index: true,
+    },
+    templateName: { type: String, required: true },
+    providerMessageId: { type: String, default: null, index: true, sparse: true },
+    status: {
+      type: String,
+      enum: [
+        'pending',
+        'sent',
+        'delivered',
+        'read',
+        'failed',
+        'cancelled',
+        'skipped',
+      ],
+      default: 'pending',
+      index: true,
+    },
+    scheduledFor: { type: String, default: null, index: true },
+    sentAt: { type: String, default: null },
+    deliveredAt: { type: String, default: null },
+    readAt: { type: String, default: null },
+    failedAt: { type: String, default: null },
+    error: { type: String, default: null },
+    retryCount: { type: Number, default: 0 },
+    metadata: { type: Schema.Types.Mixed, default: null },
+    createdAt: { type: String, required: true, index: true },
+    updatedAt: { type: String, required: true },
+  },
+  { collection: 'whatsapp_messages', versionKey: false }
+);
+WhatsAppMessageSchema.index({ status: 1, scheduledFor: 1 });
+
+const WhatsAppOptOutSchema = new Schema<WhatsAppOptOutRecord>(
+  {
+    phone: { type: String, required: true, unique: true, index: true },
+    reason: { type: String, default: null },
+    source: {
+      type: String,
+      enum: ['whatsapp_stop', 'voice_objection', 'admin'],
+      default: 'whatsapp_stop',
+    },
+    optedOutAt: { type: String, required: true },
+  },
+  { collection: 'whatsapp_opt_outs', versionKey: false }
+);
+
+const CouponSchema = new Schema<CouponRecord>(
+  {
+    code: { type: String, required: true, unique: true, index: true },
+    phone: { type: String, required: true, index: true },
+    patientName: { type: String, default: null },
+    appointmentId: { type: String, required: true, unique: true, index: true },
+    percent: { type: Number, required: true, min: 1, max: 50 },
+    issuedAt: { type: String, required: true },
+    expiresAt: { type: String, required: true },
+    redeemedAt: { type: String, default: null },
+    redeemedBy: { type: String, default: null },
+  },
+  { collection: 'coupons', versionKey: false }
+);
+
+export const WhatsAppMessageModel: Model<WhatsAppMessageRecord> =
+  (mongoose.models.WhatsAppMessage as Model<WhatsAppMessageRecord>) ||
+  mongoose.model<WhatsAppMessageRecord>('WhatsAppMessage', WhatsAppMessageSchema);
+
+export const WhatsAppOptOutModel: Model<WhatsAppOptOutRecord> =
+  (mongoose.models.WhatsAppOptOut as Model<WhatsAppOptOutRecord>) ||
+  mongoose.model<WhatsAppOptOutRecord>('WhatsAppOptOut', WhatsAppOptOutSchema);
+
+export const CouponModel: Model<CouponRecord> =
+  (mongoose.models.Coupon as Model<CouponRecord>) ||
+  mongoose.model<CouponRecord>('Coupon', CouponSchema);
+

@@ -29,11 +29,24 @@ import {
 } from './server/routes/portalAuth.ts';
 import { createPortalRouter } from './server/routes/portalRouter.ts';
 import { createDemoWsHandler } from './server/routes/demoWsHandler.ts';
+import { MetaWhatsAppClient } from './server/integrations/whatsapp/whatsappClient.ts';
+import { MongoWhatsAppStore } from './server/integrations/whatsapp/whatsappStore.ts';
+import { WhatsAppService } from './server/integrations/whatsapp/whatsappService.ts';
+import { createWhatsAppWebhookRouter } from './server/integrations/whatsapp/whatsappWebhookRouter.ts';
 
 async function bootstrap() {
   const config = loadConfig();
   const app = express();
-  app.use(express.json({ limit: '1mb' }));
+  app.use(
+    express.json({
+      limit: '1mb',
+      verify: (req, _res, buf) => {
+        if ((req as express.Request).originalUrl?.startsWith('/webhook/whatsapp')) {
+          (req as express.Request & { rawBody?: Buffer }).rawBody = buf;
+        }
+      },
+    })
+  );
 
   // Phase 1: Single-Hospital MongoDB ONLY (via Mongoose) + RAM Prefetch Cache for <50ms live tool lookups.
   const mongoRepo = new MongoClinicRepository();
@@ -50,6 +63,28 @@ async function bootstrap() {
       );
     },
   });
+
+  // Meta WhatsApp Cloud API (outbound notifications & webhook — disabled cleanly when env vars missing)
+  const whatsappConfig = config.whatsapp ?? {
+    enabled: false,
+    phoneNumberId: '',
+    accessToken: '',
+    verifyToken: '',
+    appSecret: '',
+    apiVersion: 'v21.0',
+    reviewTemplateCategory: 'UTILITY' as const,
+  };
+  const whatsappClient = new MetaWhatsAppClient(whatsappConfig);
+  const whatsappStore = new MongoWhatsAppStore();
+  const whatsappService = new WhatsAppService({
+    config: whatsappConfig,
+    repo,
+    store: whatsappStore,
+    sender: whatsappClient,
+    syncHub,
+    timezone: config.timezone,
+  });
+  whatsappClient.logStartupStatus();
 
   // Keep RAM cache immediately consistent whenever Admin Portal edits doctors, appointments, or settings
   syncHub.onDoctorsChanged((doctors) => repo.syncDoctorsFromExternal(doctors));
@@ -103,6 +138,7 @@ async function bootstrap() {
       console.info(
         `[ClinicVoice] Single-Hospital Mode | Hospital: ${settings.hospital_name || '(not set yet — configure in Admin Portal)'} | Active Doctors: ${doctors.length} | Appointments: ${apptCount}`
       );
+      whatsappService.startScheduler();
     } catch (err) {
       console.error('[ClinicVoice] Initial cache prefetch failed:', err);
     }
@@ -125,11 +161,20 @@ async function bootstrap() {
   });
   scheduler.start();
 
+  // Meta WhatsApp webhook (mounted before Vite/SPA catch-all)
+  app.use('/webhook/whatsapp', createWhatsAppWebhookRouter(whatsappService));
+
   // REST APIs (100% MongoDB-backed, single hospital)
   app.use('/api/portal/auth', createPortalAuthRouter(auth));
   app.use(
     '/api/portal',
-    createPortalRouter({ repo, auth, syncHub, outboundBridge })
+    createPortalRouter({
+      repo,
+      auth,
+      syncHub,
+      outboundBridge,
+      whatsappService,
+    })
   );
   let sipBridge: SipBridgeService | null = null;
   app.use(
@@ -226,6 +271,7 @@ async function bootstrap() {
       mode: options.mode,
       followupTask,
       followupAppointment,
+      whatsappService,
       onStopped: () => {
         activeVoiceSessions.delete(session);
       },
@@ -410,6 +456,7 @@ async function bootstrap() {
     }
     try {
       scheduler.stop();
+      whatsappService.stop();
     } catch {
       // Ignore scheduler stop errors
     }

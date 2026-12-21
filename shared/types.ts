@@ -33,8 +33,48 @@ export interface HospitalSettings {
   default_language: string;
   autocall_enabled: boolean;
   autocall_grace_minutes: number;
+  // WhatsApp notification settings (Prompt 1 of 3 — additive)
+  hospitalAddress?: string;
+  googleReviewLink?: string;
+  whatsappConfirmationEnabled?: boolean;
+  whatsappReminderEnabled?: boolean;
+  whatsappReviewEnabled?: boolean;
+  whatsappDoctorNoticeEnabled?: boolean;
+  reminderHoursBefore?: number;
+  reviewDelayMinutes?: number;
+  returnCouponEnabled?: boolean;
+  returnCouponPercent?: number;
+  returnCouponValidityDays?: number;
+  // Calling safety & closed-day guard settings (Prompt 2 of 3 — additive)
+  emergencyNumber?: string;
+  closedDays?: ClosedDayEntry[];
+  // Location help settings (Prompt 3 of 3 — additive)
+  hospitalLandmark?: string;
+  hospitalLatitude?: number | null;
+  hospitalLongitude?: number | null;
+  googleMapsLink?: string;
+  whatsappLocationEnabled?: boolean;
   updated_at: string;
 }
+
+export interface ClosedDayEntry {
+  date: string;
+  doctorCode?: string;
+  reason?: string;
+}
+
+export type EmergencyCategory =
+  | 'heart'
+  | 'stroke_brain'
+  | 'breathing_choking'
+  | 'trauma_accident'
+  | 'bleeding'
+  | 'burns'
+  | 'poisoning_bites'
+  | 'fits'
+  | 'pregnancy'
+  | 'other_critical'
+  | 'general_emergency';
 
 export interface DoctorRecord {
   id: string;
@@ -70,9 +110,96 @@ export interface BookingRecord {
   source: BookingSource;
   no_show_reason: string | null;
   followup_status: FollowupStatus;
+  // WhatsApp tracking fields (additive, optional)
+  reminderSentAt?: string | null;
+  patientConfirmed?: boolean;
+  patientConfirmedAt?: string | null;
+  cancelledVia?: 'voice' | 'admin' | 'whatsapp' | null;
+  needsReschedule?: boolean;
   created_at: string;
   updated_at: string;
   full_transcript: TranscriptEntry[];
+}
+
+export type WhatsAppFlowType =
+  | 'confirmation'
+  | 'reminder'
+  | 'review'
+  | 'coupon'
+  | 'doctor_notice'
+  | 'location';
+
+export type WhatsAppMessageStatus =
+  | 'pending'
+  | 'sent'
+  | 'delivered'
+  | 'read'
+  | 'failed'
+  | 'cancelled'
+  | 'skipped';
+
+export interface WhatsAppMessageRecord {
+  id: string;
+  appointmentId?: string | null;
+  phone: string;
+  flowType: WhatsAppFlowType;
+  templateName: string;
+  providerMessageId?: string | null;
+  status: WhatsAppMessageStatus;
+  scheduledFor?: string | null;
+  sentAt?: string | null;
+  deliveredAt?: string | null;
+  readAt?: string | null;
+  failedAt?: string | null;
+  error?: string | null;
+  retryCount?: number;
+  metadata?: Record<string, unknown> | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface WhatsAppOptOutRecord {
+  phone: string;
+  reason?: string | null;
+  source: 'whatsapp_stop' | 'voice_objection' | 'admin';
+  optedOutAt: string;
+}
+
+export type CouponStatus = 'active' | 'redeemed' | 'expired';
+
+export interface CouponRecord {
+  code: string;
+  phone: string;
+  patientName?: string | null;
+  appointmentId: string;
+  percent: number;
+  issuedAt: string;
+  expiresAt: string;
+  redeemedAt?: string | null;
+  redeemedBy?: string | null;
+  status?: CouponStatus;
+}
+
+export type DoctorNoticeType = 'late' | 'absent';
+
+export interface DoctorNoticePreview {
+  doctorId: string;
+  doctorName: string;
+  date: string;
+  noticeType: DoctorNoticeType;
+  totalMatchingAppointments: number;
+  eligibleRecipientCount: number;
+  optedOutSkippedCount: number;
+  alreadySentToday: boolean;
+  previousNoticeCount: number;
+  lastNoticeAt: string | null;
+  lastNoticeType: DoctorNoticeType | null;
+  recipients: Array<{
+    appointmentId: string;
+    patientName: string;
+    appointmentTime: string;
+    optedOut: boolean;
+  }>;
 }
 
 export interface DemoConfirmedBooking {
@@ -202,6 +329,9 @@ export interface CallLogRecord {
   gemini_cost_inr: number | null;
   recording_objection?: boolean;
   recording_objection_note?: string | null;
+  emergencyDetected?: boolean;
+  emergencyCategory?: EmergencyCategory | string | null;
+  emergencyPhrase?: string | null;
 }
 
 export interface CallCostSummary {

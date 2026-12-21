@@ -1,10 +1,12 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import {
+  BellRing,
   Calendar as CalendarIcon,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
   FileText,
+  MessageSquare,
   Plus,
   Search,
   X,
@@ -14,7 +16,11 @@ import type {
   BookingRecord,
   BookingStatus,
   DoctorRecord,
+  HospitalSettings,
+  WhatsAppFlowType,
+  WhatsAppMessageStatus,
 } from '../../../shared/types';
+import { resolveClosedDayForAppointment } from '../../../shared/closedDayGuard';
 import {
   buildMonthCalendarGrid,
   formatReadableDate,
@@ -23,11 +29,13 @@ import {
   sourceDisplayLabel,
 } from '../../utils/portalMetrics';
 import { AvatarBadge, StatusBadge } from './GlassPrimitives';
+import { DoctorNoticeModal } from './DoctorNoticeModal';
 
 interface AppointmentsScreenProps {
   token: string;
   appointments: BookingRecord[];
   doctors: DoctorRecord[];
+  settings?: HospitalSettings;
   onRefresh: () => Promise<void>;
   onSelectTranscript: (booking: BookingRecord) => void;
   onNotify: (msg: string, tone?: 'info' | 'warning' | 'error') => void;
@@ -53,6 +61,7 @@ export function AppointmentsScreen({
   token,
   appointments,
   doctors,
+  settings,
   onRefresh,
   onSelectTranscript,
   onNotify,
@@ -91,6 +100,54 @@ export function AppointmentsScreen({
   const [submitting, setSubmitting] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [panelError, setPanelError] = useState<string | null>(null);
+  const [noticeDoctor, setNoticeDoctor] = useState<DoctorRecord | null>(null);
+  const [waStatusMap, setWaStatusMap] = useState<
+    Map<string, { flows: Set<string>; failed: boolean }>
+  >(() => new Map());
+
+  useEffect(() => {
+    let active = true;
+    const loadWa = async () => {
+      try {
+        const res = await fetch('/api/portal/whatsapp/messages?limit=300', {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (!res.ok || !active) return;
+        const data = (await res.json()) as {
+          messages?: Array<{
+            appointmentId: string | null;
+            flowType: WhatsAppFlowType;
+            status: WhatsAppMessageStatus;
+          }>;
+        };
+        const next = new Map<string, { flows: Set<string>; failed: boolean }>();
+        for (const m of data.messages ?? []) {
+          if (!m.appointmentId) continue;
+          const entry = next.get(m.appointmentId) ?? {
+            flows: new Set<string>(),
+            failed: false,
+          };
+          if (
+            m.status === 'sent' ||
+            m.status === 'delivered' ||
+            m.status === 'read'
+          ) {
+            entry.flows.add(m.flowType);
+          } else if (m.status === 'failed') {
+            entry.failed = true;
+          }
+          next.set(m.appointmentId, entry);
+        }
+        if (active) setWaStatusMap(next);
+      } catch {
+        // Non-blocking badge fetch
+      }
+    };
+    void loadWa();
+    return () => {
+      active = false;
+    };
+  }, [token, appointments]);
 
   const activeDoctors = useMemo(
     () => doctors.filter((d) => d.active),
@@ -458,14 +515,26 @@ export function AppointmentsScreen({
               </p>
             </div>
 
-            <button
-              type="button"
-              onClick={openCreatePanel}
-              className="btn-primary-glass inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-semibold whitespace-nowrap shrink-0"
-            >
-              <Plus className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>New Appointment</span>
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              {selectedDate === todayIso && activeDoctors.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setNoticeDoctor(activeDoctors[0])}
+                  className="btn-secondary-glass inline-flex items-center gap-1.5 px-3 py-2 rounded-full text-xs font-semibold text-amber-800 dark:text-amber-300 whitespace-nowrap shrink-0"
+                >
+                  <BellRing className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Patients ko suchna bhejein</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={openCreatePanel}
+                className="btn-primary-glass inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-semibold whitespace-nowrap shrink-0"
+              >
+                <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>New Appointment</span>
+              </button>
+            </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5">
@@ -571,6 +640,102 @@ export function AppointmentsScreen({
                         · {appt.doctor_name || 'Any Available'} ·{' '}
                         {appt.service_or_problem}
                       </div>
+                      {/* Compact closed-day, WhatsApp & response indicators (no costs, never auto-cancelled) */}
+                      {(() => {
+                        const closedFlag = resolveClosedDayForAppointment(
+                          appt,
+                          settings,
+                          doctors
+                        );
+                        const hasWa = waStatusMap.has(appt.id);
+                        if (
+                          !closedFlag.closed &&
+                          !appt.patientConfirmed &&
+                          !appt.needsReschedule &&
+                          appt.cancelledVia !== 'whatsapp' &&
+                          !hasWa
+                        ) {
+                          return null;
+                        }
+                        return (
+                        <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10px] font-medium">
+                          {closedFlag.closed && (
+                            <span
+                              data-testid={`closed-day-flag-${appt.id}`}
+                              title={
+                                closedFlag.entry?.reason
+                                  ? `${closedFlag.scope === 'hospital' ? 'Hospital closed' : 'Doctor on leave'}: ${closedFlag.entry.reason}`
+                                  : closedFlag.scope === 'hospital'
+                                    ? 'Hospital closed on this date (not auto-cancelled)'
+                                    : 'Doctor on leave on this date (not auto-cancelled)'
+                              }
+                              className="px-1.5 py-0.5 rounded bg-red-500/15 text-red-700 dark:text-red-300 border border-red-500/35 font-semibold"
+                            >
+                              {closedFlag.scope === 'hospital'
+                                ? 'Hospital Closed'
+                                : 'Doctor On Leave'}
+                              {closedFlag.entry?.reason ? ` · ${closedFlag.entry.reason}` : ''}
+                            </span>
+                          )}
+                          {appt.patientConfirmed && (
+                            <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30">
+                              Patient confirmed
+                            </span>
+                          )}
+                          {appt.needsReschedule && (
+                            <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-500/30">
+                              Needs reschedule
+                            </span>
+                          )}
+                          {appt.cancelledVia === 'whatsapp' && (
+                            <span className="px-1.5 py-0.5 rounded bg-red-500/12 text-red-700 dark:text-red-300 border border-red-500/25">
+                              Cancelled via WhatsApp
+                            </span>
+                          )}
+                          {(() => {
+                            const wa = waStatusMap.get(appt.id);
+                            if (!wa) return null;
+                            return (
+                              <>
+                                {wa.flows.has('confirmation') && (
+                                  <span
+                                    title="WhatsApp confirmation sent"
+                                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-sky-500/12 text-sky-700 dark:text-sky-300 border border-sky-500/25"
+                                  >
+                                    <MessageSquare className="w-2.5 h-2.5" aria-hidden="true" />
+                                    Conf
+                                  </span>
+                                )}
+                                {wa.flows.has('reminder') && (
+                                  <span
+                                    title="WhatsApp reminder sent"
+                                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-violet-500/12 text-violet-700 dark:text-violet-300 border border-violet-500/25"
+                                  >
+                                    Rem
+                                  </span>
+                                )}
+                                {wa.flows.has('review') && (
+                                  <span
+                                    title="WhatsApp review request sent"
+                                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 border border-emerald-500/25"
+                                  >
+                                    Rev
+                                  </span>
+                                )}
+                                {wa.failed && (
+                                  <span
+                                    title="WhatsApp send failed"
+                                    className="px-1.5 py-0.5 rounded bg-red-500/15 text-red-700 dark:text-red-300 border border-red-500/30"
+                                  >
+                                    WA Failed
+                                  </span>
+                                )}
+                              </>
+                            );
+                          })()}
+                        </div>
+                        );
+                      })()}
                     </div>
                   </button>
 
@@ -1026,6 +1191,18 @@ export function AppointmentsScreen({
             </form>
           ) : null}
         </aside>
+      )}
+
+      {noticeDoctor && (
+        <DoctorNoticeModal
+          token={token}
+          doctor={noticeDoctor}
+          onClose={() => setNoticeDoctor(null)}
+          onSent={(summary) => {
+            onNotify(summary);
+            void onRefresh();
+          }}
+        />
       )}
     </div>
   );

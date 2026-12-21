@@ -4,6 +4,7 @@ import type {
   BookingSource,
   BookingStatus,
   CallLogRecord,
+  ClosedDayEntry,
   DashboardCounts,
   DoctorRecord,
   FollowupCallTask,
@@ -13,6 +14,7 @@ import type {
   HospitalSettings,
   TranscriptEntry,
 } from '../../shared/types.ts';
+import { sanitizeClosedDays } from '../../shared/closedDayGuard.ts';
 import type { Model } from 'mongoose';
 import {
   AppointmentModel,
@@ -70,6 +72,24 @@ export interface UpdateHospitalSettingsInput {
   default_language?: string;
   autocall_enabled?: boolean;
   autocall_grace_minutes?: number;
+  hospitalAddress?: string;
+  googleReviewLink?: string;
+  whatsappConfirmationEnabled?: boolean;
+  whatsappReminderEnabled?: boolean;
+  whatsappReviewEnabled?: boolean;
+  whatsappDoctorNoticeEnabled?: boolean;
+  reminderHoursBefore?: number;
+  reviewDelayMinutes?: number;
+  returnCouponEnabled?: boolean;
+  returnCouponPercent?: number;
+  returnCouponValidityDays?: number;
+  emergencyNumber?: string;
+  closedDays?: ClosedDayEntry[];
+  hospitalLandmark?: string;
+  hospitalLatitude?: number | null;
+  hospitalLongitude?: number | null;
+  googleMapsLink?: string;
+  whatsappLocationEnabled?: boolean;
 }
 
 export interface CreateAppointmentInput {
@@ -155,6 +175,16 @@ export interface ClinicDataStore {
   cancelAppointment(
     id: string,
     transcript?: TranscriptEntry[]
+  ): Promise<BookingRecord | null>;
+  updateAppointmentMeta?(
+    id: string,
+    patch: Partial<{
+      reminderSentAt: string | null;
+      patientConfirmed: boolean;
+      patientConfirmedAt: string | null;
+      cancelledVia: 'voice' | 'admin' | 'whatsapp' | null;
+      needsReschedule: boolean;
+    }>
   ): Promise<BookingRecord | null>;
   saveNoShowReason(
     appointmentId: string,
@@ -284,6 +314,24 @@ export function buildDefaultHospitalSettings(): HospitalSettings {
     default_language: 'English',
     autocall_enabled: true,
     autocall_grace_minutes: 0,
+    hospitalAddress: '',
+    googleReviewLink: '',
+    whatsappConfirmationEnabled: true,
+    whatsappReminderEnabled: true,
+    whatsappReviewEnabled: true,
+    whatsappDoctorNoticeEnabled: true,
+    reminderHoursBefore: 2,
+    reviewDelayMinutes: 60,
+    returnCouponEnabled: false,
+    returnCouponPercent: 5,
+    returnCouponValidityDays: 90,
+    emergencyNumber: '',
+    closedDays: [],
+    hospitalLandmark: '',
+    hospitalLatitude: null,
+    hospitalLongitude: null,
+    googleMapsLink: '',
+    whatsappLocationEnabled: true,
     updated_at: new Date().toISOString(),
   };
 }
@@ -405,6 +453,66 @@ export class MongoClinicRepository implements ClinicDataStore {
         typeof clean.autocall_grace_minutes === 'number'
           ? clean.autocall_grace_minutes
           : 0,
+      hospitalAddress: clean.hospitalAddress || clean.address || '',
+      googleReviewLink: clean.googleReviewLink || '',
+      whatsappConfirmationEnabled:
+        typeof clean.whatsappConfirmationEnabled === 'boolean'
+          ? clean.whatsappConfirmationEnabled
+          : true,
+      whatsappReminderEnabled:
+        typeof clean.whatsappReminderEnabled === 'boolean'
+          ? clean.whatsappReminderEnabled
+          : true,
+      whatsappReviewEnabled:
+        typeof clean.whatsappReviewEnabled === 'boolean'
+          ? clean.whatsappReviewEnabled
+          : true,
+      whatsappDoctorNoticeEnabled:
+        typeof clean.whatsappDoctorNoticeEnabled === 'boolean'
+          ? clean.whatsappDoctorNoticeEnabled
+          : true,
+      reminderHoursBefore:
+        typeof clean.reminderHoursBefore === 'number' &&
+        Number.isFinite(clean.reminderHoursBefore)
+          ? clean.reminderHoursBefore
+          : 2,
+      reviewDelayMinutes:
+        typeof clean.reviewDelayMinutes === 'number' &&
+        Number.isFinite(clean.reviewDelayMinutes)
+          ? clean.reviewDelayMinutes
+          : 60,
+      returnCouponEnabled:
+        typeof clean.returnCouponEnabled === 'boolean'
+          ? clean.returnCouponEnabled
+          : false,
+      returnCouponPercent:
+        typeof clean.returnCouponPercent === 'number' &&
+        Number.isFinite(clean.returnCouponPercent)
+          ? clean.returnCouponPercent
+          : 5,
+      returnCouponValidityDays:
+        typeof clean.returnCouponValidityDays === 'number' &&
+        Number.isFinite(clean.returnCouponValidityDays)
+          ? clean.returnCouponValidityDays
+          : 90,
+      emergencyNumber: clean.emergencyNumber || '',
+      closedDays: sanitizeClosedDays(clean.closedDays),
+      hospitalLandmark: clean.hospitalLandmark || '',
+      hospitalLatitude:
+        typeof clean.hospitalLatitude === 'number' &&
+        Number.isFinite(clean.hospitalLatitude)
+          ? clean.hospitalLatitude
+          : null,
+      hospitalLongitude:
+        typeof clean.hospitalLongitude === 'number' &&
+        Number.isFinite(clean.hospitalLongitude)
+          ? clean.hospitalLongitude
+          : null,
+      googleMapsLink: clean.googleMapsLink || '',
+      whatsappLocationEnabled:
+        typeof clean.whatsappLocationEnabled === 'boolean'
+          ? clean.whatsappLocationEnabled
+          : true,
       updated_at: clean.updated_at || new Date().toISOString(),
     };
   }
@@ -414,6 +522,17 @@ export class MongoClinicRepository implements ClinicDataStore {
   ): Promise<HospitalSettings> {
     const current = await this.getSettings();
     const now = new Date().toISOString();
+
+    const nextAddress =
+      patch.address !== undefined
+        ? sanitizeString(patch.address, 300)
+        : current.address;
+    const nextHospitalAddress =
+      patch.hospitalAddress !== undefined
+        ? sanitizeString(patch.hospitalAddress, 300)
+        : patch.address !== undefined
+          ? nextAddress
+          : current.hospitalAddress || current.address;
 
     const next: HospitalSettings = {
       hospital_name:
@@ -432,10 +551,7 @@ export class MongoClinicRepository implements ClinicDataStore {
         patch.clinic_timings !== undefined
           ? sanitizeString(patch.clinic_timings, 200)
           : current.clinic_timings,
-      address:
-        patch.address !== undefined
-          ? sanitizeString(patch.address, 300)
-          : current.address,
+      address: nextAddress || nextHospitalAddress,
       human_callback_number:
         patch.human_callback_number !== undefined
           ? sanitizeString(patch.human_callback_number, 60)
@@ -452,6 +568,93 @@ export class MongoClinicRepository implements ClinicDataStore {
         typeof patch.autocall_grace_minutes === 'number'
           ? Math.max(0, Math.min(180, Math.round(patch.autocall_grace_minutes)))
           : current.autocall_grace_minutes,
+      hospitalAddress: nextHospitalAddress,
+      googleReviewLink:
+        patch.googleReviewLink !== undefined
+          ? sanitizeString(patch.googleReviewLink, 500)
+          : current.googleReviewLink || '',
+      whatsappConfirmationEnabled:
+        typeof patch.whatsappConfirmationEnabled === 'boolean'
+          ? patch.whatsappConfirmationEnabled
+          : (current.whatsappConfirmationEnabled ?? true),
+      whatsappReminderEnabled:
+        typeof patch.whatsappReminderEnabled === 'boolean'
+          ? patch.whatsappReminderEnabled
+          : (current.whatsappReminderEnabled ?? true),
+      whatsappReviewEnabled:
+        typeof patch.whatsappReviewEnabled === 'boolean'
+          ? patch.whatsappReviewEnabled
+          : (current.whatsappReviewEnabled ?? true),
+      whatsappDoctorNoticeEnabled:
+        typeof patch.whatsappDoctorNoticeEnabled === 'boolean'
+          ? patch.whatsappDoctorNoticeEnabled
+          : (current.whatsappDoctorNoticeEnabled ?? true),
+      reminderHoursBefore:
+        typeof patch.reminderHoursBefore === 'number' &&
+        Number.isFinite(patch.reminderHoursBefore)
+          ? Math.max(1, Math.min(48, Math.round(patch.reminderHoursBefore)))
+          : (current.reminderHoursBefore ?? 2),
+      reviewDelayMinutes:
+        typeof patch.reviewDelayMinutes === 'number' &&
+        Number.isFinite(patch.reviewDelayMinutes)
+          ? Math.max(1, Math.min(1440, Math.round(patch.reviewDelayMinutes)))
+          : (current.reviewDelayMinutes ?? 60),
+      returnCouponEnabled:
+        typeof patch.returnCouponEnabled === 'boolean'
+          ? patch.returnCouponEnabled
+          : (current.returnCouponEnabled ?? false),
+      returnCouponPercent:
+        typeof patch.returnCouponPercent === 'number' &&
+        Number.isFinite(patch.returnCouponPercent)
+          ? Math.max(1, Math.min(50, Math.round(patch.returnCouponPercent)))
+          : (current.returnCouponPercent ?? 5),
+      returnCouponValidityDays:
+        typeof patch.returnCouponValidityDays === 'number' &&
+        Number.isFinite(patch.returnCouponValidityDays)
+          ? Math.max(1, Math.min(365, Math.round(patch.returnCouponValidityDays)))
+          : (current.returnCouponValidityDays ?? 90),
+      emergencyNumber:
+        patch.emergencyNumber !== undefined
+          ? sanitizeString(patch.emergencyNumber, 40)
+          : current.emergencyNumber || '',
+      closedDays:
+        patch.closedDays !== undefined
+          ? sanitizeClosedDays(patch.closedDays)
+          : sanitizeClosedDays(current.closedDays),
+      hospitalLandmark:
+        patch.hospitalLandmark !== undefined
+          ? sanitizeString(patch.hospitalLandmark, 200)
+          : current.hospitalLandmark || '',
+      hospitalLatitude:
+        patch.hospitalLatitude !== undefined
+          ? patch.hospitalLatitude === null
+            ? null
+            : typeof patch.hospitalLatitude === 'number' &&
+                Number.isFinite(patch.hospitalLatitude) &&
+                patch.hospitalLatitude >= -90 &&
+                patch.hospitalLatitude <= 90
+              ? patch.hospitalLatitude
+              : current.hospitalLatitude ?? null
+          : current.hospitalLatitude ?? null,
+      hospitalLongitude:
+        patch.hospitalLongitude !== undefined
+          ? patch.hospitalLongitude === null
+            ? null
+            : typeof patch.hospitalLongitude === 'number' &&
+                Number.isFinite(patch.hospitalLongitude) &&
+                patch.hospitalLongitude >= -180 &&
+                patch.hospitalLongitude <= 180
+              ? patch.hospitalLongitude
+              : current.hospitalLongitude ?? null
+          : current.hospitalLongitude ?? null,
+      googleMapsLink:
+        patch.googleMapsLink !== undefined
+          ? sanitizeString(patch.googleMapsLink, 500)
+          : current.googleMapsLink || '',
+      whatsappLocationEnabled:
+        typeof patch.whatsappLocationEnabled === 'boolean'
+          ? patch.whatsappLocationEnabled
+          : (current.whatsappLocationEnabled ?? true),
       updated_at: now,
     };
 
@@ -1029,6 +1232,48 @@ export class MongoClinicRepository implements ClinicDataStore {
     return updated ? stripMongoFields(updated) : null;
   }
 
+  async updateAppointmentMeta(
+    id: string,
+    patch: Partial<{
+      reminderSentAt: string | null;
+      patientConfirmed: boolean;
+      patientConfirmedAt: string | null;
+      cancelledVia: 'voice' | 'admin' | 'whatsapp' | null;
+      needsReschedule: boolean;
+    }>
+  ): Promise<BookingRecord | null> {
+    const aid = sanitizeString(id, 80);
+    if (!aid) return null;
+    const setFields: Record<string, unknown> = {
+      updated_at: new Date().toISOString(),
+    };
+    if (patch.reminderSentAt !== undefined) {
+      setFields.reminderSentAt = patch.reminderSentAt;
+    }
+    if (patch.patientConfirmed !== undefined) {
+      setFields.patientConfirmed = patch.patientConfirmed;
+    }
+    if (patch.patientConfirmedAt !== undefined) {
+      setFields.patientConfirmedAt = patch.patientConfirmedAt;
+    }
+    if (patch.cancelledVia !== undefined) {
+      setFields.cancelledVia = patch.cancelledVia;
+    }
+    if (patch.needsReschedule !== undefined) {
+      setFields.needsReschedule = patch.needsReschedule;
+    }
+
+    const updated = await this.models.AppointmentModel.findOneAndUpdate(
+      { id: aid },
+      { $set: setFields },
+      { new: true }
+    )
+      .lean()
+      .exec();
+
+    return updated ? stripMongoFields(updated) : null;
+  }
+
   async saveNoShowReason(
     appointmentId: string,
     reason: string,
@@ -1302,6 +1547,9 @@ export class MongoClinicRepository implements ClinicDataStore {
               : null,
           recording_objection: Boolean(clean.recording_objection),
           recording_objection_note: clean.recording_objection_note ?? null,
+          emergencyDetected: Boolean(clean.emergencyDetected),
+          emergencyCategory: clean.emergencyCategory ?? null,
+          emergencyPhrase: clean.emergencyPhrase ?? null,
         };
       })
       .filter((log) => Boolean(log.session_id));

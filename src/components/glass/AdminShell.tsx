@@ -15,6 +15,7 @@ import {
   LayoutDashboard,
   LogOut,
   Menu,
+  MessageSquare,
   Moon,
   Pencil,
   PhoneCall,
@@ -35,6 +36,7 @@ export type PortalSection =
   | 'call_logs'
   | 'saved_bookings'
   | 'no_show'
+  | 'whatsapp'
   | 'settings';
 
 export interface NotificationItem {
@@ -73,6 +75,7 @@ const NAV_ITEMS: {
   { id: 'call_logs', label: 'Call Logs', icon: PhoneCall },
   { id: 'saved_bookings', label: 'Saved Bookings', icon: ClipboardList },
   { id: 'no_show', label: 'No-Show List', icon: UserX },
+  { id: 'whatsapp', label: 'WhatsApp & Coupons', icon: MessageSquare },
   { id: 'settings', label: 'Settings', icon: Settings },
 ];
 

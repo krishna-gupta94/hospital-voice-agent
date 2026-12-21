@@ -36,7 +36,11 @@ import {
 } from './g711.ts';
 import {
   buildStunBindingRequest,
+  buildStunBindingRequestWithIce,
+  computeStunFingerprint,
+  computeStunMessageIntegrity,
   parseStunBindingResponse,
+  SipRtpAudioTransport,
 } from './rtpTransport.ts';
 import { SipBridgeService } from './sipBridge.ts';
 import {
@@ -46,6 +50,7 @@ import {
   getHeader,
   parseDigestChallenge,
   parseSdpAudioOffer,
+  parseSdpIceOffer,
   parseSipMessage,
   serializeSipRequest,
   serializeSipResponse,
@@ -65,6 +70,8 @@ function createBaseConfig(sipOverrides?: Partial<NonNullable<AppConfig['telephon
     SIP_PORT: String(sipOverrides?.port ?? 5060),
     SIP_TRANSPORT: sipOverrides?.transport ?? 'udp',
     SIP_PUBLIC_IP: sipOverrides?.publicIp ?? '127.0.0.1',
+    SIP_RTP_PORT_MIN: String(sipOverrides?.rtpPortMin ?? 10000),
+    SIP_RTP_PORT_MAX: String(sipOverrides?.rtpPortMax ?? 20000),
   });
   if (sipOverrides && cfg.telephony.sip) {
     Object.assign(cfg.telephony.sip, sipOverrides);
@@ -1087,5 +1094,440 @@ describe('Inbound SIP Bridge (Linphone / BSNL WINGS)', () => {
     await bridge.stop();
     assert.equal(callLogs.length, 1);
     assert.equal(callLogs[0].call_source, 'sip');
+  });
+
+  it('binds RTP sockets strictly inside configured even port range, retries on EADDRINUSE, and handles range exhaustion cleanly', async () => {
+    const defaultCfg = loadConfig({});
+    assert.equal(defaultCfg.telephony.sip?.rtpPortMin, 10000);
+    assert.equal(defaultCfg.telephony.sip?.rtpPortMax, 20000);
+
+    const customCfg = loadConfig({
+      SIP_RTP_PORT_MIN: '12001',
+      SIP_RTP_PORT_MAX: '12010',
+    });
+    assert.equal(customCfg.telephony.sip?.rtpPortMin, 12001);
+    assert.equal(customCfg.telephony.sip?.rtpPortMax, 12010);
+
+    // Find an unused even port block dynamically via OS, then test range binding + EADDRINUSE retry
+    const probeSock = dgram.createSocket('udp4');
+    await new Promise<void>((resolve) => probeSock.bind(0, '0.0.0.0', resolve));
+    const seedPort = probeSock.address().port;
+    probeSock.close();
+    const baseEven = Math.max(10000, Math.min(60000, seedPort % 2 === 0 ? seedPort : seedPort + 1));
+
+    // Occupy baseEven so the transport must retry the next even port (baseEven + 2)
+    const occupier = dgram.createSocket('udp4');
+    await new Promise<void>((resolve) => occupier.bind(baseEven, '0.0.0.0', resolve));
+    cleanups.push(async () => {
+      try { occupier.close(); } catch {}
+    });
+
+    const transport = new SipRtpAudioTransport({
+      callId: 'range-retry-test',
+      codec: 'PCMU',
+      payloadType: 0,
+      remoteEndpoint: { host: '127.0.0.1', port: 40000 },
+      rtpPortMin: baseEven,
+      rtpPortMax: baseEven + 4,
+      keepaliveIntervalMs: 0,
+    });
+    cleanups.push(async () => transport.disposeSocket());
+
+    const endpoint = await transport.bindAndResolveMediaEndpoint('203.0.113.10', false);
+    assert.ok(endpoint.localPort >= baseEven && endpoint.localPort <= baseEven + 4);
+    assert.equal(endpoint.localPort % 2, 0);
+    assert.equal(endpoint.localPort, baseEven + 2);
+    assert.equal(endpoint.port, endpoint.localPort);
+
+    // Exhausted 1-port range [baseEven, baseEven] must reject cleanly without crashing
+    const exhaustedTransport = new SipRtpAudioTransport({
+      callId: 'range-exhausted-test',
+      codec: 'PCMU',
+      payloadType: 0,
+      remoteEndpoint: { host: '127.0.0.1', port: 40000 },
+      rtpPortMin: baseEven,
+      rtpPortMax: baseEven,
+      keepaliveIntervalMs: 0,
+    });
+    cleanups.push(async () => exhaustedTransport.disposeSocket());
+    await assert.rejects(
+      exhaustedTransport.bindAndResolveMediaEndpoint('203.0.113.10', false),
+      /No available even RTP UDP port/
+    );
+  });
+
+  it('builds ICE-lite answers (BUNDLE, rtcp-mux, host + srflx candidates) for ICE offers and keeps non-ICE answers byte-compatible', () => {
+    // (d) Non-ICE offer produces exact plain SDP shape without ICE/BUNDLE/rtcp-mux lines
+    const plainOfferSdp = [
+      'v=0',
+      'o=- 1 1 IN IP4 10.1.2.3',
+      's=BSNL Trunk',
+      'c=IN IP4 10.1.2.3',
+      't=0 0',
+      'm=audio 30000 RTP/AVP 0 101',
+      'a=rtpmap:0 PCMU/8000',
+      'a=rtpmap:101 telephone-event/8000',
+    ].join('\r\n');
+    const plainIce = parseSdpIceOffer(plainOfferSdp);
+    assert.equal(plainIce.isIceOffer, false);
+    assert.equal(plainIce.hasBundle, false);
+    assert.equal(plainIce.hasRtcpMux, false);
+
+    const plainAnswer = buildSdpAudioAnswer({
+      publicIp: '198.51.100.42',
+      rtpPort: 10002,
+      codec: 'PCMU',
+      payloadType: 0,
+      telephoneEventPt: 101,
+      sessionId: '1700000000',
+      ice: null,
+    });
+    assert.equal(
+      plainAnswer,
+      [
+        'v=0',
+        'o=dentline 1700000000 1700000000 IN IP4 198.51.100.42',
+        's=DentLine Voice Receptionist',
+        'c=IN IP4 198.51.100.42',
+        't=0 0',
+        'm=audio 10002 RTP/AVP 0 101',
+        'a=rtpmap:0 PCMU/8000',
+        'a=ptime:20',
+        'a=rtpmap:101 telephone-event/8000',
+        'a=fmtp:101 0-16',
+        'a=sendrecv',
+        '',
+      ].join('\r\n')
+    );
+
+    // (c) & (f) Flexisip/Linphone IPv6 + ICE + trickle + BUNDLE + rtcp-mux offer
+    const linphoneIceOffer = [
+      'v=0',
+      'o=caller 111 222 IN IP6 2001:db8::1',
+      's=Talk',
+      'c=IN IP6 2001:db8::1',
+      't=0 0',
+      'a=group:BUNDLE audio',
+      'a=ice-options:trickle',
+      'm=audio 7078 RTP/AVP 0 8 101',
+      'a=mid:audio',
+      'a=rtcp-mux',
+      'a=ice-ufrag:AbCd',
+      'a=ice-pwd:0123456789abcdefghijklmn',
+      'a=candidate:1 1 UDP 2130706431 203.0.113.77 45000 typ host',
+      'a=rtpmap:0 PCMU/8000',
+      'a=rtpmap:8 PCMA/8000',
+      'a=rtpmap:101 telephone-event/8000',
+    ].join('\r\n');
+
+    const parsedOffer = parseSdpAudioOffer(linphoneIceOffer);
+    assert.ok(parsedOffer);
+    assert.equal(parsedOffer!.connectionIp, '203.0.113.77');
+    assert.equal(parsedOffer!.mediaPort, 7078);
+    assert.equal(parsedOffer!.codec, 'PCMU');
+    assert.equal(parsedOffer!.payloadType, 0);
+    assert.equal(parsedOffer!.telephoneEventPt, 101);
+
+    const iceMeta = parseSdpIceOffer(linphoneIceOffer);
+    assert.equal(iceMeta.isIceOffer, true);
+    assert.equal(iceMeta.remoteIceUfrag, 'AbCd');
+    assert.equal(iceMeta.hasBundle, true);
+    assert.equal(iceMeta.hasRtcpMux, true);
+
+    const iceAnswer = buildSdpAudioAnswer({
+      publicIp: '13.200.10.20',
+      rtpPort: 10004,
+      codec: parsedOffer!.codec,
+      payloadType: parsedOffer!.payloadType,
+      telephoneEventPt: parsedOffer!.telephoneEventPt,
+      ice: {
+        iceUfrag: 'Wxyz1234',
+        icePwd: 'AbCdEfGhIjKlMnOpQrStUvWx',
+        hostCandidateIp: '13.200.10.20',
+        hostCandidatePort: 10004,
+        srflxCandidateIp: '13.200.10.20',
+        srflxCandidatePort: 10004,
+        srflxRelAddr: '172.31.1.5',
+        srflxRelPort: 10004,
+        includeBundle: iceMeta.hasBundle,
+        includeRtcpMux: iceMeta.hasRtcpMux,
+      },
+    });
+    assert.match(iceAnswer, /\r\na=ice-lite\r\n/);
+    assert.match(iceAnswer, /\r\na=group:BUNDLE audio\r\n/);
+    assert.match(iceAnswer, /\r\nm=audio 10004 RTP\/AVP 0 101\r\n/);
+    assert.match(iceAnswer, /\r\na=mid:0\r\n/);
+    assert.match(iceAnswer, /\r\na=rtcp-mux\r\n/);
+    assert.match(iceAnswer, /\r\na=ice-ufrag:Wxyz1234\r\n/);
+    assert.match(iceAnswer, /\r\na=ice-pwd:AbCdEfGhIjKlMnOpQrStUvWx\r\n/);
+    assert.match(
+      iceAnswer,
+      /\r\na=candidate:1 1 UDP 2130706431 13\.200\.10\.20 10004 typ host\r\n/
+    );
+    assert.match(
+      iceAnswer,
+      /\r\na=candidate:2 1 UDP 1694498815 13\.200\.10\.20 10004 typ srflx raddr 172\.31\.1\.5 rport 10004\r\n/
+    );
+    assert.match(iceAnswer, /\r\na=end-of-candidates\r\n/);
+  });
+
+  it('answers ICE STUN Binding Requests with XOR-MAPPED-ADDRESS + MESSAGE-INTEGRITY + FINGERPRINT, latches USE-CANDIDATE, ignores bad creds, and completes full ICE SIP call', async () => {
+    const { repo, callLogs, settings } = createInMemoryStore();
+    const syncHub = new RealtimeSyncHub();
+
+    const serverSock = dgram.createSocket('udp4');
+    await new Promise<void>((resolve) => serverSock.bind(0, '127.0.0.1', resolve));
+    const registrarPort = serverSock.address().port;
+    cleanups.push(async () => {
+      try { serverSock.close(); } catch {}
+    });
+
+    const callerRtpSock = dgram.createSocket('udp4');
+    await new Promise<void>((resolve) => callerRtpSock.bind(0, '127.0.0.1', resolve));
+    const callerRtpPort = callerRtpSock.address().port;
+    cleanups.push(async () => {
+      try { callerRtpSock.close(); } catch {}
+    });
+
+    const callerStunResponses: Buffer[] = [];
+    const callerRtpPackets: Buffer[] = [];
+    callerRtpSock.on('message', (pkt) => {
+      if ((pkt[0] >> 6) === 0) callerStunResponses.push(pkt);
+      else callerRtpPackets.push(pkt);
+    });
+
+    let bridgePeer: { address: string; port: number } | null = null;
+    const responsesByCallId = new Map<string, SipMessage[]>();
+    let resolveReg: (() => void) | null = null;
+
+    serverSock.on('message', (buf, rinfo) => {
+      const msg = parseSipMessage(buf);
+      if (!msg) return;
+      if (msg.kind === 'response') {
+        const cid = getHeader(msg, 'call-id');
+        const arr = responsesByCallId.get(cid) ?? [];
+        arr.push(msg);
+        responsesByCallId.set(cid, arr);
+        return;
+      }
+      if (msg.method === 'REGISTER') {
+        bridgePeer = { address: rinfo.address, port: rinfo.port };
+        serverSock.send(
+          serializeSipResponse({
+            statusCode: 200,
+            reasonPhrase: 'OK',
+            headers: [
+              ['Via', getHeader(msg, 'via')],
+              ['From', getHeader(msg, 'from')],
+              ['To', `${getHeader(msg, 'to')};tag=ice-srv`],
+              ['Call-ID', getHeader(msg, 'call-id')],
+              ['CSeq', getHeader(msg, 'cseq')],
+              ['Expires', '300'],
+            ],
+          }),
+          rinfo.port,
+          rinfo.address
+        );
+        resolveReg?.();
+        resolveReg = null;
+      }
+    });
+
+    const cfg = createBaseConfig({
+      enabled: true,
+      username: 'linphone_user',
+      password: 'linphone-secret-never-logged',
+      domain: 'sip.linphone.org',
+      proxy: `127.0.0.1:${registrarPort}`,
+      proxyHost: '127.0.0.1',
+      proxyPort: registrarPort,
+      port: registrarPort,
+      transport: 'udp',
+      publicIp: '127.0.0.1',
+      rtpPortMin: 18000,
+      rtpPortMax: 18040,
+    });
+
+    let sessionRef: VoiceAgentSession | null = null;
+    const inboundAudioChunks: string[] = [];
+    const bridge = new SipBridgeService({
+      sipConfig: cfg.telephony.sip!,
+      enableStun: false,
+      keepaliveIntervalMs: 0,
+      onIncomingCall: async (transport) => {
+        sessionRef = new VoiceAgentSession({
+          transport,
+          repo,
+          syncHook: {
+            name: 'noop',
+            onBookingCreated: async () => {},
+            onBookingRescheduled: async () => {},
+            onBookingCancelled: async () => {},
+          },
+          syncHub,
+          config: cfg,
+          settings,
+          now: TEST_NOW,
+          liveConnectFn: async (params) => {
+            params.callbacks?.onopen?.();
+            setImmediate(() => {
+              params.callbacks?.onmessage?.({ setupComplete: {} } as LiveServerMessage);
+            });
+            return {
+              sendRealtimeInput: (inp: { audio?: { data?: string } }) => {
+                if (inp?.audio?.data) inboundAudioChunks.push(inp.audio.data);
+              },
+              sendClientContent: () => {},
+              sendToolResponse: () => {},
+              close: () => {},
+            } as unknown as Session;
+          },
+        });
+        await sessionRef.start();
+      },
+    });
+    cleanups.push(async () => bridge.stop());
+
+    const regReady = new Promise<void>((resolve) => {
+      resolveReg = resolve;
+    });
+    await bridge.start();
+    await regReady;
+
+    const peer = bridgePeer as { address: string; port: number } | null;
+    assert.ok(peer);
+
+    const iceCallId = 'ice-linphone-call-1@127.0.0.1';
+    const remoteUfrag = 'RemoteUfrag8';
+    const remotePwd = 'RemoteIcePassword01234567';
+    // Initial SDP advertises a placeholder/different port so STUN USE-CANDIDATE proves latching to callerRtpPort
+    const iceInvite = serializeSipRequest({
+      method: 'INVITE',
+      requestUri: `sip:linphone_user@127.0.0.1:${peer.port}`,
+      headers: [
+        ['Via', `SIP/2.0/UDP 127.0.0.1:${registrarPort};branch=z9hG4bK-iceinv`],
+        ['From', '"Linphone Android" <sip:caller@sip.linphone.org>;tag=lin1'],
+        ['To', '<sip:linphone_user@sip.linphone.org>'],
+        ['Call-ID', iceCallId],
+        ['CSeq', '1 INVITE'],
+        ['Content-Type', 'application/sdp'],
+      ],
+      body: [
+        'v=0',
+        'o=- 99 99 IN IP6 ::1',
+        's=Talk',
+        'c=IN IP6 ::1',
+        't=0 0',
+        'a=group:BUNDLE audio',
+        'a=ice-options:trickle',
+        'm=audio 49998 RTP/AVP 0 101',
+        'a=mid:audio',
+        'a=rtcp-mux',
+        `a=ice-ufrag:${remoteUfrag}`,
+        `a=ice-pwd:${remotePwd}`,
+        'a=candidate:1 1 UDP 2130706431 127.0.0.1 49998 typ host',
+        'a=rtpmap:0 PCMU/8000',
+        'a=rtpmap:101 telephone-event/8000',
+      ].join('\r\n'),
+    });
+    serverSock.send(iceInvite, peer.port, peer.address);
+
+    let ok200: SipMessage | undefined;
+    for (let i = 0; i < 60; i += 1) {
+      ok200 = responsesByCallId.get(iceCallId)?.find((m) => m.statusCode === 200);
+      if (ok200) break;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.ok(ok200, 'Expected 200 OK to ICE INVITE');
+
+    const answerSdp = ok200!.body;
+    assert.match(answerSdp, /\r\na=ice-lite\r\n/);
+    assert.match(answerSdp, /\r\na=group:BUNDLE audio\r\n/);
+    assert.match(answerSdp, /\r\na=mid:0\r\n/);
+    assert.match(answerSdp, /\r\na=rtcp-mux\r\n/);
+    assert.match(answerSdp, /\r\na=end-of-candidates\r\n/);
+
+    const ansOffer = parseSdpAudioOffer(answerSdp);
+    assert.ok(ansOffer);
+    assert.ok(
+      ansOffer!.mediaPort >= 18000 && ansOffer!.mediaPort <= 18040 && ansOffer!.mediaPort % 2 === 0,
+      `Expected advertised RTP port in [18000..18040] even, got ${ansOffer!.mediaPort}`
+    );
+
+    const ansIce = parseSdpIceOffer(answerSdp);
+    assert.equal(ansIce.isIceOffer, true);
+    assert.ok(ansIce.remoteIceUfrag.length >= 4);
+    assert.ok(ansIce.remoteIcePwd.length >= 22);
+
+    // Send invalid-credentials STUN Binding Request -> must be ignored without response or crash
+    const badTxId = crypto.randomBytes(12);
+    const badStunReq = buildStunBindingRequestWithIce({
+      txId: badTxId,
+      username: `${ansIce.remoteIceUfrag}:${remoteUfrag}`,
+      icePwd: 'WrongPassword123456789012',
+      useCandidate: true,
+    });
+    callerRtpSock.send(badStunReq, ansOffer!.mediaPort, '127.0.0.1');
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(callerStunResponses.length, 0);
+
+    // Send valid STUN Binding Request with USE-CANDIDATE -> must reply with XOR-MAPPED-ADDRESS, valid MESSAGE-INTEGRITY & FINGERPRINT
+    const goodTxId = crypto.randomBytes(12);
+    const goodStunReq = buildStunBindingRequestWithIce({
+      txId: goodTxId,
+      username: `${ansIce.remoteIceUfrag}:${remoteUfrag}`,
+      icePwd: ansIce.remoteIcePwd,
+      useCandidate: true,
+    });
+    callerRtpSock.send(goodStunReq, ansOffer!.mediaPort, '127.0.0.1');
+
+    for (let i = 0; i < 40; i += 1) {
+      if (callerStunResponses.length >= 1) break;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.equal(callerStunResponses.length, 1);
+
+    const stunResp = callerStunResponses[0];
+    const mapped = parseStunBindingResponse(stunResp, goodTxId);
+    assert.deepEqual(mapped, {
+      publicIp: '127.0.0.1',
+      publicPort: callerRtpPort,
+    });
+
+    // Independently verify MESSAGE-INTEGRITY and FINGERPRINT on the STUN Binding Success Response
+    const respLen = stunResp.readUInt16BE(2);
+    assert.equal(20 + respLen, stunResp.byteLength);
+    let offset = 20;
+    let miAttrStart = -1;
+    let miBytes: Buffer | null = null;
+    let fpAttrStart = -1;
+    let fpVal = 0;
+    while (offset + 4 <= stunResp.byteLength) {
+      const t = stunResp.readUInt16BE(offset);
+      const l = stunResp.readUInt16BE(offset + 2);
+      if (t === 0x0008) {
+        miAttrStart = offset;
+        miBytes = stunResp.subarray(offset + 4, offset + 4 + l);
+      } else if (t === 0x8028) {
+        fpAttrStart = offset;
+        fpVal = stunResp.readUInt32BE(offset + 4);
+      }
+      offset += 4 + ((l + 3) & ~3);
+    }
+    assert.ok(miAttrStart >= 20 && miBytes);
+    assert.deepEqual(
+      miBytes,
+      computeStunMessageIntegrity(stunResp.subarray(0, miAttrStart), miAttrStart - 20 + 24, ansIce.remoteIcePwd)
+    );
+    assert.ok(fpAttrStart > miAttrStart);
+    assert.equal(fpVal, computeStunFingerprint(stunResp.subarray(0, fpAttrStart), fpAttrStart - 20 + 8));
+
+    // Wait briefly for 500ms keepalive or send silence/outbound RTP -> proves target latched to callerRtpPort (not 49998)!
+    await new Promise((r) => setTimeout(r, 560));
+    assert.ok(callerRtpPackets.length >= 1, 'Expected RTP packets sent to STUN-latched callerRtpPort');
+    assert.equal(callerRtpPackets[0][1] & 0x7f, 0); // PCMU PT 0
+
+    await bridge.stop();
+    assert.equal(callLogs.length, 1);
   });
 });

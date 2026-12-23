@@ -1975,14 +1975,30 @@ export class CallCollectedState {
 
     // Shared caller acknowledgement & meta-question detectors
     const isConfirmationOrAck =
-      /^(?:(?:ji|haan|han|ha|yes|yeah|yep|yup|ok|okay|sure|fine|good|great|perfect|alright|bilkul|ekdum|sahi|correct|right|theek|thik|accha|achha|pakka|pakki|final|finalize|fix|definitely|absolutely|done|confirm|confirmed|book|booking|appointment|proceed|go|ahead|do|it|now|ready|sounds|looks|please|pls|that'?s|that|this|it'?s|is|are|all|everything|information|info|my|the|sir|madam|ma'?am|mam|bhaiya|doctor|sahab|thanks|thank|you|kar\s+dijiye|kar\s+do|kar\s+den|kar\s+dijiye(?:ga)?|kar\s+doon|karna|karwa|bna|bana|laga|hai|hain|ho|gaya|saari|sari|details|jaankari|jankari|sab|sabhi|yahi|wahi|जी|हाँ|हां|बिल्कुल|सही|ठीक|पक्का|पक्की|फिक्स|फाइनल|डन|बढ़िया|अच्छा|ओके|यस|यही|वही|है|हैं|हो|गया|कन्फर्म|कन्फ़र्म|कंफर्म|बुक|बुकिंग|अपॉइंटमेंट|अपाइंटमेंट|पर्चा|पर्ची|बना|लगा|कर\s+दीजिए|कर\s+दीजिएगा|कर\s+दो|कर\s+दें|कर\s+दूँ|लीजिए|धन्यवाद|शुक्रिया|भैया|सर|मैडम|डॉक्टर|साहब|जानकारी|सब|सभी)[,.\s!?।]*)+$/iu.test(
+      /^(?:(?:ji|haan|han|ha|yes|yeah|yep|yup|ok|okay|sure|fine|good|great|perfect|alright|bilkul|bilkool|ekdum|sahi|correct|right|theek|thik|accha|achha|pakka|pakki|final|finalize|fix|definitely|absolutely|done|confirm|confirmed|book|booking|appointment|proceed|go|ahead|do|it|now|ready|sounds|looks|please|pls|that'?s|that|this|it'?s|is|are|all|everything|information|info|my|the|sir|madam|ma'?am|mam|bhaiya|bhai|doctor|sahab|thanks|thank|you|chalo|arre|arey|kar\s+dijiye|kar\s+do|kar\s+den|kar\s+dijiye(?:ga)?|kar\s+doon|karna|karwa|bna|bana|laga|hai|hain|ho|gaya|saari|sari|details|jaankari|jankari|sab|sabhi|yahi|wahi|ye|yeh|meri|mera|ji|जी|हाँ|हां|बिल्कुल|बिलकुल|सही|ठीक|पक्का|पक्की|फिक्स|फाइनल|डन|बढ़िया|अच्छा|ओके|यस|यही|वही|ये|यह|मेरी|मेरा|है|हैं|हो|गया|कन्फर्म|कन्फ़र्म|कंफर्म|बुक|बुकिंग|अपॉइंटमेंट|अपाइंटमेंट|पर्चा|पर्ची|बना|लगा|कर\s+दीजिए|कर\s+दीजिएगा|कर\s+दो|कर\s+दें|कर\s+दूँ|दीजिए|लीजिए|धन्यवाद|शुक्रिया|भैया|भाई|सर|मैडम|डॉक्टर|साहब|जानकारी|डिटेल|डिटेल्स|सब|सभी|चलो|अरे)[,.\s!?।]*)+$/iu.test(
+        text
+      );
+    const hasAffirmativeWord =
+      /(?:^|[\s,।.!?])(?:ji|haan|han|ha|yes|yeah|yep|yup|ok|okay|sure|bilkul|bilkool|ekdum|sahi|correct|right|theek|thik|pakka|pakki|final|finalize|fix|done|confirm|confirmed|proceed|go\s+ahead|जी|हाँ|हां|बिल्कुल|बिलकुल|सही|ठीक|पक्का|पक्की|फिक्स|फाइनल|डन|ओके|यस|कन्फर्म|कन्फ़र्म|कंफर्म)(?:$|[\s,।.!?])/iu.test(
+        text
+      );
+    const hasConfirmActionVerb =
+      /(?:^|[\s,।.!?])(?:sab\s+(?:sahi|theek|thik)\s+hai|bilkul\s+sahi|bilkool\s+sahi|book\s+(?:it|kar|now|please)?|confirm\s*(?:it|kar|now|please)?|go\s+ahead|proceed|kar\s+do|kar\s+dijiye|kar\s+den|kar\s+dijiye(?:ga)?|kar\s+d[eo]|laga\s+do|laga\s+dijiye|bana\s+do|bana\s+dijiye|fix\s+kar|pakka\s+(?:hai|kar)|final\s+(?:hai|kar)|सब\s+(?:सही|ठीक)\s+है|बिल्कुल\s+सही|बिलकुल\s+सही|बुक\s*(?:कर|दीजिए|करें|करो)?|कन्फर्म\s*(?:कर|दीजिए|है)?|कन्फ़र्म\s*(?:कर|दीजिए|है)?|कंफर्म\s*(?:कर|दीजिए|है)?|कर\s+दो|कर\s+दीजिए|कर\s+दीजिएगा|कर\s+दें|लगा\s+दो|लगा\s+दीजिए|बना\s+दो|बना\s+दीजिए|पक्का\s+(?:है|कर)|फाइनल\s+(?:है|कर))(?:$|[\s,।.!?])/iu.test(
+        text
+      );
+    const hasHoldOrCheckCue =
+      /(?:^|[\s,।.!?])(?:check\s+kar|wait|hold\s+on|ruko|rukiye|ek\s+baar|bata\s+do|bata\s+dijiye|चेक\s+कर|रुको|रुकिए|एक\s+बार|बता\s+दो|बता\s+दीजिए)(?:$|[\s,।.!?])/iu.test(
+        text
+      );
+    const hasLeadingExplicitAffirmClause =
+      /^(?:(?:ji|haan|han|ha|yes|yeah|yep|जी|हाँ|हां|ओके|ok|okay)[,\s]+)+(?:(?:sab|bilkul|bilkool|सब|बिल्कुल|बिलकुल)\s+)?(?:theek|thik|sahi|correct|right|fine|ok|okay|ठीक|सही|पक्का|फाइनल)(?:\s+(?:hai|hain|है|हैं))?(?:$|[\s,।.!])/iu.test(
         text
       );
     const hasExplicitConfirmAtSummary =
       isConfirmationOrAck ||
-      /^(?:(?:ji|haan|han|ha|yes|yeah|yep|ok|okay|bilkul|sahi|theek|thik|pakka|confirm|जी|हाँ|हां|बिल्कुल|सही|ठीक|पक्का|कन्फर्म|कंफर्म)(?:$|[\s,।.!?]).{0,60}(?:^|[\s,।.!?])(?:sahi|theek|thik|correct|right|book|confirm|kar\s+do|kar\s+dijiye|pakka|final|done|सही|ठीक|बुक|कन्फर्म|कंफर्म|पक्का|कर\s+दो|कर\s+दीजिए|कर\s+दें|लगा\s+दो|बना\s+दो)(?:$|[\s,।.!?]))/iu.test(
-        text
-      );
+      (!hasHoldOrCheckCue &&
+        (hasLeadingExplicitAffirmClause ||
+          (hasAffirmativeWord && hasConfirmActionVerb)));
     const isDoctorConfirmationCue =
       isConfirmationOrAck ||
       /\b(?:haan|han|yes|ji\s+haan|theek\s+hai|thik\s+hai|sahi\s+hai|ok|okay|book\s+kar|kar\s+dijiye|unke\s+saath|unse\s+milna|chalega|chaliye)\b|(?:हाँ|हां|जी\s+हाँ|जी\s+हां|ठीक\s+है|सही\s+है|बुक\s+कर|कर\s+दीजिए|उनके\s+साथ|उनसे\s+मिलना|चलेगा)/iu.test(
@@ -2381,6 +2397,46 @@ export class CallCollectedState {
       this.suggestedDoctorDeclined = false;
       lockIfAllowed('doctor_name');
       newlyCaptured.push('doctor_name');
+    } else if (
+      !this.details.doctor_name &&
+      activeDoctors.length > 0 &&
+      (currentField === 'doctor' ||
+        (currentField === 'service' && Boolean(this.details.service))) &&
+      !isExplicitDecline &&
+      /(?:^|[\s,।.!?])(?:any\s+(?:available\s+)?doctor|any\s+available|anyone\s+available|whoever\s+(?:is\s+)?available|first\s+available|earliest\s+available|next\s+available|no\s+preference|you\s+choose|you\s+decide|doesn'?t\s+matter|koi\s+bhi\s+doctor|koi\s+bhi\s+chalega|koi\s+sa\s+bhi|jo\s+(?:bhi\s+)?available\s+ho|jo\s+(?:bhi\s+)?doctor\s+available|jo\s+pehle\s+mil|koi\s+bhi\s+available|कोई\s+भी\s+डॉक्टर|कोई\s+भी\s+चलेगा|कोई\s+सा\s+भी|जो\s+(?:भी\s+)?उपलब्ध\s+ह[ोों]|जो\s+(?:भी\s+)?डॉक्टर\s+उपलब्ध|जो\s+पहले\s+मिल|जो\s+खाली\s+ह[ोों]|जो\s+भी\s+मिल\s+जाय[ेें]|आप\s+ही\s+बता\s+दो|आप\s+खुद\s+तय)(?:$|[\s,।.!?])/iu.test(
+        text
+      )
+    ) {
+      // Caller said "any available doctor" / "jo available ho" — resolve deterministically to
+      // suggested doctor, best specialization match for their problem, or first active doctor.
+      let chosen = this.suggestedDoctorName
+        ? activeDoctors.find(
+            (d) =>
+              d.doctor_name.toLowerCase() ===
+              this.suggestedDoctorName.toLowerCase()
+          )
+        : undefined;
+      if (!chosen && this.details.service) {
+        const svcLower = this.details.service.toLowerCase();
+        chosen = activeDoctors.find((d) =>
+          [
+            ...(d.specialization_tags || []),
+            ...d.specializations_text.split(/[,;/]+/),
+          ].some((tag) => {
+            const t = tag.trim().toLowerCase();
+            return t.length >= 3 && svcLower.includes(t);
+          })
+        );
+      }
+      if (!chosen) {
+        chosen = activeDoctors[0];
+      }
+      this.details.doctor_name = chosen.doctor_name;
+      this.suggestedDoctorName = '';
+      this.suggestedDoctorIsAlternative = false;
+      this.suggestedDoctorDeclined = false;
+      lockIfAllowed('doctor_name');
+      newlyCaptured.push('doctor_name');
     }
 
     // 6. Service / Problem (keep BOTH problems when caller mentions two; NEVER mistake confirmations, line checks, or off-task narration for a health concern!)
@@ -2599,7 +2655,10 @@ export class CallCollectedState {
       !this.pendingNameConfirmation &&
       (currentField === 'confirm' || this.pendingFieldChange !== null) &&
       !isExplicitDecline &&
-      !isQuestionOrMetaSentence &&
+      !/[?？]/.test(text) &&
+      !/(?:^|[\s,।.!?])(?:kya|kab|kahan|kaha|kaun|kitna|kaise|kyun|what|when|where|who|how|why|क्या|कब|कहाँ|कहां|कहा|कौन|कितना|कैसे|क्यों)(?:$|[\s,।.!?])/iu.test(
+        text
+      ) &&
       ((isConfirmationOrAck && !resolvedDate && !resolvedTime) ||
         hasExplicitConfirmAtSummary) &&
       volunteeredChanges.length === 0

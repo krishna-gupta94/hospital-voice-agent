@@ -206,7 +206,7 @@ const MAX_RESUMPTION_RECONNECTS = 3;
 const PENDING_RECOVERY_FLUSH_MS = 250;
 const INTERRUPTED_RECOVERY_GRACE_MS = 260;
 const MODEL_REPLY_START_ECHO_GUARD_MS = 1_400;
-const TOOL_BRIDGING_DELAY_MS = 4_500;
+const TOOL_BRIDGING_DELAY_MS = 3_200;
 const MAX_STEP_REASK_FAILURES = 2;
 
 /**
@@ -320,6 +320,7 @@ export class VoiceAgentSession {
   private savedLocationResumeStep: IntakeFieldKey | null = null;
   private readonly phoneReadbackPromptCount = new Map<string, number>();
   private readonly stepReaskFailures = new Map<IntakeFieldKey, number>();
+  private saveBookingConfirmBlockCount = 0;
 
   private activeCallerDraftId: string | null = null;
   private activeCallerDraft = '';
@@ -1467,10 +1468,19 @@ export class VoiceAgentSession {
         this.locationTurnActive = true;
         this.syncControllerGuardContext();
 
+        const resumePromptLine =
+          this.savedLocationResumeStep &&
+          this.savedLocationResumeStep !== 'greeting'
+            ? this.buildCleanLineForCurrentStep(
+                this.savedLocationResumeStep,
+                this.collectedState.getDetails()
+              )
+            : '';
+
         if (this.locationSentThisCall) {
           this.controller.beginForcedCleanStepLineTurn();
           this.sendClientContent(
-            `LOCATION HELP (ALREADY SENT ONCE): Do NOT send another WhatsApp location message in this call. Repeat orally briefly: "${oralLine}" and tell the caller the location has already been sent on WhatsApp. Then continue directly at step "${this.savedLocationResumeStep}" without re-asking captured details. ${this.getLanguageDirective()}`,
+            `LOCATION HELP (ALREADY SENT ONCE): Do NOT send another WhatsApp location message in this call. Repeat orally briefly: "${oralLine}" and tell the caller the location has already been sent on WhatsApp.${resumePromptLine ? ` Then immediately ask: "${resumePromptLine}".` : ''} Booking step remains "${this.savedLocationResumeStep}" without re-asking captured details. ${this.getLanguageDirective()}`,
             true
           );
           this.armTurnStallTimer(this.waitingWatchdogMs);
@@ -1491,7 +1501,7 @@ export class VoiceAgentSession {
           }
           this.controller.beginForcedCleanStepLineTurn();
           this.sendClientContent(
-            `LOCATION HELP (ORAL ONLY): WhatsApp location is disabled or coordinates are missing. Do NOT promise any WhatsApp message. Explain orally verbatim: "${oralLine}". Then continue directly at step "${this.savedLocationResumeStep}" without re-asking captured details. ${this.getLanguageDirective()}`,
+            `LOCATION HELP (ORAL ONLY): WhatsApp location is disabled or coordinates are missing. Do NOT promise any WhatsApp message. Explain orally verbatim: "${oralLine}${resumePromptLine ? ` ${resumePromptLine}` : ''}". Continue directly at step "${this.savedLocationResumeStep}" without re-asking captured details. ${this.getLanguageDirective()}`,
             true
           );
           this.armTurnStallTimer(this.waitingWatchdogMs);
@@ -1513,18 +1523,18 @@ export class VoiceAgentSession {
           this.locationStage = 'oral_explained';
           this.controller.beginForcedCleanStepLineTurn();
           this.sendClientContent(
-            `LOCATION HELP (ORAL ONLY): WhatsApp location is disabled or coordinates are missing. Do NOT promise any WhatsApp message. Speak ONLY orally verbatim: "${oralLine}". Then continue directly at step "${this.savedLocationResumeStep}" without re-asking captured details. ${this.getLanguageDirective()}`,
+            `LOCATION HELP (ORAL ONLY): WhatsApp location is disabled or coordinates are missing. Do NOT promise any WhatsApp message. Speak ONLY orally verbatim: "${oralLine}${resumePromptLine ? ` ${resumePromptLine}` : ''}". Continue directly at step "${this.savedLocationResumeStep}" without re-asking captured details. ${this.getLanguageDirective()}`,
             true
           );
           this.armTurnStallTimer(this.waitingWatchdogMs);
           return;
         }
 
-        // First oral location explanation
+        // First oral location explanation — answer address/landmark from hospital config, then resume exact step!
         this.locationStage = 'oral_explained';
         this.controller.beginForcedCleanStepLineTurn();
         this.sendClientContent(
-          `LOCATION HELP (ORAL FIRST): Explain the hospital location orally in simple words using live settings verbatim: "${oralLine}". Do NOT promise a WhatsApp message yet and do NOT re-ask any already-captured booking detail (booking step remains "${this.savedLocationResumeStep}"). ${this.getLanguageDirective()}`,
+          `LOCATION HELP (ORAL FIRST): Explain the hospital location orally using live settings and immediately resume booking. Speak verbatim: "${oralLine}${resumePromptLine ? ` ${resumePromptLine}` : ''}". Do NOT promise a WhatsApp message yet and do NOT re-ask any already-captured booking detail (booking step remains "${this.savedLocationResumeStep}"). ${this.getLanguageDirective()}`,
           true
         );
         this.armTurnStallTimer(this.waitingWatchdogMs);
@@ -2206,6 +2216,7 @@ export class VoiceAgentSession {
       !this.pendingToolCallInFlight &&
       this.areAllRequiredBookingFieldsReady(updatedDetails)
     ) {
+      this.saveBookingConfirmBlockCount = 0;
       this.armConfirmSaveTimer();
     }
 
@@ -2462,6 +2473,14 @@ export class VoiceAgentSession {
         false
       );
 
+    if (
+      reason === 'locked_field_reask' ||
+      reason === 'step_question_already_asked'
+    ) {
+      console.error(
+        `[VoiceSession ${this.sessionId}] [BUG][ReaskCapturedField] reason=${reason} | step=${currentField}${guardDetail ? ` (${guardDetail})` : ''} | blocked_text="${(blockedText || this.activeAgentDraft).slice(0, 220)}"`
+      );
+    }
     console.warn(
       `[VoiceSession ${this.sessionId}] Outbound speech blocked | reason=${reason}${guardDetail ? ` (${guardDetail})` : ''} | step=${currentField} | blocked_text="${(blockedText || this.activeAgentDraft).slice(0, 220)}" | recovery_line="${safeReplacement}"`
     );
@@ -2660,6 +2679,14 @@ export class VoiceAgentSession {
             currentField,
             this.collectedState.getDetails()
           );
+        if (
+          verdict.reason === 'locked_field_reask' ||
+          verdict.reason === 'step_question_already_asked'
+        ) {
+          console.error(
+            `[VoiceSession ${this.sessionId}] [BUG][ReaskCapturedField] field=${verdict.askedStep || currentField} | reason=${verdict.reason} | step=${currentField} | blocked_text="${rawDraft.slice(0, 220)}"`
+          );
+        }
         console.warn(
           `[VoiceSession ${this.sessionId}] Outbound speech blocked | reason=${verdict.reason}${verdict.detail ? ` (${verdict.detail})` : ''} | step=${currentField} | blocked_text="${rawDraft.slice(0, 220)}" | recovery_line="${recoveryLine}"`
         );
@@ -2831,16 +2858,44 @@ export class VoiceAgentSession {
         const updatedDetails = this.collectedState.getDetails();
         this.controller.onToolCall(toolName, updatedDetails);
 
+        const blockedReason =
+          typeof result.response.blocked_reason === 'string'
+            ? result.response.blocked_reason
+            : '';
+        const isConfirmGateBlock =
+          toolName === 'save_booking' &&
+          result.response.ok === false &&
+          (blockedReason === 'caller_confirmation_required' ||
+            blockedReason === 'reconfirmation_required');
+        const isMissingFieldsBlock =
+          toolName === 'save_booking' &&
+          result.response.ok === false &&
+          blockedReason === 'missing_current_call_fields';
         const isConflictOrUnavailable =
           result.response.conflict === true ||
           result.response.slot_conflict === true ||
           (result.response.ok === false &&
-            (toolName === 'save_booking' || toolName === 'update_booking'));
+            (toolName === 'save_booking' || toolName === 'update_booking') &&
+            !isConfirmGateBlock &&
+            !isMissingFieldsBlock);
         const isScheduleOrAvailabilityLookup =
           toolName === 'get_doctor_schedule' ||
           toolName === 'get_doctors_for_problem';
 
-        if (isConflictOrUnavailable) {
+        if (isConfirmGateBlock) {
+          this.saveBookingConfirmBlockCount += 1;
+          console.warn(
+            `[VoiceSession ${this.sessionId}] save_booking confirmation gate block #${this.saveBookingConfirmBlockCount} | reason=${blockedReason}`
+          );
+          if (this.saveBookingConfirmBlockCount >= 2) {
+            result.response = {
+              ...result.response,
+              stop_retrying: true,
+              error:
+                'STOP RETRYING save_booking until the caller responds! Ask "क्या यह जानकारी सही है?" once clearly and wait for the caller.',
+            };
+          }
+        } else if (isConflictOrUnavailable) {
           this.slotConflictActive = true;
           this.isSlotConflictTurn = true;
           if (this.controller.isConfirmationLocked()) {
@@ -2910,6 +2965,7 @@ export class VoiceAgentSession {
             toolName === 'cancel_booking' ||
             toolName === 'save_no_show_reason')
         ) {
+          this.saveBookingConfirmBlockCount = 0;
           this.slotConflictActive = false;
           this.isSlotConflictTurn = false;
           this.controller.markWorkCompleteForAutoHangup(

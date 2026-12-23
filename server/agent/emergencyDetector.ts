@@ -29,7 +29,7 @@ interface EmergencyPattern {
 
 /** Explicit negations indicating the caller is NOT reporting an emergency. */
 const EMERGENCY_NEGATION_RE =
-  /\b(?:no\s+(?:emergency|chest\s+pain|heart\s+attack|bleeding|accident|breathing\s+(?:issue|problem|trouble))|not\s+an?\s+emergency|koi\s+(?:emergency|bleeding|accident|behoshi)\s+nahi|emergency\s+nahi\s+hai|emergency\s+number\s+(?:kya|batao|bataiye|chahiye))\b|(?:कोई\s+इमरजेंसी\s+नहीं|इमरजेंसी\s+नहीं\s+है|आपातकाल\s+नहीं\s+है|इमरजेंसी\s+नंबर\s+(?:क्या|बताओ|बताइए|चाहिए))/iu;
+  /\b(?:no\s+(?:emergency|chest\s+pain|heart\s+attack|bleeding|accident|breathing\s+(?:issue|problem|trouble))|not\s+an?\s+emergency|koi\s+(?:emergency|bleeding|accident|behoshi)\s+nahi|emergency\s+nahi\s+hai|(?:seene?|sine|chhati)\s+(?:me(?:in)?|pe|par)\s+(?:koi\s+)?dard\s+nahi|chest\s+pain\s+nahi|emergency\s+number\s+(?:kya|batao|bataiye|chahiye))\b|(?:कोई\s+इमरजेंसी\s+नहीं|इमरजेंसी\s+नहीं\s+है|आपातकाल\s+नहीं\s+है|(?:सीने|छाती)\s+(?:में|मे|पे|पर)\s+(?:कोई\s+)?दर्द\s+नहीं|इमरजेंसी\s+नंबर\s+(?:क्या|बताओ|बताइए|चाहिए))/iu;
 
 /**
  * Meaning-based emergency detection rules across Hindi (Devanagari), Hinglish, and English.
@@ -37,12 +37,12 @@ const EMERGENCY_NEGATION_RE =
  * MUST NOT match.
  */
 const EMERGENCY_PATTERNS: readonly EmergencyPattern[] = [
-  // 1. Heart / Chest pain
+  // 1. Heart / Chest pain (deterministic across Devanagari, Hinglish, and English)
   {
     category: 'heart',
     confidence: 'high',
     regex:
-      /\b(?:heart\s*attack|cardiac\s*arrest|chest\s*pain|pain\s+in\s+(?:my\s+|the\s+)?chest|chest\s+heaviness|heavy(?:ness)?\s+in\s+chest|tightness\s+in\s+chest|seene?\s+me(?:in)?\s+(?:dard|bharipan|bhaari|jalan|jakhad|dabav)|sine\s+me(?:in)?\s+(?:dard|bharipan)|chhati\s+me(?:in)?\s+(?:dard|bharipan)|dil\s+ka\s+daura|heart\s+band)\b|(?:हार्ट\s*अटैक|दिल\s+का\s+दौरा|सीने\s+में\s+(?:तेज़\s*|तेज\s*|बहुत\s*)?(?:दर्द|भारीपन|दबाव|जलन|जकड़न)|छाती\s+में\s+(?:तेज़\s*|तेज\s*)?(?:दर्द|भारीपन))/iu,
+      /\b(?:heart\s*(?:attack|pain|problem|band)|cardiac\s*arrest|chest\s*(?:pain|ache|heaviness|tightness|pressure|discomfort|burning|me(?:in)?\s+(?:pain|dard|bharipan|jalan|jakhad|dabav))|pain\s+(?:in|on)\s+(?:my\s+|the\s+|his\s+|her\s+)?chest|heavy(?:ness)?\s+in\s+(?:my\s+|the\s+)?chest|tightness\s+in\s+(?:my\s+|the\s+)?chest|(?:seene?|sine)\s+(?:me(?:in)?|pe|par)\s+(?:\S+\s+){0,3}(?:dard|bharipan|bhaari|bhari|jalan|jakhad|jakdan|dabav|dabaa?o|pain|dukh)|seena\s+(?:dard|dukh|bhaari|bhari)|chhati\s+(?:me(?:in)?|pe|par)?\s*(?:\S+\s+){0,3}(?:dard|bharipan|bhaari|jalan|dabav|pain|dukh)|dil\s+(?:ka\s+daura|me(?:in)?\s+(?:dard|bharipan|pain|dabav)))\b|(?:हार्ट\s*(?:अटैक|पेन|प्रॉब्लम)|दिल\s+का\s+दौरा|दिल\s+(?:में|मे|पे|पर)\s*(?:\S+\s+){0,2}(?:दर्द|भारीपन|दबाव|जलन)|सीने\s+(?:में|मे|पे|पर|के\s+\S+\s+(?:तरफ|ओर))(?:\s+\S+){0,3}\s*(?:दर्द|भारीपन|दबाव|जलन|जकड़न|जकडन|खिंचाव|दुख|दुखन)|सीना\s+(?:दर्द|भारी|दुख)|छाती\s+(?:में|मे|पे|पर|के\s+\S+\s+(?:तरफ|ओर))?(?:\s+\S+){0,3}\s*(?:दर्द|भारीपन|दबाव|जलन|जकड़न|जकडन|दुख))/iu,
   },
 
   // 2. Other life-threatening / critical (checked before stroke_brain so pediatric/cyanosis alerts classify accurately)

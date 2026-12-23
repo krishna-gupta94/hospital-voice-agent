@@ -733,9 +733,21 @@ export function validateOutboundSpeech(
     }
   }
 
+  const awaitingPhoneReadbackConfirm = Boolean(
+    input.pendingPhoneReadbackConfirm && input.pendingPhoneReadbackConfirm.trim()
+  );
+  const normalizedPendingPhoneReadback = awaitingPhoneReadbackConfirm
+    ? normalizePhoneDigits(input.pendingPhoneReadbackConfirm!)
+    : '';
+  const isPhoneReadbackConfirmLine =
+    awaitingPhoneReadbackConfirm &&
+    normalizedPendingPhoneReadback.length === 10 &&
+    spokenPhoneSeqs.some((seq) => normalizePhoneDigits(seq) === normalizedPendingPhoneReadback);
+
   // ── RULE 4: STRICT STEP ORDER (name → age → phone → problem → doctor → date → time → confirm) ──
   if (
     input.pendingTimeClarification &&
+    !isPhoneReadbackConfirmLine &&
     (askedStep === 'confirm' || isConfirmationSummaryRequest(text))
   ) {
     return {
@@ -751,7 +763,8 @@ export function validateOutboundSpeech(
     askedStep &&
     askedStep !== 'greeting' &&
     input.currentStep !== 'greeting' &&
-    !input.pendingChangeField
+    !input.pendingChangeField &&
+    !(isPhoneReadbackConfirmLine && askedStep === 'confirm')
   ) {
     const currentIdx = STRICT_STEP_ORDER.indexOf(input.currentStep);
     const askedIdx = STRICT_STEP_ORDER.indexOf(askedStep);
@@ -773,9 +786,6 @@ export function validateOutboundSpeech(
   }
 
   // ── RULE 3b: LOCKED FIELD RE-ASK BLOCK ──
-  const awaitingPhoneReadbackConfirm = Boolean(
-    input.pendingPhoneReadbackConfirm && input.pendingPhoneReadbackConfirm.trim()
-  );
   if (
     askedStep &&
     askedStep !== pendingStep &&

@@ -79,6 +79,7 @@ import {
 } from './collectedState.ts';
 import {
   deduplicateReplySentences,
+  detectAskedFieldInAgentText,
   evaluateReplyCompleteness,
   isConfirmationSummaryRequest,
   isFalseBookingConfirmationReply,
@@ -88,13 +89,13 @@ import {
 } from './replyCompleteness.ts';
 import {
   CLARIFICATION_LINE,
+  extractPhoneDigitSequences,
   getFieldNotHeardLine,
   getNextMissingStep,
   isFieldValidlyCaptured,
   pickCleanStepReplacement,
   PLAIN_STEP_QUESTION,
   SHORT_STEP_QUESTION,
-  SILENCE_BRIDGE_DELAY_MS,
   SILENCE_BRIDGE_LINE,
   validateOutboundSpeech,
   WAITING_FOR_AGENT_WATCHDOG_MS,
@@ -205,6 +206,19 @@ const MAX_RESUMPTION_RECONNECTS = 3;
 const PENDING_RECOVERY_FLUSH_MS = 250;
 const INTERRUPTED_RECOVERY_GRACE_MS = 260;
 const MODEL_REPLY_START_ECHO_GUARD_MS = 1_400;
+const TOOL_BRIDGING_DELAY_MS = 4_500;
+const MAX_STEP_REASK_FAILURES = 2;
+
+/**
+ * Strips leaked non-Devanagari foreign scripts (Arabic/Urdu and Bengali Unicode blocks)
+ * from outbound agent text so Hindi transcripts & replies stay cleanly Devanagari.
+ */
+function stripForeignScriptLeaks(rawText: string): string {
+  return String(rawText || '')
+    .replace(/[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF\u0980-\u09FF]+/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
 
 const FIELD_DESCRIPTIONS: Record<IntakeFieldKey, string> = {
   greeting: 'how you can assist them today',
@@ -305,6 +319,7 @@ export class VoiceAgentSession {
   private locationTurnActive = false;
   private savedLocationResumeStep: IntakeFieldKey | null = null;
   private readonly phoneReadbackPromptCount = new Map<string, number>();
+  private readonly stepReaskFailures = new Map<IntakeFieldKey, number>();
 
   private activeCallerDraftId: string | null = null;
   private activeCallerDraft = '';
@@ -1308,8 +1323,13 @@ export class VoiceAgentSession {
     }
 
     // EMERGENCY DETECTION (Prompt 2): runs FIRST at any point in the call (even mid-booking)
-    // and stops booking questions immediately with calm guidance + slow digit-by-digit repeat.
-    const emergencyMatch = detectEmergency(utterance);
+    // Checks current utterance AND the joined last 2 utterances so split chest-pain phrases never slip through!
+    const emergencyMatch =
+      detectEmergency(utterance).detected
+        ? detectEmergency(utterance)
+        : this.recentCallerUtterances.length >= 2
+          ? detectEmergency(this.recentCallerUtterances.slice(-2).join(' '))
+          : detectEmergency(utterance);
     if (emergencyMatch.detected) {
       this.emergencyDetected = true;
       if (!this.emergencyCategory) {
@@ -1701,6 +1721,18 @@ export class VoiceAgentSession {
       console.info(
         `[VoiceSession ${this.sessionId}] State captured | ${capturedSummary} | next_step=${this.controller.getCurrentField()}`
       );
+      for (const f of capture.newlyCaptured) {
+        const mappedStep: IntakeFieldKey = f === 'doctor_name' ? 'doctor' : f;
+        this.stepReaskFailures.delete(mappedStep);
+      }
+    }
+
+    if (capture.rejectedFields.length > 0) {
+      for (const rej of capture.rejectedFields) {
+        console.warn(
+          `[VoiceSession ${this.sessionId}] State field rejected | field=${rej.field} | reason=${rej.reason} | step=${preField} | raw="${rej.raw ?? ''}"`
+        );
+      }
     }
 
     if (capture.changed) {
@@ -1791,16 +1823,50 @@ export class VoiceAgentSession {
       return;
     }
 
-    // 2b. Placeholder / gibberish noise at name step ("Bla Bla Bla", "testing"): re-ask name cleanly!
+    const offerCallbackIfReaskCapReached = (step: IntakeFieldKey): boolean => {
+      if (isExistingFlow || this.callbackOffered || this.savedBooking) {
+        return false;
+      }
+      const nextFails = (this.stepReaskFailures.get(step) ?? 0) + 1;
+      this.stepReaskFailures.set(step, nextFails);
+      if (nextFails <= MAX_STEP_REASK_FAILURES) {
+        return false;
+      }
+      this.callbackOffered = true;
+      const callbackNum = this.settings.human_callback_number.trim();
+      const callbackLine = isEnglish
+        ? callbackNum
+          ? `No problem, I am having trouble catching that. Our reception team will call you back from ${callbackNum} to complete your appointment. Thank you!`
+          : 'No problem, I am having trouble catching that. Our reception team will call you back shortly to complete your appointment. Thank you!'
+        : callbackNum
+          ? `कोई बात नहीं, मुझे यह जानकारी ठीक से सुनाई नहीं दे रही है। हमारी रिसेप्शन टीम आपको ${callbackNum} से कॉल करके अपॉइंटमेंट पूरी कर देगी। धन्यवाद!`
+          : 'कोई बात नहीं, मुझे यह जानकारी ठीक से सुनाई नहीं दे रही है। हमारी रिसेप्शन टीम आपको थोड़ी देर में कॉल करके अपॉइंटमेंट पूरी कर देगी। धन्यवाद!';
+      console.warn(
+        `[VoiceSession ${this.sessionId}] Re-ask cap reached | step=${step} | failures=${nextFails} | action=offer_callback`
+      );
+      this.controller.beginForcedCleanStepLineTurn();
+      this.sendClientContent(
+        `Re-ask limit reached for "${step}". Do NOT ask "${step}" again. Speak ONLY this polite callback offer verbatim: "${callbackLine}". ${this.getLanguageDirective()}`,
+        true
+      );
+      this.armTurnStallTimer(this.waitingWatchdogMs);
+      return true;
+    };
+
+    // 2b. Placeholder / gibberish noise at name step ("Bla Bla Bla", "dummy"): re-ask name cleanly!
+    //     Names containing "Test"/"टेस्ट" (e.g. "टेस्ट रमेश कुमार") are valid real names — NEVER reject them here.
     if (
       !isExistingFlow &&
       preField === 'name' &&
       !updatedDetails.name &&
       !pendingNameAfter &&
-      /\b(?:bla|blah|test|testing|dummy|sample|abc|xyz|asdf)\b|(?:ब्ला|टेस्ट|टेस्टिंग|डमी)/iu.test(
+      /\b(?:bla|blah|dummy|sample|abc|xyz|asdf)\b|(?:ब्ला|डमी)/iu.test(
         utterance
       )
     ) {
+      if (offerCallbackIfReaskCapReached('name')) {
+        return;
+      }
       const nameNotHeard = !this.controller.hasClarificationBeenUsed('name')
         ? getFieldNotHeardLine('name', isEnglish ? 'english' : 'hindi')
         : isEnglish
@@ -1867,6 +1933,9 @@ export class VoiceAgentSession {
         return;
       }
       if (phoneFailsAfter >= 2 && phoneFailsAfter > prevPhoneFails) {
+        if (offerCallbackIfReaskCapReached('phone')) {
+          return;
+        }
         const slowDownLine = isEnglish
           ? 'No problem, please say your 10-digit mobile number slowly digit by digit — first 5 digits, then the remaining 5 digits.'
           : 'Koi baat nahi, kripya apna 10-digit mobile number aaram se ek-ek ank karke batayein — pehle 5 ank, phir baaki 5 ank.';
@@ -1885,6 +1954,9 @@ export class VoiceAgentSession {
         (capture.lastPhoneDigitCount > 0 && capture.lastPhoneDigitCount !== 10) ||
         (phoneFailsAfter === 1 && phoneFailsAfter > prevPhoneFails && !phoneFragmentAfter)
       ) {
+        if (offerCallbackIfReaskCapReached('phone')) {
+          return;
+        }
         const phoneRetryLine = getFieldNotHeardLine(
           'phone',
           isEnglish ? 'english' : 'hindi'
@@ -1901,6 +1973,36 @@ export class VoiceAgentSession {
         this.armTurnStallTimer(this.waitingWatchdogMs);
         return;
       }
+    }
+
+    // 4b. Hard re-ask loop cap (at most 2 failed retries per uncaptured field, never 51 turns):
+    //     On the 3rd consecutive failure on the same step, offer a reception callback cleanly
+    //     (keeping all already-captured fields intact) instead of looping forever.
+    //     Legitimate hospital FAQ / related questions do NOT count as failed retries.
+    const isRelatedFaqQuestion =
+      transcriptOutcome.action === 'meaningful' &&
+      transcriptOutcome.category === 'related_question';
+    const curStepAfterIngest = this.controller.getCurrentField();
+    if (
+      !isExistingFlow &&
+      !this.callbackOffered &&
+      !this.savedBooking &&
+      !isRepeatOrTranslate &&
+      !isRelatedFaqQuestion &&
+      !pendingNameAfter &&
+      !pendingPhoneReadbackAfter &&
+      !pendingTimeClarificationAfter &&
+      preField !== 'greeting' &&
+      preField !== 'confirm' &&
+      curStepAfterIngest === preField &&
+      !isFieldValidlyCaptured(updatedDetails, preField) &&
+      !capture.changed
+    ) {
+      if (offerCallbackIfReaskCapReached(preField)) {
+        return;
+      }
+    } else if (curStepAfterIngest !== preField) {
+      this.stepReaskFailures.delete(preField);
     }
 
     // 5. Caller declined suggested doctor (exact or nearest alternative) -> NOW offer callback!
@@ -2163,7 +2265,9 @@ export class VoiceAgentSession {
       this.activeAgentDraft = joinTranscriptionChunk(this.activeAgentDraft, chunk);
     }
 
-    const sanitized = sanitizeAgentUtterance(this.activeAgentDraft);
+    const sanitized = stripForeignScriptLeaks(
+      sanitizeAgentUtterance(this.activeAgentDraft)
+    );
     const details = this.collectedState.getDetails();
 
     // Extra voice-layer check for Hindi opening greeting repeat (since replyCompleteness.ts is untouched)
@@ -2222,6 +2326,52 @@ export class VoiceAgentSession {
           `[VoiceSession ${this.sessionId}] State captured | date="${nextDetails.date}" | source=caller_date_match`
         );
         this.controller.syncDetails(nextDetails);
+        this.syncControllerGuardContext();
+        this.transport.sendEvent({ type: 'details', details: nextDetails });
+        this.syncHub.notifyCallDetailsUpdated(this.buildActiveCallSnapshot());
+        // Reset dropped turn flag and re-check with updated state
+        this.controller.beginForcedCleanStepLineTurn();
+        check = this.controller.checkModelUtteranceText(sanitized);
+      }
+    }
+
+    // Matching safeguard for `invented_phone_readback`: if `state.phone` was still empty
+    // (e.g., ASR dropped a Hindi word token or lagged while Gemini's audio heard all 10 digits)
+    // and the agent read back digits matching what the caller JUST spoke, persist `state.phone`
+    // immediately and ALLOW the readback instead of blocking and looping!
+    if (
+      check.suppress &&
+      check.reason === 'invented_phone_readback' &&
+      !details.phone.trim()
+    ) {
+      const spokenSeqs = extractPhoneDigitSequences(
+        sanitized,
+        this.settings.human_callback_number,
+        this.settings.emergencyNumber
+      );
+      const tenDigitCandidate = spokenSeqs.find((s) => s.length === 10);
+      const recentCallerJoined = [
+        ...this.recentCallerUtterances.slice(-2),
+        this.activeCallerDraft.trim(),
+      ]
+        .filter(Boolean)
+        .join(' ');
+      if (
+        tenDigitCandidate &&
+        this.collectedState.capturePhoneFromCallerIfMatch(
+          tenDigitCandidate,
+          recentCallerJoined
+        )
+      ) {
+        const nextDetails = this.collectedState.getDetails();
+        console.info(
+          `[VoiceSession ${this.sessionId}] State captured | phone="${nextDetails.phone}" | source=caller_phone_readback_match`
+        );
+        this.stepReaskFailures.delete('phone');
+        this.controller.syncDetails(
+          nextDetails,
+          Boolean(this.collectedState.getPendingPhoneReadbackConfirm())
+        );
         this.syncControllerGuardContext();
         this.transport.sendEvent({ type: 'details', details: nextDetails });
         this.syncHub.notifyCallDetailsUpdated(this.buildActiveCallSnapshot());
@@ -2395,7 +2545,9 @@ export class VoiceAgentSession {
       return;
     }
 
-    const rawDraft = sanitizeAgentUtterance(this.activeAgentDraft);
+    const rawDraft = stripForeignScriptLeaks(
+      sanitizeAgentUtterance(this.activeAgentDraft)
+    );
     const hadAudio = this.currentTurnHadAudio;
     const wasInterrupted = this.currentTurnInterruptedByServer;
 
@@ -2873,10 +3025,10 @@ export class VoiceAgentSession {
 
   private getLanguageDirective(): string {
     if (this.callerLanguage === 'hindi') {
-      return 'IMPORTANT: Reply strictly in natural spoken Hindi (matching the caller) — NEVER switch to English or mix Hindi and English in one sentence.';
+      return 'IMPORTANT: Write and speak strictly in natural Hindi using Devanagari script ONLY (देवनागरी) — NEVER use Urdu/Arabic, Bengali, or other scripts, and NEVER switch to English.';
     }
     if (this.callerLanguage === 'hinglish') {
-      return 'IMPORTANT: Reply in warm natural Hindi (matching the caller) — NEVER force English on a Hindi caller.';
+      return 'IMPORTANT: Write and speak in warm natural Hindi using Devanagari script ONLY (देवनागरी) — NEVER use Urdu/Arabic or Bengali script, and NEVER force English on a Hindi caller.';
     }
     return 'IMPORTANT: Reply FULLY in simple, clear Indian English (polite, plain words, natural Indian phrasing, no American/British slang or accent). NEVER speak Hindi or mix Hindi words into English sentences.';
   }
@@ -3102,7 +3254,16 @@ export class VoiceAgentSession {
         this.controller.hasClarificationBeenUsed(field)
       )
     ) {
-      return preferredReplacement.trim();
+      // Never emit a replacement that re-asks a field already validly captured in state
+      const replAsked = detectAskedFieldInAgentText(preferredReplacement);
+      const replAlreadyCaptured =
+        replAsked &&
+        replAsked !== 'greeting' &&
+        replAsked !== 'confirm' &&
+        isFieldValidlyCaptured(details, replAsked);
+      if (!replAlreadyCaptured) {
+        return preferredReplacement.trim();
+      }
     }
     const targetStep = getNextMissingStep(details, field);
     if (targetStep === 'confirm') {
@@ -3137,6 +3298,7 @@ export class VoiceAgentSession {
     field: IntakeFieldKey
   ): void {
     this.recoveryAttemptsThisTurn += 1;
+    this.ignoreStaleEmptyTurnCompleteUntilMs = Date.now() + 900;
     this.controller.beginForcedCleanStepLineTurn();
     const details = this.collectedState.getDetails();
     const cleanStepLine = this.buildCleanLineForCurrentStep(field, details);
@@ -3156,6 +3318,7 @@ export class VoiceAgentSession {
 
   private triggerGuardRecovery(reason: string, replacement?: string): void {
     this.recoveryAttemptsThisTurn += 1;
+    this.ignoreStaleEmptyTurnCompleteUntilMs = Date.now() + 900;
     this.discardAgentDraft();
 
     // ALWAYS unlock a server-mandated forced clean step line turn so the replacement
@@ -3314,7 +3477,7 @@ export class VoiceAgentSession {
         true
       );
       this.armTurnStallTimer(this.waitingWatchdogMs);
-    }, SILENCE_BRIDGE_DELAY_MS);
+    }, TOOL_BRIDGING_DELAY_MS);
   }
 
   private clearBridgingTimer(): void {

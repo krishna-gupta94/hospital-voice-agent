@@ -247,8 +247,6 @@ const NON_NAME_WORDS = new Set([
   'message',
   'bla',
   'blah',
-  'test',
-  'testing',
   'dummy',
   'sample',
   'unknown',
@@ -346,8 +344,6 @@ const NON_NAME_WORDS = new Set([
   'बिल्कुल',
   'कन्फर्म',
   'ब्ला',
-  'टेस्ट',
-  'टेस्टिंग',
   'डमी',
 ]);
 
@@ -390,28 +386,61 @@ const SPOKEN_DIGIT_WORDS: Record<string, string> = {
   nau: '9',
   nav: '9',
   no: '9',
-  // Devanagari spoken phone digits
+  // Devanagari spoken phone digits (incl. common Hindi/Hinglish ASR variants)
   'शून्य': '0',
+  'शुन्य': '0',
+  'शुण्य': '0',
+  'शुन': '0',
   'जीरो': '0',
   'ज़ीरो': '0',
+  'जिरो': '0',
+  'ज़िरो': '0',
+  'ज़ीरों': '0',
   'सून्य': '0',
   'सिफर': '0',
   'सिफ़र': '0',
+  'सीफर': '0',
   'ओ': '0',
   'एक': '1',
+  'इक': '1',
+  'वन': '1',
   'दो': '2',
+  'दू': '2',
+  'टू': '2',
+  'टु': '2',
   'तीन': '3',
+  'थ्री': '3',
   'चार': '4',
+  'फोर': '4',
+  'फ़ोर': '4',
+  'फॉर': '4',
   'पांच': '5',
   'पाँच': '5',
+  'पांचों': '5',
+  'पच': '5',
+  'पञ्च': '5',
+  'फाइव': '5',
+  'फ़ाइव': '5',
   'छह': '6',
   'छः': '6',
   'छे': '6',
+  'छै': '6',
   'छ': '6',
+  'चे': '6',
+  'सिक्स': '6',
   'सात': '7',
+  'सांत': '7',
+  'सेवन': '7',
+  'सेवेन': '7',
   'आठ': '8',
+  'आट': '8',
+  'एट': '8',
+  'एठ': '8',
   'नौ': '9',
   'नव': '9',
+  'नो': '9',
+  'नाइन': '9',
+  'नाईन': '9',
 };
 
 const SPOKEN_TWO_DIGIT_PHONE_WORDS: Record<string, string> = {
@@ -463,14 +492,89 @@ const SPOKEN_TWO_DIGIT_PHONE_WORDS: Record<string, string> = {
   ninyanve: '99',
   ninyaanve: '99',
   'दस': '10',
+  'ग्यारह': '11',
+  'बारह': '12',
+  'तेरह': '13',
+  'चौदह': '14',
+  'पंद्रह': '15',
+  'सोलह': '16',
+  'सत्रह': '17',
+  'अठारह': '18',
+  'उन्नीस': '19',
   'बीस': '20',
+  'इक्कीस': '21',
+  'बाईस': '22',
+  'तेईस': '23',
+  'चौबीस': '24',
+  'पच्चीस': '25',
+  'छब्बीस': '26',
+  'सत्ताईस': '27',
+  'अट्ठाईस': '28',
+  'उनतीस': '29',
   'तीस': '30',
+  'इकतीस': '31',
+  'बत्तीस': '32',
+  'तैंतीस': '33',
+  'चौंतीस': '34',
+  'पैंतीस': '35',
+  'छत्तीस': '36',
+  'सैंतीस': '37',
+  'अड़तीस': '38',
+  'उनतालीस': '39',
   'चालीस': '40',
+  'इकतालीस': '41',
+  'बयालीस': '42',
+  'तैंतालीस': '43',
+  'चवालीस': '44',
+  'पैंतालीस': '45',
+  'छियालीस': '46',
+  'सैंतालीस': '47',
+  'अड़तालीस': '48',
+  'उनचास': '49',
   'पचास': '50',
+  'इक्यावन': '51',
+  'बावन': '52',
+  'तिरपन': '53',
+  'चौवन': '54',
+  'पचपन': '55',
+  'छप्पन': '56',
+  'सत्तावन': '57',
+  'अट्ठावन': '58',
+  'उनसठ': '59',
   'साठ': '60',
+  'इकसठ': '61',
+  'बासठ': '62',
+  'तिरसठ': '63',
+  'चौंसठ': '64',
+  'पैंसठ': '65',
+  'छियासठ': '66',
+  'सड़सठ': '67',
+  'अड़सठ': '68',
+  'उनहत्तर': '69',
   'सत्तर': '70',
+  'इकहत्तर': '71',
+  'बहत्तर': '72',
+  'तिहत्तर': '73',
+  'चौहत्तर': '74',
+  'पचहत्तर': '75',
+  'छहत्तर': '76',
+  'सतहत्तर': '77',
+  'अठहत्तर': '78',
+  'उनासी': '79',
   'अस्सी': '80',
+  'इक्यासी': '81',
+  'बयासी': '82',
+  'तिरासी': '83',
+  'चौरासी': '84',
+  'पचासी': '85',
+  'छियासी': '86',
+  'सतासी': '87',
+  'अठासी': '88',
+  'नवासी': '89',
   'नब्बे': '90',
+  'इक्यानवे': '91',
+  'बानवे': '92',
+  'तिरानवे': '93',
   'चौरानवे': '94',
   'पचानवे': '95',
   'छियानवे': '96',
@@ -921,7 +1025,8 @@ export function extractSpokenAge(
  *   and triggers digit-by-digit re-confirmation.
  */
 export function extractSpokenPhoneDigits(raw: string): string {
-  const converted = convertDevanagariDigits(String(raw || ''));
+  const nfc = String(raw || '').normalize('NFC');
+  const converted = convertDevanagariDigits(nfc);
 
   // Remove unambiguous non-phone numbers (ISO dates, clock times, explicit ages) before digit extraction
   const scrubbed = converted
@@ -937,7 +1042,7 @@ export function extractSpokenPhoneDigits(raw: string): string {
   );
 
   const directDigits = normalizePhoneDigits(withoutExplicitCountryCode);
-  const hasSpokenNumberWords = /\b(?:zero|oh|shunya|sunya|sifer|sifar|one|ek|two|do|three|teen|four|char|chaar|five|paanch|panch|six|chhe|che|chhah|chah|chay|seven|saat|sat|eight|aath|ath|nine|nau|nav|double|triple)\b|(?:शून्य|जीरो|ज़ीरो|सिफर|एक|दो|तीन|चार|पांच|पाँच|छह|छः|छे|सात|आठ|नौ|नव|डबल|ट्रिपल)/iu.test(
+  const hasSpokenNumberWords = /\b(?:zero|oh|shunya|sunya|sifer|sifar|one|ek|two|do|three|teen|four|char|chaar|five|paanch|panch|six|chhe|che|chhah|chah|chay|seven|saat|sat|eight|aath|ath|nine|nau|nav|double|triple)\b|(?:शून्य|शुन्य|शुण्य|जीरो|ज़ीरो|जिरो|ज़िरो|सून्य|सिफर|सिफ़र|सीफर|एक|इक|वन|दो|टू|टु|तीन|थ्री|चार|फोर|फ़ोर|फॉर|पांच|पाँच|फाइव|फ़ाइव|छह|छः|छे|छै|सिक्स|सात|सांत|सेवन|सेवेन|आठ|आट|एट|एठ|नौ|नव|नाइन|नाईन|डबल|ट्रिपल)/iu.test(
     withoutExplicitCountryCode
   );
   if (directDigits.length === 10 && !hasSpokenNumberWords) {
@@ -983,8 +1088,8 @@ export function extractSpokenPhoneDigits(raw: string): string {
       repeatNext = 1;
       continue;
     }
-    // Avoid treating "no" as 9 unless surrounded by digits/phone context
-    if (tok === 'no' && built.length === 0) {
+    // Avoid treating "no" / "नो" as 9 unless already building phone digits
+    if ((tok === 'no' || tok === 'नो') && built.length === 0) {
       repeatNext = 1;
       continue;
     }
@@ -1581,6 +1686,62 @@ export class CallCollectedState {
   }
 
   /**
+   * If `details.phone` is still empty when the agent reads back a 10-digit phone number,
+   * checks whether that readback matches digits (numeric or Hindi/English words) the caller
+   * just spoke (exact 10-digit match OR >= 7-digit ordered subsequence/prefix match when ASR
+   * dropped 1-3 tokens while Gemini's native audio heard all 10 digits).
+   * Persists the digits into `details.phone`, locks it, and queues readback confirmation
+   * instead of falsely blocking a correct readback as `invented_phone_readback`.
+   */
+  capturePhoneFromCallerIfMatch(
+    agentSpokenDigits: string,
+    recentCallerText: string
+  ): boolean {
+    if (this.details.phone.trim() || !recentCallerText.trim()) {
+      return false;
+    }
+    const candidate = normalizePhoneDigits(agentSpokenDigits);
+    if (!isValidPhone(candidate)) {
+      return false;
+    }
+    const callerDigits = extractSpokenPhoneDigits(recentCallerText);
+    if (callerDigits.length < 6) {
+      return false;
+    }
+    let matches = callerDigits === candidate;
+    if (!matches && callerDigits.length >= 7) {
+      // Check if caller's transcribed digits form a contiguous substring or ordered subsequence of candidate
+      if (candidate.includes(callerDigits)) {
+        matches = true;
+      } else {
+        let matched = 0;
+        let ci = 0;
+        for (let i = 0; i < callerDigits.length && ci < candidate.length; i += 1) {
+          const idx = candidate.indexOf(callerDigits[i], ci);
+          if (idx >= 0) {
+            matched += 1;
+            ci = idx + 1;
+          }
+        }
+        if (matched >= 7 && matched >= callerDigits.length - 1) {
+          matches = true;
+        }
+      }
+    }
+    if (!matches) {
+      return false;
+    }
+    const formatted = formatPhoneDisplay(candidate);
+    this.details.phone = formatted;
+    this.lockedFields.add('phone');
+    this.pendingPhoneFragment = '';
+    this.lastCallerInvalidPhoneDigits = '';
+    this.phoneFailedAttempts = 0;
+    this.pendingPhoneReadbackConfirm = formatted;
+    return true;
+  }
+
+  /**
    * Marks the booking confirmed by the caller, locks EVERY captured field so
    * none can be re-asked, and clears any single-field pending change.
    */
@@ -1776,6 +1937,7 @@ export class CallCollectedState {
   ): {
     changed: boolean;
     newlyCaptured: LockableField[];
+    rejectedFields: Array<{ field: LockableField; reason: string; raw?: string }>;
     volunteeredChange: PendingFieldChange | null;
     latestCorrection: PendingFieldChange | null;
     lastPhoneDigitCount: number;
@@ -1785,6 +1947,7 @@ export class CallCollectedState {
       return {
         changed: false,
         newlyCaptured: [],
+        rejectedFields: [],
         volunteeredChange: this.getPendingFieldChange(),
         latestCorrection: null,
         lastPhoneDigitCount: 0,
@@ -1801,6 +1964,7 @@ export class CallCollectedState {
     const before = JSON.stringify(this.details);
     const wasConfirmedBefore = Boolean(this.details.confirmed);
     const newlyCaptured: LockableField[] = [];
+    const rejectedFields: Array<{ field: LockableField; reason: string; raw?: string }> = [];
     const volunteeredChanges: PendingFieldChange[] = [];
     let lastPhoneDigitCount = 0;
     const isCorrection = CORRECTION_CUE.test(text);
@@ -1811,7 +1975,12 @@ export class CallCollectedState {
 
     // Shared caller acknowledgement & meta-question detectors
     const isConfirmationOrAck =
-      /^(?:(?:ji|haan|han|ha|yes|yeah|yep|ok|okay|sure|fine|good|perfect|alright|bilkul|ekdum|sahi|correct|right|theek|thik|accha|achha|confirm|confirmed|book|booking|appointment|proceed|go\s+ahead|please|pls|that'?s|that|this|it'?s|it|is|are|all|everything|information|info|sir|madam|ma'?am|mam|kar\s+dijiye|kar\s+do|kar\s+doon|hai|hain|saari|sari|details|jaankari|jankari|sab|sabhi|जी|हाँ|हां|बिल्कुल|सही|ठीक|है|हैं|कन्फर्म|बुक|कर\s+दीजिए|कर\s+दो|जानकारी|सब)[,.\s!?।]*)+$/iu.test(
+      /^(?:(?:ji|haan|han|ha|yes|yeah|yep|yup|ok|okay|sure|fine|good|great|perfect|alright|bilkul|ekdum|sahi|correct|right|theek|thik|accha|achha|pakka|pakki|final|finalize|fix|definitely|absolutely|done|confirm|confirmed|book|booking|appointment|proceed|go|ahead|do|it|now|ready|sounds|looks|please|pls|that'?s|that|this|it'?s|is|are|all|everything|information|info|my|the|sir|madam|ma'?am|mam|bhaiya|doctor|sahab|thanks|thank|you|kar\s+dijiye|kar\s+do|kar\s+den|kar\s+dijiye(?:ga)?|kar\s+doon|karna|karwa|bna|bana|laga|hai|hain|ho|gaya|saari|sari|details|jaankari|jankari|sab|sabhi|yahi|wahi|जी|हाँ|हां|बिल्कुल|सही|ठीक|पक्का|पक्की|फिक्स|फाइनल|डन|बढ़िया|अच्छा|ओके|यस|यही|वही|है|हैं|हो|गया|कन्फर्म|कन्फ़र्म|कंफर्म|बुक|बुकिंग|अपॉइंटमेंट|अपाइंटमेंट|पर्चा|पर्ची|बना|लगा|कर\s+दीजिए|कर\s+दीजिएगा|कर\s+दो|कर\s+दें|कर\s+दूँ|लीजिए|धन्यवाद|शुक्रिया|भैया|सर|मैडम|डॉक्टर|साहब|जानकारी|सब|सभी)[,.\s!?।]*)+$/iu.test(
+        text
+      );
+    const hasExplicitConfirmAtSummary =
+      isConfirmationOrAck ||
+      /^(?:(?:ji|haan|han|ha|yes|yeah|yep|ok|okay|bilkul|sahi|theek|thik|pakka|confirm|जी|हाँ|हां|बिल्कुल|सही|ठीक|पक्का|कन्फर्म|कंफर्म)(?:$|[\s,।.!?]).{0,60}(?:^|[\s,।.!?])(?:sahi|theek|thik|correct|right|book|confirm|kar\s+do|kar\s+dijiye|pakka|final|done|सही|ठीक|बुक|कन्फर्म|कंफर्म|पक्का|कर\s+दो|कर\s+दीजिए|कर\s+दें|लगा\s+दो|बना\s+दो)(?:$|[\s,।.!?]))/iu.test(
         text
       );
     const isDoctorConfirmationCue =
@@ -1957,6 +2126,11 @@ export class CallCollectedState {
         if (cleaned) {
           if (shouldLock && isNameUncertainOrGarbled(cleaned, text)) {
             this.pendingNameConfirmation = cleaned;
+            rejectedFields.push({
+              field: 'name',
+              reason: 'uncertain_or_garbled_deferred_to_confirm',
+              raw: cleaned,
+            });
           } else {
             const prev = this.details.name;
             const changedAfterLock = Boolean(
@@ -1974,8 +2148,26 @@ export class CallCollectedState {
               });
             }
           }
+        } else if (currentField === 'name' || hasNameIntro) {
+          rejectedFields.push({
+            field: 'name',
+            reason: 'clean_person_name_empty',
+            raw: text.slice(0, 80),
+          });
         }
+      } else if (currentField === 'name') {
+        rejectedFields.push({
+          field: 'name',
+          reason: isIntentSentence ? 'intent_sentence_at_name_step' : 'no_name_intro',
+          raw: text.slice(0, 80),
+        });
       }
+    } else if (currentField === 'name' && isQuestionOrMetaSentence && !this.details.name) {
+      rejectedFields.push({
+        field: 'name',
+        reason: 'question_or_meta_sentence',
+        raw: text.slice(0, 80),
+      });
     }
 
     // 3. Age (Latin + Devanagari: "मेरी उम्र 19 साल है।", "19 साल", "Meri umr hai 20 saal")
@@ -2104,6 +2296,11 @@ export class CallCollectedState {
           // Reject any non-10-digit capture (e.g. 8 digits) cleanly rather than advancing or buffering junk
           this.pendingPhoneFragment = '';
           this.phoneFailedAttempts += 1;
+          rejectedFields.push({
+            field: 'phone',
+            reason: `invalid_digit_count_${chunkDigits.length}`,
+            raw: chunkDigits,
+          });
         }
       } else if (
         shouldLock &&
@@ -2114,6 +2311,11 @@ export class CallCollectedState {
       ) {
         this.pendingPhoneFragment = '';
         this.phoneFailedAttempts += 1;
+        rejectedFields.push({
+          field: 'phone',
+          reason: `no_10_digit_phone_extracted_${chunkDigits.length}`,
+          raw: text.slice(0, 80),
+        });
       }
     }
 
@@ -2396,11 +2598,13 @@ export class CallCollectedState {
       !this.pendingTimeClarification &&
       !this.pendingNameConfirmation &&
       (currentField === 'confirm' || this.pendingFieldChange !== null) &&
-      isConfirmationOrAck &&
-      !resolvedDate &&
-      !resolvedTime &&
+      !isExplicitDecline &&
+      !isQuestionOrMetaSentence &&
+      ((isConfirmationOrAck && !resolvedDate && !resolvedTime) ||
+        hasExplicitConfirmAtSummary) &&
       volunteeredChanges.length === 0
     ) {
+      this.pendingPhoneReadbackConfirm = '';
       this.markConfirmedByCaller();
     }
 
@@ -2421,6 +2625,7 @@ export class CallCollectedState {
     return {
       changed: JSON.stringify(this.details) !== before,
       newlyCaptured,
+      rejectedFields,
       volunteeredChange: this.getPendingFieldChange(),
       latestCorrection:
         volunteeredChanges.length > 0

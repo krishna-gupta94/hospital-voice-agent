@@ -557,17 +557,20 @@ describe('Prompt 2 of 3 — Emergency Detection & Closed-Day Guard', () => {
 
     // Tool-level HARD GATE: whole-hospital closed day refused in save_booking
     const state = new CallCollectedState();
-    state.applyToolPatch({
-      intent: 'booking',
-      name: 'Rahul Sharma',
-      age: '30',
-      phone: '9876543210',
-      service: 'Fever',
-      doctor_name: 'Dr. Rajesh Verma',
-      date: '2026-12-22',
-      time: '10:00 AM',
-      confirmed: true,
-    });
+    state.applyToolPatch(
+      {
+        intent: 'booking',
+        name: 'Rahul Sharma',
+        age: '30',
+        phone: '9876543210',
+        service: 'Fever',
+        doctor_name: 'Dr. Rajesh Verma',
+        date: '2026-12-22',
+        time: '10:00 AM',
+        confirmed: true,
+      },
+      { now: TEST_NOW }
+    );
     const closedRes = await executeAgentTool(
       'save_booking',
       {
@@ -588,7 +591,7 @@ describe('Prompt 2 of 3 — Emergency Detection & Closed-Day Guard', () => {
         getTranscript: () => [],
         getDetails: () => state.getDetails(),
         setDetails: (d) => {
-          state.applyToolPatch(d, { allowOverwriteLocked: true });
+          state.applyToolPatch(d, { allowOverwriteLocked: true, now: TEST_NOW });
         },
       }
     );
@@ -599,7 +602,10 @@ describe('Prompt 2 of 3 — Emergency Detection & Closed-Day Guard', () => {
     assert.equal(h.repo.appointments.length, 0);
 
     // Tool-level HARD GATE: doctor on leave (2026-12-24, Dr. Rajesh Verma code 01) refused & offers Dr. Meera Nair
-    state.applyToolPatch({ date: '2026-12-24', confirmed: true }, { allowOverwriteLocked: true });
+    state.applyToolPatch(
+      { date: '2026-12-24', confirmed: true },
+      { allowOverwriteLocked: true, now: TEST_NOW }
+    );
     const leaveRes = await executeAgentTool(
       'save_booking',
       {
@@ -620,7 +626,7 @@ describe('Prompt 2 of 3 — Emergency Detection & Closed-Day Guard', () => {
         getTranscript: () => [],
         getDetails: () => state.getDetails(),
         setDetails: (d) => {
-          state.applyToolPatch(d, { allowOverwriteLocked: true });
+          state.applyToolPatch(d, { allowOverwriteLocked: true, now: TEST_NOW });
         },
       }
     );

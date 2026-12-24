@@ -8,11 +8,21 @@ import {
   formatReadableCalendarDate,
   formatRelativeDates,
   isFullName,
+  isValidFutureIsoDate,
   isValidPhone,
+  isValidRealIsoDate,
   mergeCollectedDetails,
   normalizePhoneDigits,
   parseAge,
 } from './detailExtractor.ts';
+
+/** Masks a phone number for logs so only the last 4 digits are visible (e.g., ******6305). */
+export function maskPhoneLast4(rawPhone: string): string {
+  const digits = normalizePhoneDigits(rawPhone || '');
+  if (!digits) return '';
+  const tail = digits.slice(-4);
+  return `${'*'.repeat(Math.max(0, digits.length - tail.length))}${tail}`;
+}
 import type { IntakeFieldKey } from './conversationController.ts';
 import {
   formatSpokenTimeEnglish,
@@ -1257,7 +1267,11 @@ export function resolveDateFromSpeech(
   if (/\b(parso|parson|day\s+after\s+tomorrow)\b|(?:परसों|परसो)/iu.test(low)) {
     return dates.dayAfterIso;
   }
-  if (/\b(kal|tomorrow)\b|(?:कल)/iu.test(low)) {
+  const isPastYesterdayCue =
+    /\b(?:yesterday|beete\s+kal|pichle\s+kal|last\s+day)\b|(?:बीते\s+कल|पिछले\s+कल|कल\s+(?:गया|गयी|गई|था|थी|हुआ|हुई))/iu.test(
+      low
+    );
+  if (!isPastYesterdayCue && (/\b(kal|tomorrow)\b|(?:कल)/iu.test(low))) {
     return dates.tomorrowIso;
   }
   if (/\b(aaj|aj|today)\b|(?:आज)/iu.test(low)) {
@@ -1529,7 +1543,9 @@ export class CallCollectedState {
   private lastCallerInvalidPhoneDigits = '';
   private phoneFailedAttempts = 0;
   private pendingPhoneReadbackConfirm = '';
+  private phoneCaptureNeedsReadback = false;
   private pendingNameConfirmation = '';
+  private earlierCallerName = '';
   private suggestedDoctorName = '';
   private suggestedDoctorIsAlternative = false;
   private suggestedDoctorDeclined = false;
@@ -1559,7 +1575,11 @@ export class CallCollectedState {
     }
     if (this.details.service) this.lockedFields.add('service');
     if (this.details.doctor_name) this.lockedFields.add('doctor_name');
-    if (this.details.date) this.lockedFields.add('date');
+    if (this.details.date && isValidRealIsoDate(this.details.date)) {
+      this.lockedFields.add('date');
+    } else if (this.details.date) {
+      this.details.date = '';
+    }
     if (this.details.time) this.lockedFields.add('time');
   }
 
@@ -1625,8 +1645,18 @@ export class CallCollectedState {
     return this.pendingPhoneReadbackConfirm;
   }
 
+  /**
+   * True ONLY when next_step should hold on 'phone' for a low-confidence retry,
+   * stitched fragment, or caller-corrected number readback — never for a clean
+   * first-try 10-digit capture (including clean Hindi-word digits).
+   */
+  needsPhoneReadbackHold(): boolean {
+    return Boolean(this.pendingPhoneReadbackConfirm && this.phoneCaptureNeedsReadback);
+  }
+
   clearPendingPhoneReadbackConfirm(): void {
     this.pendingPhoneReadbackConfirm = '';
+    this.phoneCaptureNeedsReadback = false;
   }
 
   getLastCallerInvalidPhoneDigits(): string {
@@ -1738,6 +1768,7 @@ export class CallCollectedState {
     this.lastCallerInvalidPhoneDigits = '';
     this.phoneFailedAttempts = 0;
     this.pendingPhoneReadbackConfirm = formatted;
+    this.phoneCaptureNeedsReadback = true;
     return true;
   }
 
@@ -1801,8 +1832,8 @@ export class CallCollectedState {
     if (this.pendingNameConfirmation) return 'name';
     if (!this.lockedFields.has('name') && !this.details.name) return 'name';
     if (!this.lockedFields.has('age') && !this.details.age) return 'age';
-    if (this.pendingPhoneReadbackConfirm) return 'phone';
-    if (!this.lockedFields.has('phone') && !this.details.phone) return 'phone';
+    if (this.pendingPhoneReadbackConfirm && this.phoneCaptureNeedsReadback) return 'phone';
+    if (!this.lockedFields.has('phone') && !isValidPhone(this.details.phone)) return 'phone';
     if (!this.lockedFields.has('service') && !this.details.service) return 'service';
     if (!this.lockedFields.has('doctor_name') && !this.details.doctor_name) return 'doctor';
     if (!this.lockedFields.has('date') && !this.details.date) return 'date';
@@ -1832,7 +1863,7 @@ export class CallCollectedState {
    */
   applyToolPatch(
     patch: Partial<CollectedDetails>,
-    options?: { allowOverwriteLocked?: boolean; lockDoctor?: boolean }
+    options?: { allowOverwriteLocked?: boolean; lockDoctor?: boolean; now?: Date }
   ): boolean {
     const before = JSON.stringify(this.details);
     const cleanedPatch: Partial<CollectedDetails> = { ...patch };
@@ -1861,6 +1892,19 @@ export class CallCollectedState {
         cleanedPatch.phone = formatPhoneDisplay(digits);
       } else if (this.lockedFields.has('phone')) {
         delete cleanedPatch.phone;
+      }
+    }
+
+    if (typeof cleanedPatch.date === 'string' && cleanedPatch.date.trim()) {
+      const nowRef = options?.now ?? new Date();
+      const rawDate = cleanedPatch.date.trim();
+      const normalizedDate = isValidFutureIsoDate(rawDate, nowRef)
+        ? rawDate
+        : resolveDateFromSpeech(rawDate, nowRef);
+      if (normalizedDate && isValidFutureIsoDate(normalizedDate, nowRef)) {
+        cleanedPatch.date = normalizedDate;
+      } else {
+        delete cleanedPatch.date;
       }
     }
 
@@ -1908,7 +1952,9 @@ export class CallCollectedState {
     if (this.details.doctor_name && options?.lockDoctor) {
       this.lockedFields.add('doctor_name');
     }
-    if (this.details.date) this.lockedFields.add('date');
+    if (this.details.date && isValidRealIsoDate(this.details.date)) {
+      this.lockedFields.add('date');
+    }
     if (this.details.time && !this.pendingTimeClarification) {
       this.lockedFields.add('time');
     }
@@ -1933,7 +1979,7 @@ export class CallCollectedState {
     currentField: IntakeFieldKey,
     activeDoctors: DoctorRecord[] = [],
     now: Date = new Date(),
-    options?: { lockFields?: boolean }
+    options?: { lockFields?: boolean; cancelAlreadyCompleted?: boolean }
   ): {
     changed: boolean;
     newlyCaptured: LockableField[];
@@ -2047,6 +2093,19 @@ export class CallCollectedState {
     if (hasExplicitCancelCue) {
       this.details.intent = 'cancel';
     } else if (
+      options?.cancelAlreadyCompleted &&
+      (this.details.intent === 'cancel' || this.details.intent === 'reschedule') &&
+      (/\b(?:book|booking|appointment|slot|milna|dikha|parcha|parchi|new|naya|nayi|ab|ek\s+aur)\b|(?:पर्चा|पर्ची|अपॉइंटमेंट|अपाइंटमेंट|बुक|दिखाना|नया|नई|अब|एक\s+और)/iu.test(
+        text
+      ) ||
+        SYMPTOM_OR_SERVICE_CUE.test(text))
+    ) {
+      // Prior cancel/reschedule already completed — transition cleanly to a brand-new booking!
+      this.details.intent = 'booking';
+      this.details.confirmed = false;
+      this.reconfirmationRequired = false;
+      this.pendingFieldChange = null;
+    } else if (
       hasStrongRescheduleCue ||
       (hasGeneralRescheduleCue &&
         (this.details.intent === 'unknown' ||
@@ -2118,13 +2177,27 @@ export class CallCollectedState {
         (scheduleChangeCue && /naam|name|नाम/iu.test(text)))
     ) {
       const hasNameIntro =
-        /\b(?:mera\s+(?:poora\s+|pura\s+)?naam|my\s+(?:full\s+)?name|i\s+am|i'm|this\s+is|naam\s+hai)\b|(?:मेरा\s+(?:पूरा\s+)?नाम|नाम\s+है)/iu.test(
+        /\b(?:mera\s+(?:poora\s+|pura\s+)?naam|my\s+(?:full\s+)?name|i\s+am|i'm|this\s+is|naam\s+hai)\b|(?:मेरा\s+(?:पूरा\s+)?नाम|नाम\s+है)|\b(?:main|mein)\s+[a-z]{2,}(?:\s+[a-z]{2,})?\s+bol\s+(?:raha|rahi)\b|(?:मैं)\s+[\p{L}\p{M}]{2,}(?:\s+[\p{L}\p{M}]{2,})?\s+बोल\s+(?:रहा|रही)/iu.test(
           text
         );
       const isIntentSentence =
         /\b(?:appointment|book|booking|reschedule|cancel|slot|doctor|ilaaj|ilaj|checkup|dard|pain|chot|injury|parcha|parchi)\b|(?:पर्चा|पर्ची|लगाना|अपॉइंटमेंट|अपाइंटमेंट|बुक|डॉक्टर|इलाज|दर्द|चोट|उम्र|उमर|साल|नंबर)/iu.test(
           text
         );
+      const speakingCallerIntro = text.match(
+        /(?:\b(?:main|mein)\s+([a-z]{2,}(?:\s+[a-z]{2,})?)\s+bol\s+(?:raha|rahi)|(?:मैं)\s+([\p{L}\p{M}]{2,}(?:\s+[\p{L}\p{M}]{2,})?)\s+बोल\s+(?:रहा|रही))/iu
+      );
+      if (speakingCallerIntro) {
+        const extractedSpeakingName = cleanPersonName(
+          speakingCallerIntro[1] || speakingCallerIntro[2] || ''
+        );
+        if (
+          extractedSpeakingName &&
+          !isNameUncertainOrGarbled(extractedSpeakingName, text)
+        ) {
+          this.earlierCallerName = extractedSpeakingName;
+        }
+      }
       if (
         hasNameIntro ||
         (currentField === 'name' && !isIntentSentence) ||
@@ -2138,7 +2211,9 @@ export class CallCollectedState {
                 .some((tok) => tok.length >= 2 && text.toLowerCase().includes(tok))))) ||
         (scheduleChangeCue && /naam|name|नाम/iu.test(text))
       ) {
-        const cleaned = cleanPersonName(text);
+        const candidateRaw =
+          speakingCallerIntro?.[1] || speakingCallerIntro?.[2] || text;
+        const cleaned = cleanPersonName(candidateRaw);
         if (cleaned) {
           if (shouldLock && isNameUncertainOrGarbled(cleaned, text)) {
             this.pendingNameConfirmation = cleaned;
@@ -2153,6 +2228,7 @@ export class CallCollectedState {
               prev && prev !== cleaned && this.lockedFields.has('name')
             );
             this.details.name = cleaned;
+            this.earlierCallerName = cleaned;
             this.pendingNameConfirmation = '';
             lockIfAllowed('name');
             newlyCaptured.push('name');
@@ -2164,6 +2240,12 @@ export class CallCollectedState {
               });
             }
           }
+        } else if (currentField === 'name' && this.earlierCallerName) {
+          // Reuse a valid caller name mentioned earlier in this same call!
+          this.details.name = this.earlierCallerName;
+          this.pendingNameConfirmation = '';
+          lockIfAllowed('name');
+          newlyCaptured.push('name');
         } else if (currentField === 'name' || hasNameIntro) {
           rejectedFields.push({
             field: 'name',
@@ -2171,6 +2253,11 @@ export class CallCollectedState {
             raw: text.slice(0, 80),
           });
         }
+      } else if (currentField === 'name' && this.earlierCallerName && !this.details.name) {
+        this.details.name = this.earlierCallerName;
+        this.pendingNameConfirmation = '';
+        lockIfAllowed('name');
+        newlyCaptured.push('name');
       } else if (currentField === 'name') {
         rejectedFields.push({
           field: 'name',
@@ -2178,6 +2265,11 @@ export class CallCollectedState {
           raw: text.slice(0, 80),
         });
       }
+    } else if (currentField === 'name' && this.earlierCallerName && !this.details.name) {
+      this.details.name = this.earlierCallerName;
+      this.pendingNameConfirmation = '';
+      lockIfAllowed('name');
+      newlyCaptured.push('name');
     } else if (currentField === 'name' && isQuestionOrMetaSentence && !this.details.name) {
       rejectedFields.push({
         field: 'name',
@@ -2222,15 +2314,25 @@ export class CallCollectedState {
 
     if (this.pendingPhoneReadbackConfirm && shouldLock) {
       const correctionDigits = extractSpokenPhoneDigits(text);
+      const isContinuationDetail =
+        SYMPTOM_OR_SERVICE_CUE.test(text) ||
+        currentField !== 'phone' ||
+        Boolean(resolveDateFromSpeech(text, now)) ||
+        parseHindiTime(text).status === 'resolved' ||
+        findMentionedActiveDoctors(text, activeDoctors).length > 0;
       if (isConfirmationOrAck && !isExplicitDecline && correctionDigits.length < 2) {
         this.pendingPhoneReadbackConfirm = '';
+        this.phoneCaptureNeedsReadback = false;
       } else if (isExplicitDecline || correctionDigits.length >= 2) {
         this.pendingPhoneReadbackConfirm = '';
+        this.phoneCaptureNeedsReadback = false;
         this.lockedFields.delete('phone');
         this.details.phone = '';
         this.pendingPhoneFragment = '';
-      } else if (SYMPTOM_OR_SERVICE_CUE.test(text) || currentField !== 'phone') {
+      } else if (isContinuationDetail) {
+        // Caller moved on to another detail (problem/doctor/date/time) — treat phone as confirmed!
         this.pendingPhoneReadbackConfirm = '';
+        this.phoneCaptureNeedsReadback = false;
       }
     }
 
@@ -2269,7 +2371,11 @@ export class CallCollectedState {
             hadPendingPhoneReadbackBefore ||
             replacedExistingPhone)
         ) {
+          // Keep pendingPhoneReadbackConfirm for single 5+5 readback when spoken/corrected,
+          // but hold next_step on 'phone' ONLY for low-confidence retry or explicit replacement.
           this.pendingPhoneReadbackConfirm = formatted;
+          this.phoneCaptureNeedsReadback =
+            hadPriorPhoneFails || hadPendingPhoneReadbackBefore || replacedExistingPhone;
         }
         newlyCaptured.push('phone');
         if (changedAfterLock && shouldLock) {
@@ -2282,34 +2388,41 @@ export class CallCollectedState {
       } else if (
         shouldLock &&
         currentField === 'phone' &&
-        chunkDigits.length >= 2 &&
+        chunkDigits.length >= 1 &&
         chunkDigits.length !== 10
       ) {
         lastPhoneDigitCount = chunkDigits.length;
         if (chunkDigits.length >= 6 && chunkDigits.length <= 12) {
           this.lastCallerInvalidPhoneDigits = chunkDigits;
         }
-        if (this.pendingPhoneFragment.length === 5 && chunkDigits.length === 5) {
-          const combined = normalizePhoneDigits(
-            `${this.pendingPhoneFragment}${chunkDigits}`
-          );
-          if (combined.length === 10) {
-            const formatted = formatPhoneDisplay(combined);
-            this.details.phone = formatted;
-            this.lockedFields.add('phone');
-            this.pendingPhoneFragment = '';
-            this.lastCallerInvalidPhoneDigits = '';
-            this.phoneFailedAttempts = 0;
-            this.pendingPhoneReadbackConfirm = formatted;
-            newlyCaptured.push('phone');
-          } else {
-            this.pendingPhoneFragment = '';
-            this.phoneFailedAttempts += 1;
-          }
-        } else if (chunkDigits.length === 5 && !this.pendingPhoneFragment) {
+        const combinedCandidate =
+          this.pendingPhoneFragment.length >= 4 &&
+          this.pendingPhoneFragment.length + chunkDigits.length === 10
+            ? normalizePhoneDigits(`${this.pendingPhoneFragment}${chunkDigits}`)
+            : '';
+        if (combinedCandidate && isValidPhone(combinedCandidate)) {
+          const formatted = formatPhoneDisplay(combinedCandidate);
+          this.details.phone = formatted;
+          this.lockedFields.add('phone');
+          this.pendingPhoneFragment = '';
+          this.lastCallerInvalidPhoneDigits = '';
+          this.phoneFailedAttempts = 0;
+          this.pendingPhoneReadbackConfirm = formatted;
+          this.phoneCaptureNeedsReadback = true;
+          newlyCaptured.push('phone');
+        } else if (chunkDigits.length >= 4 && chunkDigits.length <= 9) {
+          // Save valid leading prefix (4..9 digits, e.g., 5+5 or 8+2) so we ask ONLY for the missing digits.
+          // If a stale fragment couldn't combine to 10 digits (e.g., 8- or 9-digit mistake followed by a fresh
+          // 5-digit restart), replace the stale fragment with the new prefix instead of discarding it.
           this.pendingPhoneFragment = chunkDigits;
+          this.phoneFailedAttempts += 1;
+          rejectedFields.push({
+            field: 'phone',
+            reason: `partial_phone_prefix_${chunkDigits.length}`,
+            raw: chunkDigits,
+          });
         } else {
-          // Reject any non-10-digit capture (e.g. 8 digits) cleanly rather than advancing or buffering junk
+          // Reject any non-10-digit capture cleanly rather than advancing or buffering junk
           this.pendingPhoneFragment = '';
           this.phoneFailedAttempts += 1;
           rejectedFields.push({
@@ -2496,9 +2609,38 @@ export class CallCollectedState {
       }
     }
 
-    // 7. Date — resolve relative/Hindi/calendar dates; ALSO allow caller to change date during
-    //    confirmation/post-confirmation (e.g., "10 tareek ko kar dijiye") and trigger single-field re-confirm!
-    const resolvedDate = resolveDateFromSpeech(text, now);
+    // 7. Date — resolve relative/Hindi/calendar dates; validate real FUTURE YYYY-MM-DD
+    //    (reject past dates and never store symptom text); ALSO allow caller to change date
+    //    during confirmation/post-confirmation and trigger single-field re-confirm!
+    const rawResolvedDate = resolveDateFromSpeech(text, now);
+    const resolvedDate =
+      rawResolvedDate && isValidFutureIsoDate(rawResolvedDate, now)
+        ? rawResolvedDate
+        : null;
+    if (
+      rawResolvedDate &&
+      !resolvedDate &&
+      (!this.lockedFields.has('date') || currentField === 'date')
+    ) {
+      rejectedFields.push({
+        field: 'date',
+        reason: isValidRealIsoDate(rawResolvedDate)
+          ? 'past_date_rejected'
+          : 'invalid_date_rejected',
+        raw: rawResolvedDate,
+      });
+    } else if (
+      !rawResolvedDate &&
+      currentField === 'date' &&
+      !this.details.date &&
+      SYMPTOM_OR_SERVICE_CUE.test(text)
+    ) {
+      rejectedFields.push({
+        field: 'date',
+        reason: 'symptom_text_at_date_step',
+        raw: text.slice(0, 80),
+      });
+    }
     let scheduleChangedAfterLock = false;
     if (
       resolvedDate &&
@@ -2659,8 +2801,23 @@ export class CallCollectedState {
       !/(?:^|[\s,।.!?])(?:kya|kab|kahan|kaha|kaun|kitna|kaise|kyun|what|when|where|who|how|why|क्या|कब|कहाँ|कहां|कहा|कौन|कितना|कैसे|क्यों)(?:$|[\s,।.!?])/iu.test(
         text
       ) &&
-      ((isConfirmationOrAck && !resolvedDate && !resolvedTime) ||
-        hasExplicitConfirmAtSummary) &&
+      ((isConfirmationOrAck &&
+        !newlyCaptured.includes('date') &&
+        !newlyCaptured.includes('time')) ||
+        hasExplicitConfirmAtSummary ||
+        (!hasHoldOrCheckCue &&
+          ((Boolean(resolvedTime) &&
+            !newlyCaptured.includes('time') &&
+            (hasAffirmativeWord ||
+              /\b(?:ok|okay|sahi|theek|thik|yes|haan|han|ji|bilkul|pakka|final|done)\b|(?:सही|ठीक|हाँ|हां|जी|बिल्कुल|बिलकुल|पक्का|फाइनल|डन|ओके)/iu.test(
+                text
+              ))) ||
+            (Boolean(resolvedDate) &&
+              !newlyCaptured.includes('date') &&
+              (hasAffirmativeWord ||
+                /\b(?:ok|okay|sahi|theek|thik|yes|haan|han|ji|bilkul|pakka|final|done)\b|(?:सही|ठीक|हाँ|हां|जी|बिल्कुल|बिलकुल|पक्का|फाइनल|डन|ओके)/iu.test(
+                  text
+                )))))) &&
       volunteeredChanges.length === 0
     ) {
       this.pendingPhoneReadbackConfirm = '';

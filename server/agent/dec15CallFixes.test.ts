@@ -794,7 +794,7 @@ describe('Dec 15 2026 Call Fixes — All 8 Acceptance Tests', () => {
         .join(' ');
       assert.match(
         slowdownText,
-        /pehle 5 ank, phir baaki 5 ank/i,
+        /pehle 5 ank,\s*phir baaki 5 ank|पहले 5 अंक,\s*फिर\s*(?:आखिरी|बाकी)\s*5\s*अंक/i,
         'After 2 failed phone attempts, must slow down and ask first 5 digits then last 5 digits'
       );
 

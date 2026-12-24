@@ -169,9 +169,11 @@ describe('Regression Fix (CALL-D83791F2): Flow Progression, Cancellation Guard &
             onBookingCancelled: async () => {},
           },
           mode: 'inbound',
+          now: new Date('2026-12-06T10:00:00Z'),
           getTranscript: () => [],
           getDetails: () => collected.getDetails(),
-          setDetails: (next) => collected.applyToolPatch(next),
+          setDetails: (next) =>
+            collected.applyToolPatch(next, { now: new Date('2026-12-06T10:00:00Z') }),
         }
       );
 

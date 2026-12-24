@@ -304,11 +304,17 @@ describe('Combined Hallucination Fix (CALL-A8B82C48 & 17:09 IST)', () => {
           repo,
           syncHook: NOOP_SYNC_HOOK,
           mode: 'inbound',
+          now: fixedNow,
           requireCapturedInCall: true,
           isReconfirmationRequired: () => collected.isReconfirmationRequired(),
           getTranscript: () => [],
           getDetails: () => collected.getDetails(),
-          setDetails: (next) => collected.applyToolPatch(next, { allowOverwriteLocked: true, lockDoctor: true }),
+          setDetails: (next) =>
+            collected.applyToolPatch(next, {
+              allowOverwriteLocked: true,
+              lockDoctor: true,
+              now: fixedNow,
+            }),
         }
       );
 
@@ -573,11 +579,12 @@ describe('Combined Hallucination Fix (CALL-A8B82C48 & 17:09 IST)', () => {
         repo,
         syncHook: NOOP_SYNC_HOOK,
         mode: 'inbound',
+        now: fixedNow,
         requireCapturedInCall: true,
         isReconfirmationRequired: () => collected.isReconfirmationRequired(),
         getTranscript: () => [],
         getDetails: () => collected.getDetails(),
-        setDetails: (next) => collected.applyToolPatch(next),
+        setDetails: (next) => collected.applyToolPatch(next, { now: fixedNow }),
       }
     );
     assert.equal(conflictRes.response.ok, false);
@@ -662,7 +669,7 @@ describe('Combined Hallucination Fix (CALL-A8B82C48 & 17:09 IST)', () => {
         isReconfirmationRequired: () => collected.isReconfirmationRequired(),
         getTranscript: () => [],
         getDetails: () => collected.getDetails(),
-        setDetails: (next) => collected.applyToolPatch(next),
+        setDetails: (next) => collected.applyToolPatch(next, { now: fixedNow }),
       }
     );
     assert.equal(staleDateSave.response.ok, false);
@@ -685,11 +692,17 @@ describe('Combined Hallucination Fix (CALL-A8B82C48 & 17:09 IST)', () => {
         repo,
         syncHook: NOOP_SYNC_HOOK,
         mode: 'inbound',
+        now: fixedNow,
         requireCapturedInCall: true,
         isReconfirmationRequired: () => collected.isReconfirmationRequired(),
         getTranscript: () => [],
         getDetails: () => collected.getDetails(),
-        setDetails: (next) => collected.applyToolPatch(next, { allowOverwriteLocked: true, lockDoctor: true }),
+        setDetails: (next) =>
+          collected.applyToolPatch(next, {
+            allowOverwriteLocked: true,
+            lockDoctor: true,
+            now: fixedNow,
+          }),
       }
     );
     assert.equal(finalSave.response.ok, true);
@@ -778,10 +791,16 @@ describe('Combined Hallucination Fix (CALL-A8B82C48 & 17:09 IST)', () => {
         repo,
         syncHook: NOOP_SYNC_HOOK,
         mode: 'inbound',
+        now: fixedNow,
         requireCapturedInCall: true,
         getTranscript: () => [],
         getDetails: () => state.getDetails(),
-        setDetails: (next) => state.applyToolPatch(next, { allowOverwriteLocked: true, lockDoctor: true }),
+        setDetails: (next) =>
+          state.applyToolPatch(next, {
+            allowOverwriteLocked: true,
+            lockDoctor: true,
+            now: fixedNow,
+          }),
       }
     );
     assert.equal(exactSave.response.ok, true);

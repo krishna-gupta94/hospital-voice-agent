@@ -24,6 +24,7 @@ export interface ParsedHindiTime {
   minute?: number;
   meridiem?: 'AM' | 'PM';
   isUnusualClinicHour?: boolean;
+  ambiguityKind?: 'noon_midnight' | 'am_pm';
   clarificationHi?: string;
   clarificationEn?: string;
   matchedText?: string;
@@ -240,6 +241,7 @@ function resolveHourMinuteWithPeriod(
     // Bare "12 baje" / "baarah baje" — NEVER silently assume 12:00 AM!
     return {
       status: 'ambiguous_noon_midnight',
+      ambiguityKind: 'noon_midnight',
       hour: 12,
       minute,
       clarificationHi: 'Dopahar ke 12 baje, ya raat ke?',
@@ -248,7 +250,20 @@ function resolveHourMinuteWithPeriod(
     };
   }
 
-  // Standard Indian clinic hours for bare hour: 1..7 -> PM, 8..11 -> AM
+  if (hour === 11) {
+    // Bare "11 baje" — clarify morning vs night ONCE so morning 11 never drifts to 11:00 PM
+    return {
+      status: 'ambiguous_noon_midnight',
+      ambiguityKind: 'am_pm',
+      hour: 11,
+      minute,
+      clarificationHi: 'सुबह 11 बजे या रात 11 बजे?',
+      clarificationEn: 'Do you mean 11:00 AM or 11:00 PM?',
+      matchedText,
+    };
+  }
+
+  // Standard Indian clinic hours for bare hour: 1..7 -> PM, 8..10 -> AM
   const mer: 'AM' | 'PM' = hour >= 1 && hour <= 7 ? 'PM' : 'AM';
   return buildResolved(hour, minute, mer, matchedText);
 }
@@ -282,15 +297,28 @@ export function stripScheduleTimeRanges(text: string): string {
  * appointment times into canonical 12-hour format ("12:00 PM", "5:00 PM", etc.).
  */
 export function parseHindiTime(raw: string): ParsedHindiTime {
-  const low = toAsciiTimeDigits(raw).trim().toLowerCase();
+  const low = stripScheduleTimeRanges(toAsciiTimeDigits(raw)).trim().toLowerCase();
   if (!low) return { status: 'none' };
 
   // 1. Explicit AM/PM: "12:00 PM", "5 pm", "12:30 a.m."
+  //    If the caller explicitly says morning/subah/सुबह alongside an ASR-flipped "PM" for 1..11,
+  //    honor the explicit morning period so morning times never become 11:00 PM.
   const ampm = low.match(/\b(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)\b/i);
   if (ampm) {
     const h = Number(ampm[1]);
     const min = ampm[2] ? Number(ampm[2]) : 0;
-    const mer: 'AM' | 'PM' = ampm[3].toLowerCase().startsWith('p') ? 'PM' : 'AM';
+    let mer: 'AM' | 'PM' = ampm[3].toLowerCase().startsWith('p') ? 'PM' : 'AM';
+    const hasExplicitMorningWord =
+      /(?:^|[\s,।.!?])(?:subah|savere|sawere|morning|सुबह|सवेरे)(?:$|[\s,।.!?])/iu.test(
+        low
+      );
+    const hasExplicitEveningOrNightWord =
+      /(?:^|[\s,।.!?])(?:shaam|sham|evening|raat|rat|night|शाम|रात)(?:$|[\s,।.!?])/iu.test(
+        low
+      );
+    if (hasExplicitMorningWord && !hasExplicitEveningOrNightWord && h >= 1 && h <= 11) {
+      mer = 'AM';
+    }
     if (h >= 1 && h <= 12 && min >= 0 && min <= 59) {
       return buildResolved(h, min, mer, ampm[0]);
     }
@@ -590,6 +618,10 @@ export function isBareTwelveClarificationQuestion(rawText: string): boolean {
     /(?:12\s*(?::00)?\s*(?:pm|noon)\s*(?:or|ya)\s*(?:12\s*(?::00)?\s*)?(?:am|midnight))/iu.test(
       low
     ) ||
+    /(?:subah|सुबह)\s*(?:ke|के)?\s*(?:11|gyarah|ग्यारह)\s*(?:baje|बजे)?[,\s]*(?:ya|या)\s*(?:raat|रात)\s*(?:ke|के)?\s*(?:11|gyarah|ग्यारह)/iu.test(
+      low
+    ) ||
+    /(?:11\s*(?::00)?\s*am\s*(?:or|ya)\s*(?:11\s*(?::00)?\s*)?pm)/iu.test(low) ||
     /^(?:kya\s+aapka\s+matlab\s+)?(?:dopahar|दोपहर)\s+(?:ke|के)?\s*(?:12|baarah|barah|बारह)\s*(?:baje|बजे)(?:\s+(?:hai|hain|है|हैं))?\??$/iu.test(
       low
     ) ||

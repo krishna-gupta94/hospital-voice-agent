@@ -74,6 +74,41 @@ export function formatReadableCalendarDate(isoDate: string): string {
   });
 }
 
+/**
+ * Verifies strict `YYYY-MM-DD` format AND real calendar validity (rejects symptom text,
+ * freeform strings, and impossible dates like `2026-02-31`).
+ */
+export function isValidRealIsoDate(isoDate: string): boolean {
+  const match = String(isoDate || '')
+    .trim()
+    .match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!match) return false;
+  const year = Number(match[1]);
+  const monthIdx = Number(match[2]) - 1;
+  const day = Number(match[3]);
+  const d = new Date(year, monthIdx, day);
+  return (
+    !Number.isNaN(d.getTime()) &&
+    d.getFullYear() === year &&
+    d.getMonth() === monthIdx &&
+    d.getDate() === day
+  );
+}
+
+/**
+ * Verifies the value is a real `YYYY-MM-DD` calendar date and is NOT in the past
+ * (today or future is accepted; past dates and non-date strings are rejected).
+ */
+export function isValidFutureIsoDate(
+  isoDate: string,
+  now: Date = new Date()
+): boolean {
+  const trimmed = String(isoDate || '').trim();
+  if (!isValidRealIsoDate(trimmed)) return false;
+  const { todayIso } = formatRelativeDates(now);
+  return trimmed >= todayIso;
+}
+
 export function isFullName(raw: string): boolean {
   const cleaned = String(raw || '')
     .trim()

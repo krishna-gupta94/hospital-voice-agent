@@ -510,11 +510,12 @@ describe('CALL-8E306680 Time Hallucination, AM/PM Resolution, Zero-Silence Recov
           onBookingCancelled: async () => {},
         },
         mode: 'inbound',
+        now: DEC_13_2026,
         requireCapturedInCall: true,
         isReconfirmationRequired: () => state.isReconfirmationRequired(),
         getTranscript: () => [],
         getDetails: () => state.getDetails(),
-        setDetails: (next) => state.applyToolPatch(next),
+        setDetails: (next) => state.applyToolPatch(next, { now: DEC_13_2026 }),
       }
     );
     assert.equal(saveRes.response.ok, true);
@@ -665,11 +666,12 @@ describe('CALL-8E306680 Time Hallucination, AM/PM Resolution, Zero-Silence Recov
           onBookingCancelled: async () => {},
         },
         mode: 'inbound',
+        now: DEC_13_2026,
         requireCapturedInCall: true,
         isReconfirmationRequired: () => state.isReconfirmationRequired(),
         getTranscript: () => [],
         getDetails: () => state.getDetails(),
-        setDetails: (next) => state.applyToolPatch(next),
+        setDetails: (next) => state.applyToolPatch(next, { now: DEC_13_2026 }),
       }
     );
     assert.equal(saveRes.response.ok, true);
@@ -900,10 +902,11 @@ describe('CALL-8E306680 Time Hallucination, AM/PM Resolution, Zero-Silence Recov
           onBookingCancelled: async () => {},
         },
         mode: 'inbound',
+        now: DEC_13_2026,
         requireCapturedInCall: true,
         getTranscript: () => [],
         getDetails: () => failState.getDetails(),
-        setDetails: (next) => failState.applyToolPatch(next),
+        setDetails: (next) => failState.applyToolPatch(next, { now: DEC_13_2026 }),
       }
     );
     assert.equal(failRes.response.ok, false);

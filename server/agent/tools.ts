@@ -15,6 +15,7 @@ import { getSpokenHospitalName } from './systemPrompt.ts';
 import {
   formatReadableCalendarDate,
   isFullName,
+  isValidFutureIsoDate,
   isValidPhone,
   mergeCollectedDetails,
   normalizePhoneDigits,
@@ -192,6 +193,8 @@ export interface ToolExecutionContext {
   requireCapturedInCall?: boolean;
   /** Returns true when caller changed date/time after confirming and must re-confirm before saving. */
   isReconfirmationRequired?: () => boolean;
+  /** True when a prior cancel/reschedule already completed earlier in this same call. */
+  hasCompletedCancelOrReschedule?: boolean;
   /** True when live WhatsApp confirmation is configured, enabled in settings, and caller has not opted out. */
   whatsappConfirmationEnabled?: boolean;
   /** Optional clock override for deterministic date wording in tests. */
@@ -577,8 +580,10 @@ export async function executeAgentTool(
 
       // HARD GUARD: NEVER allow save_booking to create a duplicate NEW appointment when
       // the caller is trying to RESCHEDULE or CANCEL an existing appointment!
+      // Once the prior cancel/reschedule has already completed in this call, a new booking is allowed.
       if (
         enforceCurrentCallState &&
+        !ctx.hasCompletedCancelOrReschedule &&
         (captured.intent === 'reschedule' || captured.intent === 'cancel')
       ) {
         const callerAskedForBrandNew = ctx
@@ -595,12 +600,13 @@ export async function executeAgentTool(
             response: {
               ok: false,
               do_not_confirm: true,
+              do_not_retry_save: true,
               blocked_reason: 'wrong_tool_for_existing_booking_intent',
               intent: captured.intent,
               error:
                 captured.intent === 'reschedule'
-                  ? 'SAVE BLOCKED: The caller wants to RESCHEDULE an existing appointment, NOT book a brand new one! Call find_booking first to inspect their active appointments, confirm which one to move, and then call update_booking with its exact booking id.'
-                  : 'SAVE BLOCKED: The caller wants to CANCEL an existing appointment, NOT book a new one! Call find_booking first and then call cancel_booking with its exact booking id.',
+                  ? 'SAVE BLOCKED: Do NOT retry save_booking yet. Finish the pending reschedule first using find_booking/update_booking, or confirm with the caller in Hindi if they want to abandon it and book a new appointment.'
+                  : 'SAVE BLOCKED: Do NOT retry save_booking yet. Complete the pending cancellation first using find_booking/cancel_booking, and tell the caller clearly in Hindi: "पहले आपकी पिछली अपॉइंटमेंट कैंसल करनी होगी, फिर नई बुकिंग करूँगी।"',
             },
             summary: `Blocked save_booking during ${captured.intent} flow (must use ${captured.intent === 'reschedule' ? 'update_booking' : 'cancel_booking'})`,
             bookingsChanged: false,
@@ -734,10 +740,11 @@ export async function executeAgentTool(
             response: {
               ok: false,
               do_not_confirm: true,
+              do_not_retry_save: true,
               blocked_reason: 'time_mismatch',
               expected_time: captured.time,
               summary_to_confirm: summaryToConfirm,
-              error: `SAVE BLOCKED: Time "${time}" does not match the caller's latest time in THIS call (${captured.time}). Re-confirm "${summaryToConfirm}" and save with "${captured.time}".`,
+              error: `SAVE BLOCKED: Time "${time}" does not match the caller's confirmed time in state ("${captured.time}"). Do NOT retry with a different time — speak "${captured.time}" once and ask the caller in Hindi if they accept "${captured.time}".`,
             },
             summary: `Blocked save_booking: time mismatch (got "${time}", expected "${captured.time}")`,
             bookingsChanged: false,
@@ -803,15 +810,19 @@ export async function executeAgentTool(
         };
       }
 
-      if (!service || !/^\d{4}-\d{2}-\d{2}$/.test(date) || !time) {
+      if (!service || !isValidFutureIsoDate(date, ctx.now ?? new Date()) || !time) {
         return {
           response: {
             ok: false,
             do_not_confirm: true,
+            blocked_reason:
+              date && !isValidFutureIsoDate(date, ctx.now ?? new Date())
+                ? 'invalid_or_past_date'
+                : 'missing_required_fields',
             error:
-              'Service/problem, an explicit calendar date (YYYY-MM-DD), and preferred time are all required before saving.',
+              'Service/problem, a real future calendar date (YYYY-MM-DD), and preferred time are all required before saving. Reject past dates or symptom text in the date field and ask the caller once for a valid future date.',
           },
-          summary: 'Validation: missing service, valid calendar date, or time',
+          summary: 'Validation: missing service, valid future calendar date, or time',
           bookingsChanged: false,
           cached: true,
         };
@@ -830,6 +841,45 @@ export async function executeAgentTool(
         enforceCurrentCallState && captured.time.trim()
           ? captured.time.trim()
           : time;
+
+      // HARD GUARD: prevent duplicate active booking for the same phone + date (even at a different slot!)
+      if (
+        enforceCurrentCallState &&
+        authoritativePhone &&
+        typeof ctx.repo.findAppointments === 'function'
+      ) {
+        const samePhoneBookings = await ctx.repo.findAppointments({
+          phone: authoritativePhone,
+          includeCancelled: false,
+        });
+        const existingSameDay = samePhoneBookings.find(
+          (b) =>
+            (b.status === 'booked' || b.status === 'rescheduled') &&
+            normalizeDateKey(b.appointment_date) === normalizeDateKey(date)
+        );
+        if (existingSameDay) {
+          return {
+            response: {
+              ok: false,
+              conflict: true,
+              do_not_confirm: true,
+              do_not_retry_save: true,
+              blocked_reason: 'double_booking_conflict',
+              existing_booking_id: existingSameDay.id,
+              existing_booking: {
+                id: existingSameDay.id,
+                doctor_name: existingSameDay.doctor_name,
+                appointment_date: existingSameDay.appointment_date,
+                appointment_time: existingSameDay.appointment_time,
+              },
+              error: `DOUBLE-BOOKING BLOCKED: An active appointment (${existingSameDay.id}) already exists for this phone number on ${existingSameDay.appointment_date} (${formatReadableCalendarDate(existingSameDay.appointment_date)}) at ${existingSameDay.appointment_time}. Do NOT retry save_booking — tell the caller in Hindi that an appointment already exists with ID ${existingSameDay.id}.`,
+            },
+            summary: `Blocked double-booking: existing appointment ${existingSameDay.id} for same phone on ${date}`,
+            bookingsChanged: false,
+            cached: false,
+          };
+        }
+      }
 
       // HARD GUARD (Prompt 2): NEVER save an appointment on a hospital-closed or doctor-leave day!
       const liveSettingsForSave = await ctx.repo.getSettings();
@@ -953,9 +1003,12 @@ export async function executeAgentTool(
             ok: false,
             conflict: true,
             do_not_confirm: true,
+            do_not_retry_save: true,
+            blocked_reason: 'double_booking_conflict',
+            existing_booking_id: conflict?.id ?? null,
             error: conflict
-              ? `SLOT BLOCKED (double-booking prevented): ${conflict.doctor_name || hospitalName} already has an appointment on ${conflict.appointment_date} (${formatReadableCalendarDate(conflict.appointment_date)}) at ${conflict.appointment_time}. DO NOT say booked or confirmed — politely tell the caller this slot is unavailable and ask for another date or time.`
-              : 'SLOT BLOCKED: That appointment slot is unavailable. DO NOT say booked or confirmed — ask the caller for another preferred time.',
+              ? `SLOT BLOCKED (double-booking prevented): ${conflict.doctor_name || hospitalName} already has an appointment (${conflict.id}) on ${conflict.appointment_date} (${formatReadableCalendarDate(conflict.appointment_date)}) at ${conflict.appointment_time}. DO NOT retry save_booking — tell the caller this appointment/slot is already booked${conflict.id ? ` (ID ${conflict.id})` : ''} and ask for another date or time.`
+              : 'SLOT BLOCKED: That appointment slot is unavailable. DO NOT retry save_booking — ask the caller for another preferred time.',
           },
           summary: `Blocked double-booking on ${date} at ${authoritativeTime}${authoritativeDoctor ? ` (${authoritativeDoctor})` : ''}`,
           bookingsChanged: false,

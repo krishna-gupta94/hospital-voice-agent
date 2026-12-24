@@ -437,6 +437,7 @@ test('agent tools validate fields, block double-booking, query live doctors, res
     settings: TEST_HOSPITAL_SETTINGS,
     repo,
     syncHook,
+    now: new Date('2026-12-05T10:00:00.000Z'),
     getTranscript: () => [
       {
         id: 't1',

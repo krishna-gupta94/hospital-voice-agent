@@ -820,7 +820,7 @@ describe('Inbound SIP Bridge (Linphone / BSNL WINGS)', () => {
       ['bukhar hai', 'Dr. Meera Deshmukh उपलब्ध हैं। क्या उनसे अपॉइंटमेंट बुक करें?'],
       ['Dr. Meera Deshmukh', 'कब आना चाहेंगे?'],
       ['kal', 'किस समय?'],
-      ['11 baje', 'Suresh Yadav, 40 साल, Dr. Meera Deshmukh, 18 December 11:00 AM — बुक कर दूँ?'],
+      ['subah 11 baje', 'Suresh Yadav, 40 साल, Dr. Meera Deshmukh, 18 December 11:00 AM — बुक कर दूँ?'],
       ['haan sahi hai', ''],
     ]) {
       liveMsgRef.fn?.({ serverContent: { inputTranscription: { text: callerText } } } as LiveServerMessage);

@@ -443,6 +443,7 @@ describe('Opening AI+recording greeting, human-identity honesty, recording objec
       liveConnectFn: harness.liveConnectFn,
       callerSettleMs: 10,
       waitingWatchdogMs: 5000,
+      now: new Date('2026-12-14T10:00:00Z'),
     });
 
     const sayCaller = async (text: string) => {

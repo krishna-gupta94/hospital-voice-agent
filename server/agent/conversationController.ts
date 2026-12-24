@@ -39,6 +39,7 @@ import {
   SHORT_STEP_QUESTION,
   validateOutboundSpeech,
 } from './outboundSpeechGuard.ts';
+import { isValidPhone } from './detailExtractor.ts';
 
 export interface OutboundGuardContextSnapshot {
   details: CollectedDetails;
@@ -762,6 +763,7 @@ export class ConversationController {
     if (nextField !== 'greeting') {
       this.greetingCompleted = true;
     }
+    const phoneValid = isValidPhone(details.phone);
     if (holdPhoneForReadback) {
       const phoneIdx = INTAKE_FIELD_ORDER.indexOf('phone');
       const nextIdxCandidate = INTAKE_FIELD_ORDER.indexOf(nextField);
@@ -772,6 +774,13 @@ export class ConversationController {
     const currentIdx = INTAKE_FIELD_ORDER.indexOf(this.currentField);
     const nextIdx = INTAKE_FIELD_ORDER.indexOf(nextField);
     if (nextIdx > currentIdx) {
+      this.currentField = nextField;
+      this.silenceStage = 0;
+      this.offTopicRedirectSentForField.delete(nextField);
+    } else if (this.currentField === 'phone' && phoneValid && !holdPhoneForReadback && nextField !== 'phone') {
+      console.warn(
+        `[ConversationController] Forced advance past phone | next=${nextField}`
+      );
       this.currentField = nextField;
       this.silenceStage = 0;
       this.offTopicRedirectSentForField.delete(nextField);

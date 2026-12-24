@@ -3,16 +3,21 @@ import type { IntakeFieldKey } from './conversationController.ts';
 import type { LockableField, PendingTimeClarification } from './collectedState.ts';
 import {
   buildSpokenConfirmationSummary,
+  formatPhoneDigitByDigit,
   resolveDateFromSpeech,
 } from './collectedState.ts';
 import {
+  formatReadableCalendarDate,
   isFullName,
   isValidPhone,
+  isValidRealIsoDate,
   normalizePhoneDigits,
   parseAge,
 } from './detailExtractor.ts';
 import {
   extractAllCanonicalTimesFromText,
+  formatSpokenTimeEnglish,
+  formatSpokenTimeHindi,
   isBareTwelveClarificationQuestion,
   parseHindiTime,
 } from './hindiTimeParser.ts';
@@ -174,7 +179,7 @@ export function isFieldValidlyCaptured(
     case 'doctor':
       return details.doctor_name.trim().length > 0;
     case 'date':
-      return /^\d{4}-\d{2}-\d{2}$/.test(details.date.trim());
+      return isValidRealIsoDate(details.date.trim());
     case 'time':
       return details.time.trim().length > 0;
     case 'confirm':
@@ -182,6 +187,40 @@ export function isFieldValidlyCaptured(
     default:
       return false;
   }
+}
+
+/**
+ * Builds an exact state-backed spoken readback line for phone (digit-for-digit),
+ * date (readable calendar date), or time (canonical AM/PM wording) so mismatched
+ * model readbacks are always repaired from state instead of leaving dead air.
+ */
+export function buildExactStateReadbackLine(
+  kind: 'phone' | 'date' | 'time',
+  details: CollectedDetails,
+  language: 'hindi' | 'english' = 'hindi'
+): string {
+  if (kind === 'phone' && isValidPhone(details.phone)) {
+    const digits = formatPhoneDigitByDigit(details.phone);
+    return language === 'english'
+      ? `Your mobile number is ${digits}.`
+      : `आपका मोबाइल नंबर ${digits} है।`;
+  }
+  if (kind === 'date' && isValidRealIsoDate(details.date.trim())) {
+    const readable = formatReadableCalendarDate(details.date.trim());
+    return language === 'english'
+      ? `Your appointment date is ${readable}.`
+      : `आपकी अपॉइंटमेंट की तारीख़ ${readable} है।`;
+  }
+  if (kind === 'time' && details.time.trim()) {
+    const spoken =
+      language === 'english'
+        ? formatSpokenTimeEnglish(details.time.trim())
+        : formatSpokenTimeHindi(details.time.trim());
+    return language === 'english'
+      ? `Your appointment time is ${spoken}.`
+      : `आपकी अपॉइंटमेंट का समय ${spoken} है।`;
+  }
+  return '';
 }
 
 export function getNextMissingStep(
@@ -559,16 +598,37 @@ export function validateOutboundSpeech(
       return true;
     });
     if (mismatch) {
+      const allReadyForConfirm =
+        input.currentStep === 'confirm' &&
+        !input.pendingTimeClarification &&
+        isFieldValidlyCaptured(input.details, 'name') &&
+        isFieldValidlyCaptured(input.details, 'age') &&
+        isFieldValidlyCaptured(input.details, 'phone') &&
+        isFieldValidlyCaptured(input.details, 'service') &&
+        isFieldValidlyCaptured(input.details, 'doctor') &&
+        isFieldValidlyCaptured(input.details, 'date') &&
+        isFieldValidlyCaptured(input.details, 'time');
+      const statePhoneLine = expectedPhone
+        ? buildExactStateReadbackLine(
+            'phone',
+            { ...input.details, phone: expectedPhone },
+            'hindi'
+          )
+        : '';
+      const replacement = allReadyForConfirm
+        ? buildSpokenConfirmationSummary(input.details, 'hindi')
+        : statePhoneLine ||
+          pickCleanStepReplacement(
+            input.currentStep,
+            input.details,
+            input.clarificationUsedForStep,
+            false
+          );
       return {
         allowed: false,
         reason: 'mismatched_phone_readback',
         askedStep,
-        replacement: pickCleanStepReplacement(
-          input.currentStep,
-          input.details,
-          input.clarificationUsedForStep,
-          false
-        ),
+        replacement,
         detail: `Spoke phone "${mismatch}" instead of captured "${expectedPhone || Array.from(allowedPhones).join('/')}"`,
       };
     }
@@ -598,16 +658,37 @@ export function validateOutboundSpeech(
         };
       }
       if (!allowedDates.has(mentionedDate)) {
+        const allReadyForConfirm =
+          input.currentStep === 'confirm' &&
+          !input.pendingTimeClarification &&
+          isFieldValidlyCaptured(input.details, 'name') &&
+          isFieldValidlyCaptured(input.details, 'age') &&
+          isFieldValidlyCaptured(input.details, 'phone') &&
+          isFieldValidlyCaptured(input.details, 'service') &&
+          isFieldValidlyCaptured(input.details, 'doctor') &&
+          isFieldValidlyCaptured(input.details, 'date') &&
+          isFieldValidlyCaptured(input.details, 'time');
+        const stateDateLine = expectedDate
+          ? buildExactStateReadbackLine(
+              'date',
+              { ...input.details, date: expectedDate },
+              'hindi'
+            )
+          : '';
+        const replacement = allReadyForConfirm
+          ? buildSpokenConfirmationSummary(input.details, 'hindi')
+          : stateDateLine ||
+            pickCleanStepReplacement(
+              input.currentStep,
+              input.details,
+              input.clarificationUsedForStep,
+              false
+            );
         return {
           allowed: false,
           reason: 'mismatched_date_readback',
           askedStep,
-          replacement: pickCleanStepReplacement(
-            input.currentStep,
-            input.details,
-            input.clarificationUsedForStep,
-            false
-          ),
+          replacement,
           detail: `Spoke date "${mentionedDate}" instead of captured "${expectedDate || Array.from(allowedDates).join('/')}"`,
         };
       }
@@ -652,11 +733,18 @@ export function validateOutboundSpeech(
           isFieldValidlyCaptured(input.details, 'doctor') &&
           isFieldValidlyCaptured(input.details, 'date') &&
           isFieldValidlyCaptured(input.details, 'time');
+        const stateTimeLine = expectedTime
+          ? buildExactStateReadbackLine(
+              'time',
+              { ...input.details, time: expectedTime },
+              'hindi'
+            )
+          : '';
         const replacement = allReadyForConfirm
           ? buildSpokenConfirmationSummary(input.details, 'hindi')
           : input.pendingTimeClarification
             ? input.pendingTimeClarification.questionHi
-            : 'Maaf kijiye, aap kis samay aana chahenge?';
+            : stateTimeLine || 'Maaf kijiye, aap kis samay aana chahenge?';
         return {
           allowed: false,
           reason: 'mismatched_time_readback',

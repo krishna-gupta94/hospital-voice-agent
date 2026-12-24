@@ -519,6 +519,7 @@ describe('Fix Prompt #5 — Server-Side Outbound Speech, Step Lock, Confirmation
             onBookingCancelled: async () => {},
           },
           requireCapturedInCall: true,
+          now,
           isReconfirmationRequired: () => collected.isReconfirmationRequired(),
           getTranscript: () => [],
           getDetails: () => collected.getDetails(),

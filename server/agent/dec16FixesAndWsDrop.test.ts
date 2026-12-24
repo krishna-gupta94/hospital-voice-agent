@@ -896,7 +896,11 @@ describe('Dec 16 Fixes — Phone Guard, Field Not-Heard, Name Rules, Confirm Loc
       await new Promise((r) => setTimeout(r, 15));
       assert.equal(session.getCollectedDetails().phone, '');
       assert.ok(
-        clientPrompts.some((p) => p.includes('मैं आपका नंबर सुन नहीं पाई, कृपया दोबारा बता दीजिए।'))
+        clientPrompts.some(
+          (p) =>
+            p.includes('सिर्फ़ आखिरी 2 अंक बोल दीजिए') ||
+            p.includes('मैं आपका नंबर सुन नहीं पाई, कृपया दोबारा बता दीजिए।')
+        )
       );
 
       // Spoken 10 digits for 9410460500

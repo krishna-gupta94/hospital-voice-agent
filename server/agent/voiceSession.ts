@@ -206,7 +206,6 @@ const CALLER_UTTERANCE_SETTLE_MS = 900;
 const MAX_RECOVERY_ATTEMPTS_PER_TURN = 3;
 const VOICE_AUDIO_NOTIFY_THROTTLE_MS = 250;
 const TURN_STALL_NUDGE_MS = WAITING_FOR_AGENT_WATCHDOG_MS;
-const POST_BRIDGE_STALL_NUDGE_MS = WAITING_FOR_AGENT_WATCHDOG_MS;
 const MAX_RESUMPTION_RECONNECTS = 3;
 const PENDING_RECOVERY_FLUSH_MS = 250;
 const INTERRUPTED_RECOVERY_GRACE_MS = 260;
@@ -218,6 +217,7 @@ const MAX_NAME_ASKS_PER_CALL = 2;
 const MAX_CONFIRM_STEPS_PER_CALL = 2;
 const MAX_SAVE_BOOKING_ATTEMPTS_PER_INTENT = 2;
 const STALE_EMPTY_TURN_COMPLETE_GUARD_MS = 1_800;
+const EMPTY_RECOVERY_WATCHDOG_MS = 1_800;
 
 /**
  * Strips leaked non-Devanagari foreign scripts (Arabic/Urdu and Bengali Unicode blocks)
@@ -1116,6 +1116,9 @@ export class VoiceAgentSession {
       // Gemini Live often emits `interrupted: true` WITHOUT `turnComplete: true`.
       // Arm a short grace timer so any mid-sentence cutoff ("आपकी उम्र", "आपका 10 डिजिट")
       // automatically recovers and completes the sentence cleanly!
+      console.warn(
+        `[VoiceSession ${this.sessionId}] server_interrupted_mid_generation | call_id=${this.sessionId} | source=gemini_interrupted_signal | step=${this.controller.getCurrentField()} | had_audio=${String(this.currentTurnHadAudio)} | turn_complete=${String(Boolean(sc.turnComplete))}`
+      );
       if (!sc.turnComplete) {
         this.armInterruptedRecoveryTimer();
       }
@@ -2786,13 +2789,20 @@ export class VoiceAgentSession {
     const hadAudio = this.currentTurnHadAudio;
     const wasInterrupted = this.currentTurnInterruptedByServer;
 
-    // Ignore trailing empty turnComplete belonging to a previously flushed suppressed/interrupted turn
+    // Ignore trailing empty turnComplete belonging to a previously flushed suppressed/interrupted turn,
+    // but keep the recovery watchdog armed so a swallowed empty recovery turn can never leave dead air!
     if (
       !rawDraft &&
       !hadAudio &&
       !wasInterrupted &&
       Date.now() < this.ignoreStaleEmptyTurnCompleteUntilMs
     ) {
+      if (!this.turnStallTimer && !this.stopped && !this.pendingToolCallInFlight) {
+        console.info(
+          `[VoiceSession ${this.sessionId}] audible_recovery | call_id=${this.sessionId} | reason=stale_empty_turn_rearmed | step=${this.controller.getCurrentField()} | watchdog_ms=${this.getRecoveryWatchdogDelayMs()}`
+        );
+        this.armTurnStallTimer(this.getRecoveryWatchdogDelayMs());
+      }
       return;
     }
 
@@ -2810,23 +2820,19 @@ export class VoiceAgentSession {
     }
 
     // If gemini-3.8-live emitted an empty turnComplete right after sendToolResponse
-    // without speaking the tool result (e.g. after a pre-tool empathy line), nudge it
-    // immediately to voice the tool result instead of stalling in silence!
+    // without speaking the tool result (e.g. after a pre-tool empathy line), speak an
+    // immediate short filler + result prompt and escalate across consecutive empty replies!
     if (this.awaitingPostToolAudio && !hadAudio) {
       this.awaitingPostToolAudio = false;
       this.emptyReplyCount += 1;
       this.consecutiveEmptyRepliesThisTurn += 1;
-      this.recoveryCount += 1;
       console.warn(
         `[VoiceSession ${this.sessionId}] empty_reply_no_audio | source=post_tool | count=${this.emptyReplyCount} | consecutive=${this.consecutiveEmptyRepliesThisTurn} | step=${this.controller.getCurrentField()}`
       );
       this.discardAgentDraft();
-      this.controller.beginPostToolResponse();
-      this.sendClientContent(
-        `The tool call just completed with live database results above. Immediately share the relevant result with the caller and ask the next single question in 1-2 short natural sentences. ${this.getLanguageDirective()}`,
-        true
-      );
-      this.armTurnStallTimer(POST_BRIDGE_STALL_NUDGE_MS);
+      this.triggerEscalatedAudibleRecovery('post_tool_empty_reply', {
+        isPostTool: true,
+      });
       return;
     }
     this.awaitingPostToolAudio = false;
@@ -2851,66 +2857,30 @@ export class VoiceAgentSession {
     if (incompleteReason === 'empty_reply_no_audio') {
       this.emptyReplyCount += 1;
       this.consecutiveEmptyRepliesThisTurn += 1;
-
-      if (this.emergencyTurnActive) {
-        const guidanceLine = buildEmergencyGuidanceLine(
-          this.settings.emergencyNumber,
-          this.callerLanguage === 'english' ? 'english' : 'hindi'
-        );
-        this.recoveryCount += 1;
-        console.error(
-          `[VoiceSession ${this.sessionId}] [CRITICAL] empty_reply_on_emergency_turn | count=${this.emptyReplyCount} | action=emit_108_guidance`
-        );
-        this.discardAgentDraft();
-        this.transport.sendEvent({
-          type: 'transcript',
-          entry: {
-            id: `agent-emerg-rec-${Date.now()}`,
-            speaker: 'agent',
-            text: guidanceLine,
-            timestamp: new Date().toISOString(),
-          },
-        });
-        this.controller.beginForcedCleanStepLineTurn();
-        this.sendClientContent(
-          `EMERGENCY RECOVERY: Speak ONLY this calm 108 emergency guidance verbatim right now: "${guidanceLine}". ${this.getLanguageDirective()}`,
-          true
-        );
-        this.armTurnStallTimer(this.waitingWatchdogMs);
-        return;
-      }
-
-      if (this.consecutiveEmptyRepliesThisTurn >= 2) {
-        const fixedRecoveryLine =
-          this.callerLanguage === 'english'
-            ? 'Sorry, I could not hear that clearly. Please repeat what you said.'
-            : 'माफ़ कीजिए, मैं ठीक से सुन नहीं पाई। कृपया दोबारा बता दीजिए।';
-        this.recoveryCount += 1;
-        console.warn(
-          `[VoiceSession ${this.sessionId}] empty_reply_no_audio | count=${this.emptyReplyCount} | consecutive=${this.consecutiveEmptyRepliesThisTurn} | action=fixed_hindi_recovery`
-        );
-        this.consecutiveEmptyRepliesThisTurn = 0;
-        this.discardAgentDraft();
-        this.transport.sendEvent({
-          type: 'transcript',
-          entry: {
-            id: `agent-rec-${Date.now()}`,
-            speaker: 'agent',
-            text: fixedRecoveryLine,
-            timestamp: new Date().toISOString(),
-          },
-        });
-        this.controller.beginForcedCleanStepLineTurn();
-        this.sendClientContent(
-          `Previous turns had no audio. Immediately speak ONLY this fixed recovery line verbatim: "${fixedRecoveryLine}". ${this.getLanguageDirective()}`,
-          true
-        );
-        this.armTurnStallTimer(this.waitingWatchdogMs);
-        return;
-      }
       console.warn(
         `[VoiceSession ${this.sessionId}] empty_reply_no_audio | count=${this.emptyReplyCount} | consecutive=${this.consecutiveEmptyRepliesThisTurn} | step=${currentField}`
       );
+      this.discardAgentDraft();
+      this.triggerEscalatedAudibleRecovery('empty_reply_no_audio');
+      return;
+    }
+
+    if (
+      incompleteReason === 'server_interrupted_mid_generation' &&
+      !this.controller.isWatchdogClosing()
+    ) {
+      if (!hadAudio) {
+        this.emptyReplyCount += 1;
+      }
+      this.consecutiveEmptyRepliesThisTurn += 1;
+      console.warn(
+        `[VoiceSession ${this.sessionId}] Outbound speech blocked | reason=server_interrupted_mid_generation | step=${currentField} | had_audio=${String(hadAudio)} | consecutive=${this.consecutiveEmptyRepliesThisTurn} | blocked_text="${rawDraft.slice(0, 220)}"`
+      );
+      this.discardAgentDraft();
+      this.triggerEscalatedAudibleRecovery('server_interrupted_mid_generation', {
+        partialText: rawDraft,
+      });
+      return;
     }
 
     if (
@@ -2926,12 +2896,21 @@ export class VoiceAgentSession {
       console.warn(
         `[VoiceSession ${this.sessionId}] Outbound speech blocked | reason=${incompleteReason} | step=${currentField} | blocked_text="${rawDraft.slice(0, 220)}" | recovery_line="${recoveryLine}"`
       );
+      console.info(
+        `[VoiceSession ${this.sessionId}] audible_recovery | call_id=${this.sessionId} | reason=incomplete_reply:${incompleteReason} | attempt=${this.recoveryAttemptsThisTurn + 1} | consecutive_empty=${this.consecutiveEmptyRepliesThisTurn} | step=${currentField} | line="${recoveryLine}"`
+      );
       this.discardAgentDraft();
       this.triggerIncompleteReplyRecovery(
         rawDraft,
         currentField,
-        incompleteReason === 'empty_reply_no_audio'
+        false
       );
+      return;
+    }
+
+    if (isIncomplete && !rawDraft && !hadAudio && !this.controller.isWatchdogClosing()) {
+      this.discardAgentDraft();
+      this.triggerEscalatedAudibleRecovery('empty_reply_no_audio');
       return;
     }
 
@@ -2965,16 +2944,14 @@ export class VoiceAgentSession {
         isStreaming: false,
         now: this.getNowDate(),
       });
-      if (
-        !verdict.allowed &&
-        this.recoveryAttemptsThisTurn < MAX_RECOVERY_ATTEMPTS_PER_TURN
-      ) {
+      if (!verdict.allowed) {
         const recoveryLine =
           verdict.replacement ||
           this.buildCleanLineForCurrentStep(
             currentField,
             this.collectedState.getDetails()
           );
+        this.guardBlockCount += 1;
         if (
           verdict.reason === 'locked_field_reask' ||
           verdict.reason === 'step_question_already_asked'
@@ -2984,10 +2961,38 @@ export class VoiceAgentSession {
           );
         }
         console.warn(
-          `[VoiceSession ${this.sessionId}] Outbound speech blocked | reason=${verdict.reason}${verdict.detail ? ` (${verdict.detail})` : ''} | step=${currentField} | blocked_text="${rawDraft.slice(0, 220)}" | recovery_line="${recoveryLine}"`
+          `[VoiceSession ${this.sessionId}] Outbound speech blocked | reason=${verdict.reason}${verdict.detail ? ` (${verdict.detail})` : ''} | step=${currentField} | guard_blocks=${this.guardBlockCount} | blocked_text="${rawDraft.slice(0, 220)}" | recovery_line="${recoveryLine}"`
+        );
+        if (this.recoveryAttemptsThisTurn < MAX_RECOVERY_ATTEMPTS_PER_TURN) {
+          console.info(
+            `[VoiceSession ${this.sessionId}] audible_recovery | call_id=${this.sessionId} | reason=guard_blocked:${verdict.reason || 'guard_blocked'} | attempt=${this.recoveryAttemptsThisTurn + 1} | consecutive_empty=${this.consecutiveEmptyRepliesThisTurn} | step=${currentField} | line="${recoveryLine}"`
+          );
+          this.discardAgentDraft();
+          this.triggerGuardRecovery(verdict.reason || 'guard_blocked', recoveryLine);
+          return;
+        }
+        // Recovery budget exhausted: NEVER leak the blocked draft or leave silence.
+        // Record the verified state-backed replacement line (1:1 parity) and release to waiting.
+        console.info(
+          `[VoiceSession ${this.sessionId}] audible_recovery | call_id=${this.sessionId} | reason=guard_blocked:${verdict.reason || 'guard_blocked'} | budget_exhausted=true | step=${currentField} | line="${recoveryLine}"`
         );
         this.discardAgentDraft();
-        this.triggerGuardRecovery(verdict.reason || 'guard_blocked', recoveryLine);
+        this.controller.onGeminiTurnComplete('');
+        if (
+          recoveryLine &&
+          !(
+            this.savedBooking &&
+            this.finalBookingConfirmationSpoken &&
+            verdict.reason === 'confirmation_already_locked'
+          )
+        ) {
+          this.recordServerTranscriptEntry('agent-guard-final', recoveryLine, currentField);
+        }
+        this.awaitingPostToolAudio = false;
+        this.awaitingModelReplyGuardUntilMs = 0;
+        this.clearBridgingTimer();
+        this.clearTurnStallTimer();
+        this.controller.abortSuppressedTurnToWaiting();
         return;
       }
     }
@@ -3471,7 +3476,7 @@ export class VoiceAgentSession {
 
     try {
       this.liveSession.sendToolResponse({ functionResponses });
-      this.armTurnStallTimer(this.waitingWatchdogMs);
+      this.armTurnStallTimer(this.getRecoveryWatchdogDelayMs());
     } catch (err) {
       console.error(
         `[VoiceSession ${this.sessionId}] sendToolResponse error:`,
@@ -3789,6 +3794,199 @@ export class VoiceAgentSession {
     return SHORT_STEP_QUESTION[targetStep] || PLAIN_STEP_QUESTION[targetStep];
   }
 
+  private getRecoveryWatchdogDelayMs(): number {
+    return Math.min(this.waitingWatchdogMs, EMPTY_RECOVERY_WATCHDOG_MS);
+  }
+
+  private getSimplerQuestionForStep(
+    field: IntakeFieldKey,
+    details: CollectedDetails
+  ): string {
+    const isEnglish = this.callerLanguage === 'english';
+    const targetStep = getNextMissingStep(details, field);
+    if (targetStep === 'confirm') {
+      return isEnglish
+        ? 'Is all this information correct?'
+        : 'क्या यह जानकारी सही है?';
+    }
+    if (isEnglish) {
+      return ENGLISH_SHORT_STEP_QUESTION[targetStep];
+    }
+    return SHORT_STEP_QUESTION[targetStep] || PLAIN_STEP_QUESTION[targetStep];
+  }
+
+  private buildFillerPrefixedLine(line: string, tier: 1 | 2): string {
+    const trimmed = String(line || '').trim();
+    if (!trimmed) return trimmed;
+    if (/^(?:एक\s+सेकंड|माफ़\s+कीजिए|one\s+second|sorry)/iu.test(trimmed)) {
+      return trimmed;
+    }
+    if (this.callerLanguage === 'english') {
+      return tier === 1
+        ? `One second. ${trimmed}`
+        : `Sorry, once more — ${trimmed}`;
+    }
+    return tier === 1
+      ? `एक सेकंड जी। ${trimmed}`
+      : `माफ़ कीजिए, दोबारा बताइए — ${trimmed}`;
+  }
+
+  private buildCallbackOfferAndCloseLine(): string {
+    const callbackNum = this.settings.human_callback_number.trim();
+    if (this.callerLanguage === 'english') {
+      return callbackNum
+        ? `Sorry, we are having trouble with the audio right now. Our reception team will call you back from ${callbackNum}. Thank you!`
+        : 'Sorry, we are having trouble with the audio right now. Our reception team will call you back shortly. Thank you!';
+    }
+    return callbackNum
+      ? `माफ़ कीजिए, अभी आवाज़ में दिक्कत आ रही है। हमारी रिसेप्शन टीम आपको ${callbackNum} से कॉल बैक कर लेगी। धन्यवाद!`
+      : 'माफ़ कीजिए, अभी आवाज़ में दिक्कत आ रही है। हमारी रिसेप्शन टीम आपको थोड़ी देर में कॉल बैक कर लेगी। धन्यवाद!';
+  }
+
+  private recordServerTranscriptEntry(
+    idPrefix: string,
+    text: string,
+    field: IntakeFieldKey
+  ): void {
+    const clean = text.trim();
+    if (!clean) return;
+    const nowIso = new Date().toISOString();
+    const entry: TranscriptEntry = {
+      id: `${idPrefix}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      speaker: 'agent',
+      text: clean,
+      timestamp: nowIso,
+    };
+    this.transcript.push(entry);
+    this.fullHistory.record('agent', clean, field, nowIso);
+    this.transport.sendEvent({ type: 'transcript', entry });
+    this.syncHub.notifyCallUpdated(this.buildActiveCallSnapshot());
+  }
+
+  private triggerEscalatedAudibleRecovery(
+    reason: string,
+    options?: { isPostTool?: boolean; partialText?: string }
+  ): void {
+    const field = this.controller.getCurrentField();
+    const details = this.collectedState.getDetails();
+    const langRule = this.getLanguageDirective();
+    const watchdogMs = this.getRecoveryWatchdogDelayMs();
+
+    // Emergency turns always speak 108 guidance immediately — never callback-close an emergency.
+    if (this.emergencyTurnActive) {
+      const guidanceLine = buildEmergencyGuidanceLine(
+        this.settings.emergencyNumber,
+        this.callerLanguage === 'english' ? 'english' : 'hindi'
+      );
+      this.recoveryCount += 1;
+      console.error(
+        `[VoiceSession ${this.sessionId}] [CRITICAL] empty_reply_on_emergency_turn | audible_recovery | call_id=${this.sessionId} | trigger=${reason} | count=${this.emptyReplyCount} | step=${field} | line="${guidanceLine}"`
+      );
+      this.recordServerTranscriptEntry('agent-emerg-rec', guidanceLine, field);
+      this.controller.beginForcedCleanStepLineTurn();
+      this.sendClientContent(
+        `EMERGENCY RECOVERY: Speak ONLY this calm 108 emergency guidance verbatim right now: "${guidanceLine}". ${langRule}`,
+        true
+      );
+      this.armTurnStallTimer(watchdogMs);
+      return;
+    }
+
+    // Do not repeat callback prompt if call is already in final auto-hangup closing.
+    if (
+      this.callbackOffered &&
+      this.callbackAgreed &&
+      this.controller.isAutoHangupClosingMode()
+    ) {
+      this.awaitingPostToolAudio = false;
+      this.clearBridgingTimer();
+      this.clearTurnStallTimer();
+      this.controller.abortSuppressedTurnToWaiting();
+      return;
+    }
+
+    const consecutive = Math.max(1, this.consecutiveEmptyRepliesThisTurn);
+    this.recoveryAttemptsThisTurn += 1;
+    this.recoveryCount += 1;
+
+    // 3rd consecutive empty/interrupted turn -> polite callback offer and close.
+    if (consecutive >= 3) {
+      const callbackLine = this.buildCallbackOfferAndCloseLine();
+      this.callbackOffered = true;
+      this.callbackAgreed = true;
+      this.consecutiveEmptyRepliesThisTurn = 0;
+      this.controller.markWorkCompleteForAutoHangup(
+        `Repeated ${reason} — callback offered and call ended politely`,
+        'closing_clear_goodbye'
+      );
+      console.warn(
+        `[VoiceSession ${this.sessionId}] audible_recovery | call_id=${this.sessionId} | reason=${reason}_callback | tier=3 | consecutive_empty=${consecutive} | step=${field} | line="${callbackLine}"`
+      );
+      this.recordServerTranscriptEntry('agent-empty-cb', callbackLine, field);
+      this.controller.beginForcedCleanStepLineTurn();
+      this.sendClientContent(
+        `Repeated empty or interrupted turns occurred. Speak ONLY this polite callback closing line verbatim ONCE and stop: "${callbackLine}". ${langRule}`,
+        true
+      );
+      this.armTurnStallTimer(watchdogMs);
+      return;
+    }
+
+    const isExistingFlow =
+      details.intent === 'reschedule' ||
+      details.intent === 'cancel' ||
+      details.intent === 'inquiry';
+
+    // 2nd consecutive empty/interrupted turn -> fixed Hindi recovery + simpler short question.
+    if (consecutive === 2) {
+      const fixedHindiLine = 'माफ़ कीजिए, मैं ठीक से सुन नहीं पाई। कृपया दोबारा बता दीजिए।';
+      const simplerQuestion = this.getSimplerQuestionForStep(field, details);
+      const simplerLine =
+        this.callerLanguage === 'english'
+          ? this.buildFillerPrefixedLine(simplerQuestion, 2)
+          : `${fixedHindiLine} ${simplerQuestion}`;
+      console.warn(
+        `[VoiceSession ${this.sessionId}] audible_recovery | call_id=${this.sessionId} | reason=${reason}_simpler | action=fixed_hindi_recovery | tier=2 | consecutive_empty=${consecutive} | step=${field} | line="${simplerLine}"`
+      );
+      this.recordServerTranscriptEntry('agent-rec-t2', simplerLine, field);
+      this.controller.beginForcedCleanStepLineTurn();
+      this.sendClientContent(
+        isExistingFlow
+          ? `The previous turn had no audio. Immediately speak ONLY this short line verbatim: "${this.callerLanguage === 'english' ? 'Sorry, once more — could you tell me your phone number or name?' : `${fixedHindiLine} आपका मोबाइल नंबर या नाम क्या है?`}". ${langRule}`
+          : `The previous turn had no audio. Immediately speak ONLY this simpler line verbatim: "${simplerLine}". ${langRule}`,
+        true
+      );
+      this.armTurnStallTimer(watchdogMs);
+      return;
+    }
+
+    // 1st empty/interrupted turn -> immediate short Hindi filler + real next question (or post-tool result).
+    const baseLine = this.buildCleanLineForCurrentStep(field, details);
+    const tier1Line = this.buildFillerPrefixedLine(baseLine, 1);
+    const fillerLead =
+      this.callerLanguage === 'english' ? 'One second.' : 'एक सेकंड जी।';
+    console.warn(
+      `[VoiceSession ${this.sessionId}] audible_recovery | call_id=${this.sessionId} | reason=${reason} | tier=1 | consecutive_empty=${consecutive} | step=${field} | line="${tier1Line}"`
+    );
+    if (options?.isPostTool) {
+      this.controller.beginPostToolResponse();
+      this.sendClientContent(
+        `The previous post-tool turn had no audio. Immediately start with "${fillerLead}" and share the live tool result above plus the next single question in 1-2 short sentences (fallback if no result text: "${tier1Line}"). ${langRule}`,
+        true
+      );
+      this.armTurnStallTimer(watchdogMs);
+      return;
+    }
+    this.controller.beginForcedCleanStepLineTurn();
+    const prompt = this.slotConflictActive
+      ? `Previous turn (${reason}) had no audio. Immediately start with "${fillerLead}", briefly explain the unavailable slot for ${details.doctor_name || 'the doctor'}, and ask for another date or time in 1 short sentence. ${langRule}`
+      : isExistingFlow
+        ? `Previous turn (${reason}${options?.partialText ? `: "${options.partialText}"` : ''}) had no audio. Immediately start with "${fillerLead}" and reply cleanly in 1 short natural sentence. ${this.buildExistingBookingGuidance(details)}`
+        : `Previous turn (${reason}${options?.partialText ? `: "${options.partialText}"` : ''}) had no audio. Immediately speak ONLY this line verbatim: "${tier1Line}". ${langRule}`;
+    this.sendClientContent(prompt, true);
+    this.armTurnStallTimer(watchdogMs);
+  }
+
   private triggerIncompleteReplyRecovery(
     partialText: string,
     field: IntakeFieldKey,
@@ -3800,7 +3998,10 @@ export class VoiceAgentSession {
     }
     this.controller.beginForcedCleanStepLineTurn();
     const details = this.collectedState.getDetails();
-    const cleanStepLine = this.buildCleanLineForCurrentStep(field, details);
+    const baseLine = this.buildCleanLineForCurrentStep(field, details);
+    const cleanStepLine = fromEmptyTurn
+      ? this.buildFillerPrefixedLine(baseLine, 1)
+      : baseLine;
     const langRule = this.getLanguageDirective();
     const isExistingFlow =
       details.intent === 'reschedule' ||
@@ -3812,17 +4013,21 @@ export class VoiceAgentSession {
         ? `Your previous reply ("${partialText}") cut off mid-sentence. Finish your reply cleanly in 1-2 complete natural sentences. ${this.buildExistingBookingGuidance(details)}`
         : `Your previous reply ("${partialText}") was incomplete and discarded. Speak ONLY this complete, natural second-person sentence verbatim: "${cleanStepLine}". ${langRule}`;
     this.sendClientContent(prompt, true);
-    this.armTurnStallTimer(this.waitingWatchdogMs);
+    this.armTurnStallTimer(this.getRecoveryWatchdogDelayMs());
   }
 
   private triggerGuardRecovery(reason: string, replacement?: string): void {
     this.recoveryAttemptsThisTurn += 1;
+    this.recoveryCount += 1;
     this.ignoreStaleEmptyTurnCompleteUntilMs = Date.now() + 900;
     this.discardAgentDraft();
 
     // ALWAYS unlock a server-mandated forced clean step line turn so the replacement
     // line is spoken cleanly and NEVER re-blocked into silent dead air!
     this.controller.beginForcedCleanStepLineTurn();
+    console.info(
+      `[VoiceSession ${this.sessionId}] audible_recovery | call_id=${this.sessionId} | reason=guard_blocked:${reason} | attempt=${this.recoveryAttemptsThisTurn} | step=${this.controller.getCurrentField()}`
+    );
 
     const field = this.controller.getCurrentField();
     const details = this.collectedState.getDetails();
@@ -3868,7 +4073,7 @@ export class VoiceAgentSession {
         `Your previous line was blocked (${reason}). Immediately speak ONLY this single clean, complete second-person sentence verbatim: "${cleanReplacement}". ${langRule}`,
         true
       );
-      this.armTurnStallTimer(this.waitingWatchdogMs);
+      this.armTurnStallTimer(this.getRecoveryWatchdogDelayMs());
       return;
     }
 
@@ -3909,7 +4114,7 @@ export class VoiceAgentSession {
           : `Correction: NEVER invent or alter digits, dates, or times (verified state: name="${details.name}", age="${details.age}", phone="${safePhone}", problem="${details.service}", doctor="${details.doctor_name}", date="${details.date}", time="${spokenTimeHint}"). Immediately speak ONLY this exact verified line verbatim: "${readbackReplacement}". ${langRule}`,
         true
       );
-      this.armTurnStallTimer(this.waitingWatchdogMs);
+      this.armTurnStallTimer(this.getRecoveryWatchdogDelayMs());
       return;
     }
 
@@ -3923,7 +4128,7 @@ export class VoiceAgentSession {
           : `Speak ONLY this clean, complete short line for the current step verbatim: "${cleanReplacement}". ${langRule}`,
         true
       );
-      this.armTurnStallTimer(this.waitingWatchdogMs);
+      this.armTurnStallTimer(this.getRecoveryWatchdogDelayMs());
       return;
     }
 
@@ -3965,7 +4170,7 @@ export class VoiceAgentSession {
             : `The caller has ALREADY confirmed. Do NOT repeat the summary. Immediately call save_booking now. ${langRule}`,
         true
       );
-      this.armTurnStallTimer(this.waitingWatchdogMs);
+      this.armTurnStallTimer(this.getRecoveryWatchdogDelayMs());
       return;
     }
 
@@ -3976,7 +4181,7 @@ export class VoiceAgentSession {
         : `Speak ONLY this clean, complete second-person line verbatim: "${cleanReplacement}". ${langRule}`;
 
     this.sendClientContent(guidance, true);
-    this.armTurnStallTimer(this.waitingWatchdogMs);
+    this.armTurnStallTimer(this.getRecoveryWatchdogDelayMs());
   }
 
   private armBridgingTimer(): void {
@@ -4050,24 +4255,61 @@ export class VoiceAgentSession {
       }
 
       this.stallNudgesThisTurn += 1;
-      if (this.stallNudgesThisTurn > 2) {
+      if (this.stallNudgesThisTurn >= 3) {
+        if (
+          this.callbackOffered &&
+          this.callbackAgreed &&
+          this.controller.isAutoHangupClosingMode()
+        ) {
+          this.awaitingPostToolAudio = false;
+          this.clearBridgingTimer();
+          this.clearTurnStallTimer();
+          this.controller.abortSuppressedTurnToWaiting();
+          return;
+        }
+        const callbackLine = this.buildCallbackOfferAndCloseLine();
+        this.callbackOffered = true;
+        this.callbackAgreed = true;
         this.awaitingPostToolAudio = false;
-        this.controller.abortSuppressedTurnToWaiting();
+        this.controller.markWorkCompleteForAutoHangup(
+          'Repeated model silence stalls — callback offered and call ended politely',
+          'closing_clear_goodbye'
+        );
+        console.warn(
+          `[VoiceSession ${this.sessionId}] audible_recovery | call_id=${this.sessionId} | reason=watchdog_stall_callback | tier=3 | gap_ms=${gapMs} | step=${field} | nudge=${this.stallNudgesThisTurn} | line="${callbackLine}"`
+        );
+        this.recordServerTranscriptEntry('agent-stall-cb', callbackLine, field);
+        this.controller.beginForcedCleanStepLineTurn();
+        this.sendClientContent(
+          `The caller has waited through multiple silent turns. Speak ONLY this polite callback closing line verbatim ONCE and stop: "${callbackLine}". ${this.getLanguageDirective()}`,
+          true
+        );
+        this.armTurnStallTimer(this.getRecoveryWatchdogDelayMs());
         return;
       }
       this.recoveryCount += 1;
+      const baseLine =
+        this.stallNudgesThisTurn === 1
+          ? this.buildCleanLineForCurrentStep(field, details)
+          : this.getSimplerQuestionForStep(field, details);
+      const shortLine = this.buildFillerPrefixedLine(
+        baseLine,
+        this.stallNudgesThisTurn === 1 ? 1 : 2
+      );
       console.warn(
         `[VoiceSession ${this.sessionId}] watchdog_recovery | call_id=${this.sessionId} | gap_ms=${gapMs} | step=${field} | nudge=${this.stallNudgesThisTurn}`
       );
-      const shortLine = this.buildCleanLineForCurrentStep(field, details);
+      console.info(
+        `[VoiceSession ${this.sessionId}] audible_recovery | call_id=${this.sessionId} | reason=watchdog_stall | tier=${this.stallNudgesThisTurn} | gap_ms=${gapMs} | step=${field} | line="${shortLine}"`
+      );
       this.controller.beginForcedCleanStepLineTurn();
       this.sendClientContent(
         isExistingFlow
-          ? `The caller has been waiting ${Math.round(gapMs / 1000)} seconds. Immediately respond in 1 short natural sentence. ${this.buildExistingBookingGuidance(details)}`
+          ? `The caller has been waiting ${Math.round(gapMs / 1000)} seconds. Immediately start with "${this.callerLanguage === 'english' ? 'One second.' : 'एक सेकंड जी।'}" and respond in 1 short natural sentence. ${this.buildExistingBookingGuidance(details)}`
           : `The caller has been waiting ${Math.round(gapMs / 1000)} seconds with no audio. Immediately speak ONLY this clean short second-person line verbatim: "${shortLine}". ${this.getLanguageDirective()}`,
         true
       );
-      this.armTurnStallTimer(this.waitingWatchdogMs);
+      this.armTurnStallTimer(this.getRecoveryWatchdogDelayMs());
     }, delayMs);
   }
 

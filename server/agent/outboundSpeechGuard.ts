@@ -240,6 +240,40 @@ export function getNextMissingStep(
  * Caps field-specific not-heard prompt to at most ONCE per step; after that, asks the
  * short step question directly.
  */
+export function areCoreBookingFieldsValidlyCaptured(
+  details: CollectedDetails
+): boolean {
+  return (
+    isFieldValidlyCaptured(details, 'name') &&
+    isFieldValidlyCaptured(details, 'age') &&
+    isFieldValidlyCaptured(details, 'phone') &&
+    isFieldValidlyCaptured(details, 'service') &&
+    isFieldValidlyCaptured(details, 'doctor') &&
+    isFieldValidlyCaptured(details, 'date') &&
+    isFieldValidlyCaptured(details, 'time')
+  );
+}
+
+/**
+ * Returns the exact next missing step question, the pending AM/PM clarification,
+ * or the full state-backed confirmation summary when all 7 core fields are captured.
+ */
+export function buildNextStepOrConfirmLine(
+  details: CollectedDetails,
+  fallbackStep: IntakeFieldKey = 'name',
+  pendingTimeClarification?: PendingTimeClarification | null,
+  language: 'hindi' | 'english' = 'hindi'
+): string {
+  const nextStep = getNextMissingStep(details, fallbackStep);
+  if (nextStep === 'confirm' && pendingTimeClarification) {
+    return pendingTimeClarification.questionHi;
+  }
+  if (nextStep === 'confirm' && areCoreBookingFieldsValidlyCaptured(details)) {
+    return buildSpokenConfirmationSummary(details, language);
+  }
+  return SHORT_STEP_QUESTION[nextStep] || PLAIN_STEP_QUESTION[nextStep];
+}
+
 export function pickCleanStepReplacement(
   currentStep: IntakeFieldKey,
   details: CollectedDetails,
@@ -257,6 +291,9 @@ export function pickCleanStepReplacement(
     !clarificationUsedForStep?.has(currentStep)
   ) {
     return getFieldNotHeardLine(targetStep, language);
+  }
+  if (targetStep === 'confirm' && areCoreBookingFieldsValidlyCaptured(details)) {
+    return buildSpokenConfirmationSummary(details, language);
   }
   return SHORT_STEP_QUESTION[targetStep] || PLAIN_STEP_QUESTION[targetStep];
 }
@@ -555,12 +592,20 @@ export function validateOutboundSpeech(
   );
   if (spokenPhoneSeqs.length > 0) {
     if (allowedPhones.size === 0) {
-      const replacement = pickCleanStepReplacement(
-        'phone',
-        input.details,
-        input.clarificationUsedForStep,
-        input.stepQuestionsEmitted.has('phone')
-      );
+      const nextStep = getNextMissingStep(input.details, input.currentStep);
+      const replacement =
+        nextStep === 'phone'
+          ? pickCleanStepReplacement(
+              'phone',
+              input.details,
+              input.clarificationUsedForStep,
+              input.stepQuestionsEmitted.has('phone')
+            )
+          : buildNextStepOrConfirmLine(
+              input.details,
+              input.currentStep,
+              input.pendingTimeClarification
+            );
       return {
         allowed: false,
         reason: 'invented_phone_readback',
@@ -643,11 +688,10 @@ export function validateOutboundSpeech(
     const mentionedDate = resolveDateFromSpeech(text, now);
     if (mentionedDate && READBACK_CONTEXT_CUE.test(text)) {
       if (allowedDates.size === 0) {
-        const replacement = pickCleanStepReplacement(
-          input.currentStep,
+        const replacement = buildNextStepOrConfirmLine(
           input.details,
-          input.clarificationUsedForStep,
-          false
+          input.currentStep,
+          input.pendingTimeClarification
         );
         return {
           allowed: false,
@@ -701,9 +745,18 @@ export function validateOutboundSpeech(
     const mentionedTimes = extractMentionedAppointmentTimes(text);
     if (mentionedTimes.length > 0) {
       if (allowedTimes.size === 0) {
-        const replacement = input.pendingTimeClarification
-          ? input.pendingTimeClarification.questionHi
-          : 'Maaf kijiye, aap kis samay aana chahenge?';
+        const nextStep = getNextMissingStep(input.details, input.currentStep);
+        const replacement =
+          input.pendingTimeClarification &&
+          (nextStep === 'time' || nextStep === 'confirm')
+            ? input.pendingTimeClarification.questionHi
+            : nextStep === 'time'
+              ? 'Maaf kijiye, aap kis samay aana chahenge?'
+              : buildNextStepOrConfirmLine(
+                  input.details,
+                  input.currentStep,
+                  input.pendingTimeClarification
+                );
         return {
           allowed: false,
           reason: 'invented_time_readback',
@@ -857,12 +910,20 @@ export function validateOutboundSpeech(
     const currentIdx = STRICT_STEP_ORDER.indexOf(input.currentStep);
     const askedIdx = STRICT_STEP_ORDER.indexOf(askedStep);
     if (currentIdx >= 0 && askedIdx > currentIdx) {
-      const replacement = pickCleanStepReplacement(
-        input.currentStep,
-        input.details,
-        input.clarificationUsedForStep,
-        false
-      );
+      const replacement =
+        input.currentStep === 'confirm' ||
+        isFieldValidlyCaptured(input.details, input.currentStep)
+          ? buildNextStepOrConfirmLine(
+              input.details,
+              input.currentStep,
+              input.pendingTimeClarification
+            )
+          : pickCleanStepReplacement(
+              input.currentStep,
+              input.details,
+              input.clarificationUsedForStep,
+              false
+            );
       return {
         allowed: false,
         reason: 'out_of_order_step',
@@ -881,8 +942,11 @@ export function validateOutboundSpeech(
   ) {
     const lockable = mapIntakeStepToLockableField(askedStep);
     if (lockable && input.lockedFields.has(lockable)) {
-      const nextStep = getNextMissingStep(input.details, input.currentStep);
-      const replacement = SHORT_STEP_QUESTION[nextStep] || PLAIN_STEP_QUESTION[nextStep];
+      const replacement = buildNextStepOrConfirmLine(
+        input.details,
+        input.currentStep,
+        input.pendingTimeClarification
+      );
       return {
         allowed: false,
         reason: 'locked_field_reask',
@@ -905,11 +969,16 @@ export function validateOutboundSpeech(
     isFieldValidlyCaptured(input.details, askedStep)
   ) {
     const nextStep = getNextMissingStep(input.details, input.currentStep);
+    const replacement = buildNextStepOrConfirmLine(
+      input.details,
+      input.currentStep,
+      input.pendingTimeClarification
+    );
     return {
       allowed: false,
       reason: 'step_question_already_asked',
       askedStep,
-      replacement: SHORT_STEP_QUESTION[nextStep] || PLAIN_STEP_QUESTION[nextStep],
+      replacement,
       detail: `Step "${askedStep}" is already validly captured — moving forward to "${nextStep}"`,
     };
   }

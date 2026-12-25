@@ -34,8 +34,9 @@ import type {
   PendingTimeClarification,
 } from './collectedState.ts';
 import {
-  CLARIFICATION_LINE,
+  buildNextStepOrConfirmLine,
   mapLockableFieldToIntakeStep,
+  PLAIN_STEP_QUESTION,
   SHORT_STEP_QUESTION,
   validateOutboundSpeech,
 } from './outboundSpeechGuard.ts';
@@ -1354,7 +1355,11 @@ export class ConversationController {
           candidateAskedField === this.lastAgentAskedField))
     ) {
       this.dropCurrentGeminiTurn = true;
-      return { suppress: true, reason: 'duplicate_utterance_guard' };
+      return {
+        suppress: true,
+        reason: 'duplicate_utterance_guard',
+        replacement: this.buildAdvanceOrConfirmLine(),
+      };
     }
 
     // 3. Fix Prompt #5 + Dec 12 Server-Side Outbound Speech Guard:
@@ -1435,13 +1440,10 @@ export class ConversationController {
           this.stepQuestionsEmitted.has(candidateAskedField)
         ) {
           this.dropCurrentGeminiTurn = true;
-          const replacement = !this.clarificationUsedForStep.has(this.currentField)
-            ? CLARIFICATION_LINE
-            : SHORT_STEP_QUESTION[this.currentField];
           return {
             suppress: true,
             reason: 'step_question_already_asked',
-            replacement,
+            replacement: this.buildAdvanceOrConfirmLine(),
           };
         }
       }
@@ -1465,11 +1467,22 @@ export class ConversationController {
       return {
         suppress: true,
         reason: 'cross_turn_repeat_guard',
-        replacement: SHORT_STEP_QUESTION[this.currentField],
+        replacement: this.buildAdvanceOrConfirmLine(),
       };
     }
 
     return { suppress: false };
+  }
+
+  private buildAdvanceOrConfirmLine(): string {
+    if (this.guardContext?.details) {
+      return buildNextStepOrConfirmLine(
+        this.guardContext.details,
+        this.currentField,
+        this.guardContext.pendingTimeClarification ?? null
+      );
+    }
+    return SHORT_STEP_QUESTION[this.currentField] || PLAIN_STEP_QUESTION[this.currentField];
   }
 
   /**

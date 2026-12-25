@@ -26,6 +26,7 @@ import {
 } from '../../shared/closedDayGuard.ts';
 import {
   buildEmergencyGuidanceLine,
+  containsMedicalAdvice,
   detectEmergency,
 } from './emergencyDetector.ts';
 import {
@@ -64,12 +65,16 @@ import {
   ConversationController,
   NO_ANSWER_HARD_TIMEOUT_MS,
   type IntakeFieldKey,
+  type MaxDurationWrapUpAction,
   type OffTopicRedirectAction,
   type SilenceAction,
   type WatchdogTimeoutAction,
 } from './conversationController.ts';
 import { matchesClearGoodbye } from './bargeInEvaluator.ts';
-import { hasNonNoiseSpeechContent } from './inactivityWatchdog.ts';
+import {
+  buildMaxDurationClosingLine,
+  hasNonNoiseSpeechContent,
+} from './inactivityWatchdog.ts';
 import {
   computeCallCostSummary,
   SessionUsageTracker,
@@ -279,6 +284,12 @@ export class VoiceAgentSession {
   private readonly referenceNow: Date | null;
   private readonly isDemoMode: boolean;
   private readonly maxCallDurationMs: number;
+  private readonly maxCallDurationLimitSource:
+    | 'demo_limit'
+    | 'session_override'
+    | 'config_max_call_duration_seconds';
+  private maxDurationWrapUpTriggered = false;
+  private appointmentIdSpoken = false;
   private readonly whatsappService: WhatsAppService | null;
   private readonly onStopped?: () => void;
   private lastCallerSpeechEndedAt = 0;
@@ -322,6 +333,13 @@ export class VoiceAgentSession {
   private emergencyCategory: EmergencyCategory | null = null;
   private emergencyPhrase: string | null = null;
   private emergencyTurnActive = false;
+  private emergencyGuidanceSpoken = false;
+  private emergencyGuidanceSpokenAt: string | null = null;
+  private emergencyGuidanceAudioDelivered = false;
+  private emergencyAwaitingInformReply = false;
+  private emergencyHospitalInformConfirmed = false;
+  private emergencyTemplateEmittedThisTurn = false;
+  private emergencyLastTemplateLine = '';
   private pendingSuggestedOpenDate: string | null = null;
   // Location help state (Prompt 3 of 3)
   private locationSentThisCall = false;
@@ -414,6 +432,11 @@ export class VoiceAgentSession {
     this.isDemoMode = Boolean(options.demoMode);
     this.maxCallDurationMs =
       options.maxCallDurationMs ?? this.config.maxCallDurationSeconds * 1000;
+    this.maxCallDurationLimitSource = this.isDemoMode
+      ? 'demo_limit'
+      : options.maxCallDurationMs !== undefined
+        ? 'session_override'
+        : 'config_max_call_duration_seconds';
     this.whatsappService = options.whatsappService ?? null;
     this.onStopped = options.onStopped;
 
@@ -450,6 +473,7 @@ export class VoiceAgentSession {
         },
         onSilenceAction: (action) => this.handleSilenceAction(action),
         onWatchdogTimeout: (action) => this.handleWatchdogTimeout(action),
+        onMaxDurationWrapUp: (action) => this.handleMaxDurationWrapUp(action),
         onOffTopicRedirect: (action) => this.handleOffTopicRedirect(action),
         onWatchdogLog: (msg) =>
           console.info(`[VoiceSession ${this.sessionId}] ${msg}`),
@@ -543,7 +567,7 @@ export class VoiceAgentSession {
     const hospitalName = getSpokenHospitalName(this.settings);
 
     console.info(
-      `[VoiceSession ${this.sessionId}] Session start | model=${model} | voice=${voice} | hospital="${hospitalName}" | mode=${this.mode} | history=FULL (no compaction) | vad=LOW/${HINDI_PATIENT_SILENCE_DURATION_MS}ms | sessionResumption=ON`
+      `[VoiceSession ${this.sessionId}] Session start | model=${model} | voice=${voice} | hospital="${hospitalName}" | mode=${this.mode} | history=FULL (no compaction) | vad=LOW/${HINDI_PATIENT_SILENCE_DURATION_MS}ms | sessionResumption=ON | max_duration_s=${Math.round(this.maxCallDurationMs / 1000)} | limit_source=${this.maxCallDurationLimitSource} | inactivity_s=${this.config.inactivityTimeoutSeconds}`
     );
 
     this.unsubscribeDoctors = this.syncHub.onDoctorsChanged((docs) => {
@@ -1054,7 +1078,7 @@ export class VoiceAgentSession {
     // 3. Proactive GoAway handling: prepare seamless resumption using the saved handle
     if (message.goAway) {
       console.info(
-        `[VoiceSession ${this.sessionId}] Received GoAway (timeLeft=${message.goAway.timeLeft ?? 'unknown'}), will resume seamlessly via sessionResumption handle`
+        `[VoiceSession ${this.sessionId}] Received GoAway (timeLeft=${message.goAway.timeLeft ?? 'unknown'}, has_handle=${String(Boolean(this.resumptionHandle))}, reconnects=${this.resumptionReconnectCount}/${MAX_RESUMPTION_RECONNECTS}), will resume seamlessly via sessionResumption handle`
       );
     }
 
@@ -1186,6 +1210,12 @@ export class VoiceAgentSession {
           this.clearTurnStallTimer();
           this.clearInterruptedRecoveryTimer();
           this.latency.markFirstModelAudio();
+          if (this.emergencyTurnActive && !this.emergencyGuidanceAudioDelivered) {
+            this.emergencyGuidanceAudioDelivered = true;
+            console.info(
+              `[VoiceSession ${this.sessionId}] emergency_guidance_audio_delivered=true | call_id=${this.sessionId} | timestamp=${new Date().toISOString()} | category=${this.emergencyCategory || 'general_emergency'}`
+            );
+          }
         }
         this.agentAudioActuallyPlaying = true;
         this.transport.sendAudioPcm24k(inline.data);
@@ -1362,13 +1392,17 @@ export class VoiceAgentSession {
     }
 
     // EMERGENCY DETECTION (Prompt 2): runs FIRST at any point in the call (even mid-booking)
-    // Checks current utterance AND the joined last 2 utterances so split chest-pain phrases never slip through!
+    // Checks current utterance AND (before an emergency is already active) the joined last 2
+    // utterances so split chest-pain phrases never slip through without re-triggering on follow-up replies.
+    const currentEmergencyMatch = detectEmergency(utterance);
     const emergencyMatch =
-      detectEmergency(utterance).detected
-        ? detectEmergency(utterance)
-        : this.recentCallerUtterances.length >= 2
+      currentEmergencyMatch.detected
+        ? currentEmergencyMatch
+        : !this.emergencyDetected &&
+            !this.emergencyAwaitingInformReply &&
+            this.recentCallerUtterances.length >= 2
           ? detectEmergency(this.recentCallerUtterances.slice(-2).join(' '))
-          : detectEmergency(utterance);
+          : currentEmergencyMatch;
     if (emergencyMatch.detected) {
       this.emergencyDetected = true;
       if (!this.emergencyCategory) {
@@ -1376,13 +1410,10 @@ export class VoiceAgentSession {
         this.emergencyPhrase = emergencyMatch.matchedPhrase;
       }
       this.emergencyTurnActive = true;
+      this.emergencyAwaitingInformReply = true;
       this.syncControllerGuardContext();
       this.syncActiveCallLogInBackground();
 
-      const guidanceLine = buildEmergencyGuidanceLine(
-        this.settings.emergencyNumber,
-        this.callerLanguage === 'english' ? 'english' : 'hindi'
-      );
       console.warn(
         `[VoiceSession ${this.sessionId}] EMERGENCY DETECTED | category=${emergencyMatch.category} | phrase="${emergencyMatch.matchedPhrase}"`
       );
@@ -1391,13 +1422,81 @@ export class VoiceAgentSession {
       this.recoveryAttemptsThisTurn = 0;
       this.stallNudgesThisTurn = 0;
       this.controller.onCallerActivity('state_update');
-      this.controller.beginForcedCleanStepLineTurn();
-      this.sendClientContent(
-        `EMERGENCY DETECTED (${emergencyMatch.category}): STOP the booking flow immediately! Do NOT ask any booking question (name/age/phone/doctor/date/time) and give NO medical advice, NO diagnosis, and NO medicine suggestions. Speak ONLY this calm emergency guidance verbatim: "${guidanceLine}". ${this.getLanguageDirective()}`,
-        true
-      );
-      this.armTurnStallTimer(this.waitingWatchdogMs);
+      this.emitGuaranteedEmergencyGuidance('emergency_detected', emergencyMatch.category);
       return;
+    }
+
+    // Handle follow-up reply right after the emergency 108 guidance asked whether to inform the hospital.
+    // Do NOT continue the normal booking flow unless the caller explicitly asks for an appointment!
+    if (this.emergencyAwaitingInformReply) {
+      const wantsAppointmentExplicitly =
+        /(?:appointment|booking|book\s+kar|reschedule|cancel|अपॉइंटमेंट|बुकिंग|बुक\s+कर)/iu.test(
+          utterance
+        );
+      if (wantsAppointmentExplicitly) {
+        this.emergencyAwaitingInformReply = false;
+        this.emergencyTurnActive = false;
+        this.syncControllerGuardContext();
+      } else {
+        const isEnglish = this.callerLanguage === 'english';
+        const isYes =
+          /\b(?:haan|han|ha|yes|yeah|yep|ji|please|sure|ok|okay|inform|notify|bata\s*do|bata\s*dijiye|kar\s*do|kar\s*dijiye|soochit)\b|(?:हाँ|हां|जी|बता\s*दो|बता\s*दीजिए|कर\s*दो|कर\s*दीजिए|सूचित)/iu.test(
+            utterance
+          );
+        const isNo =
+          /\b(?:nahi|nahin|no|nope|mat|zaroorat\s+nahi|don'?t)\b|(?:नहीं|मत|ज़रूरत\s+नहीं|जरूरत\s+नहीं)/iu.test(
+            utterance
+          );
+        this.emergencyAwaitingInformReply = false;
+        this.emergencyTurnActive = true;
+        this.controller.onCallerActivity('state_update');
+        const emergencyNum = (this.settings.emergencyNumber || '').trim();
+        const followUpLine = isYes
+          ? (() => {
+              this.emergencyHospitalInformConfirmed = true;
+              console.info(
+                `[VoiceSession ${this.sessionId}] emergency_inform_hospital_confirmed=true | call_id=${this.sessionId} | timestamp=${new Date().toISOString()} | category=${this.emergencyCategory || 'general_emergency'}`
+              );
+              return isEnglish
+                ? emergencyNum
+                  ? `Okay, I have noted your request to inform the hospital team immediately. Please call 108 right away or go to the nearest emergency. Our emergency number is ${emergencyNum}. Thank you.`
+                  : 'Okay, I have noted your request to inform the hospital team immediately. Please call 108 right away or go to the nearest emergency. Thank you.'
+                : emergencyNum
+                  ? `जी, मैंने अस्पताल टीम को तुरंत सूचित करने का अनुरोध नोट कर लिया है। कृपया तुरंत 108 पर call करें या सबसे नज़दीकी emergency में जाएं। हमारा emergency number ${emergencyNum} है। धन्यवाद!`
+                  : 'जी, मैंने अस्पताल टीम को तुरंत सूचित करने का अनुरोध नोट कर लिया है। कृपया तुरंत 108 पर call करें या सबसे नज़दीकी emergency में जाएं। धन्यवाद!';
+            })()
+          : isNo
+            ? isEnglish
+              ? 'Okay. Please call 108 immediately or go to the nearest emergency hospital if needed. Stay safe, thank you.'
+              : 'जी ठीक है। ज़रूरत पड़ने पर कृपया तुरंत 108 पर call करें या सबसे नज़दीकी emergency अस्पताल जाएं। धन्यवाद!'
+            : buildEmergencyGuidanceLine(
+                this.settings.emergencyNumber,
+                isEnglish ? 'english' : 'hindi'
+              );
+        if (!isYes && !isNo) {
+          this.emergencyAwaitingInformReply = true;
+        }
+        this.recordServerTranscriptEntry(
+          'agent-emerg-followup',
+          followUpLine,
+          this.controller.getCurrentField()
+        );
+        this.emergencyTemplateEmittedThisTurn = true;
+        this.emergencyLastTemplateLine = followUpLine;
+        this.controller.beginForcedCleanStepLineTurn();
+        if (isYes || isNo) {
+          this.controller.markWorkCompleteForAutoHangup(
+            'Emergency guidance and hospital-inform response completed',
+            'closing_clear_goodbye'
+          );
+        }
+        this.sendClientContent(
+          `EMERGENCY FOLLOW-UP: Do NOT continue the normal booking flow and give NO medical advice. Speak ONLY this line verbatim: "${followUpLine}". ${this.getLanguageDirective()}`,
+          true
+        );
+        this.armTurnStallTimer(this.waitingWatchdogMs);
+        return;
+      }
     }
 
     // Reset single-turn emergency bypass on the caller's next non-emergency utterance
@@ -2511,6 +2610,33 @@ export class VoiceAgentSession {
     );
     const details = this.collectedState.getDetails();
 
+    // Emergency safety override: never allow medical advice or booking questions during an emergency turn.
+    if (this.emergencyTurnActive && sanitized) {
+      const askedOnEmergency = detectAskedFieldInAgentText(sanitized);
+      const isBookingQuestionOnEmergency =
+        askedOnEmergency !== null &&
+        askedOnEmergency !== 'greeting' &&
+        !this.emergencyLastTemplateLine.includes('inform the hospital') &&
+        !this.emergencyLastTemplateLine.includes('सूचित');
+      if (containsMedicalAdvice(sanitized) || (askedOnEmergency !== null && askedOnEmergency !== 'greeting')) {
+        console.error(
+          `[VoiceSession ${this.sessionId}] [CRITICAL] emergency_reply_blocked | reason=${containsMedicalAdvice(sanitized) ? 'medical_advice' : `booking_question:${askedOnEmergency}`} | booking_q=${String(isBookingQuestionOnEmergency)} | blocked_text="${sanitized.slice(0, 180)}"`
+        );
+        const guidanceLine = buildEmergencyGuidanceLine(
+          this.settings.emergencyNumber,
+          this.callerLanguage === 'english' ? 'english' : 'hindi'
+        );
+        this.suppressAndQueueRecovery(
+          containsMedicalAdvice(sanitized)
+            ? 'emergency_medical_advice_blocked'
+            : 'emergency_booking_question_blocked',
+          guidanceLine,
+          sanitized
+        );
+        return;
+      }
+    }
+
     // Extra voice-layer check for Hindi opening greeting repeat (since replyCompleteness.ts is untouched)
     if (
       this.controller.hasGreetingBeenSpoken() &&
@@ -2677,6 +2803,8 @@ export class VoiceAgentSession {
       reason === 'mismatched_date_readback' ||
       reason === 'invented_time_readback' ||
       reason === 'mismatched_time_readback' ||
+      reason === 'invented_doctor_readback' ||
+      reason === 'mismatched_doctor_readback' ||
       reason === 'out_of_order_step' ||
       reason === 'third_person_address' ||
       reason === 'invented_doctor_praise' ||
@@ -2695,17 +2823,20 @@ export class VoiceAgentSession {
     const details = this.collectedState.getDetails();
     const lang: 'hindi' | 'english' =
       this.callerLanguage === 'english' ? 'english' : 'hindi';
-    const mismatchKind: 'phone' | 'date' | 'time' | null =
+    const mismatchKind: 'phone' | 'doctor' | 'date' | 'time' | null =
       reason === 'mismatched_phone_readback' ||
       reason === 'invented_phone_readback'
         ? 'phone'
-        : reason === 'mismatched_date_readback' ||
-            reason === 'invented_date_readback'
-          ? 'date'
-          : reason === 'mismatched_time_readback' ||
-              reason === 'invented_time_readback'
-            ? 'time'
-            : null;
+        : reason === 'mismatched_doctor_readback' ||
+            reason === 'invented_doctor_readback'
+          ? 'doctor'
+          : reason === 'mismatched_date_readback' ||
+              reason === 'invented_date_readback'
+            ? 'date'
+            : reason === 'mismatched_time_readback' ||
+                reason === 'invented_time_readback'
+              ? 'time'
+              : null;
     const stateReadbackReplacement = mismatchKind
       ? buildExactStateReadbackLine(mismatchKind, details, lang)
       : '';
@@ -3001,6 +3132,7 @@ export class VoiceAgentSession {
         clarificationUsedForStep: this.controller.getClarificationUsedForStep(),
         pendingTimeClarification: this.collectedState.getPendingTimeClarification(),
         pendingPhoneReadbackConfirm: this.collectedState.getPendingPhoneReadbackConfirm(),
+        activeDoctorNames: this.activeDoctors.map((d) => d.doctor_name),
         whatsappConfirmationEnabled: Boolean(
           this.whatsappService?.isConfigured() &&
             !this.isDemoMode &&
@@ -3080,6 +3212,39 @@ export class VoiceAgentSession {
       );
     }
 
+    // On an emergency turn, guarantee the model reply actually delivered 108 guidance
+    // with zero medical advice and no booking questions.
+    if (
+      this.emergencyTurnActive &&
+      rawDraft &&
+      !this.controller.isWatchdogClosing()
+    ) {
+      const askedOnEmergency = detectAskedFieldInAgentText(rawDraft);
+      const badMedical = containsMedicalAdvice(rawDraft);
+      const badBookingQ = askedOnEmergency !== null && askedOnEmergency !== 'greeting';
+      const missing108 = !/\b108\b|१०८/.test(rawDraft);
+      if (badMedical || badBookingQ || missing108) {
+        const failReason = badMedical
+          ? 'emergency_medical_advice'
+          : badBookingQ
+            ? `emergency_booking_question_${askedOnEmergency}`
+            : 'emergency_missing_108';
+        console.error(
+          `[VoiceSession ${this.sessionId}] [CRITICAL] ${failReason} | enforcing_108_template | text="${rawDraft.slice(0, 180)}"`
+        );
+        this.discardAgentDraft();
+        if (this.recoveryAttemptsThisTurn < MAX_RECOVERY_ATTEMPTS_PER_TURN) {
+          this.recoveryAttemptsThisTurn += 1;
+          this.emitGuaranteedEmergencyGuidance(failReason, this.emergencyCategory);
+          return;
+        }
+        // Budget exhausted: still record only the verified template line, never leak bad text.
+        this.controller.onGeminiTurnComplete('');
+        this.controller.abortSuppressedTurnToWaiting();
+        return;
+      }
+    }
+
     const done = this.controller.onGeminiTurnComplete(rawDraft);
     this.clearBridgingTimer();
     this.clearTurnStallTimer();
@@ -3091,6 +3256,13 @@ export class VoiceAgentSession {
     if (done.wasSuppressed) {
       this.discardAgentDraft();
     } else if (finalClean) {
+      // Avoid writing a duplicate identical emergency template entry if already recorded this turn
+      const skipDuplicateEmergencyTranscript =
+        this.emergencyTemplateEmittedThisTurn &&
+        this.emergencyLastTemplateLine &&
+        finalClean.trim() === this.emergencyLastTemplateLine.trim();
+      this.emergencyTemplateEmittedThisTurn = false;
+
       // Record suggested doctor (WITHOUT auto-locking details.doctor_name) so caller's "yes" locks it
       this.collectedState.ingestAgentUtterance(finalClean, this.activeDoctors);
 
@@ -3104,26 +3276,45 @@ export class VoiceAgentSession {
         this.summarySpokenForCurrentState = true;
       }
 
-      // Track that final booking confirmation was spoken once
-      if (this.savedBooking && !this.finalBookingConfirmationSpoken) {
-        this.finalBookingConfirmationSpoken = true;
+      // Track that final booking confirmation was spoken once (and record Appointment ID parity)
+      if (this.savedBooking) {
+        const idDigits = (this.savedBooking.id.match(/(\d+)$/)?.[1] || '').replace(/^0+/, '');
+        const mentionsId =
+          finalClean.includes(this.savedBooking.id) ||
+          Boolean(idDigits && new RegExp(`\\b0*${idDigits}\\b`).test(finalClean)) ||
+          /(?:appointment\s+number|booking\s+(?:id|number)|अपॉइंटमेंट\s+नंबर|बुकिंग\s+(?:आईडी|नंबर))/iu.test(
+            finalClean
+          );
+        if (mentionsId) {
+          this.appointmentIdSpoken = true;
+        }
+        if (!this.finalBookingConfirmationSpoken) {
+          this.finalBookingConfirmationSpoken = true;
+          if (!mentionsId) {
+            console.warn(
+              `[VoiceSession ${this.sessionId}] Final booking confirmation omitted Appointment ID | booking_id=${this.savedBooking.id} | text="${finalClean.slice(0, 180)}"`
+            );
+          }
+        }
       }
 
-      const entryId =
-        this.activeAgentDraftId ||
-        `agent-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-      const nowIso = new Date().toISOString();
-      const finalEntry: TranscriptEntry = {
-        id: entryId,
-        speaker: 'agent',
-        text: finalClean,
-        timestamp: nowIso,
-      };
-      this.transcript.push(finalEntry);
-      this.fullHistory.record('agent', finalClean, currentField, nowIso);
-      this.transport.sendEvent({ type: 'transcript', entry: finalEntry });
-      this.syncHub.notifyCallUpdated(this.buildActiveCallSnapshot());
-      this.syncActiveCallLogInBackground();
+      if (!skipDuplicateEmergencyTranscript) {
+        const entryId =
+          this.activeAgentDraftId ||
+          `agent-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        const nowIso = new Date().toISOString();
+        const finalEntry: TranscriptEntry = {
+          id: entryId,
+          speaker: 'agent',
+          text: finalClean,
+          timestamp: nowIso,
+        };
+        this.transcript.push(finalEntry);
+        this.fullHistory.record('agent', finalClean, currentField, nowIso);
+        this.transport.sendEvent({ type: 'transcript', entry: finalEntry });
+        this.syncHub.notifyCallUpdated(this.buildActiveCallSnapshot());
+        this.syncActiveCallLogInBackground();
+      }
       this.activeAgentDraft = '';
       this.activeAgentDraftId = null;
     } else {
@@ -3181,7 +3372,7 @@ export class VoiceAgentSession {
             booking: this.savedBooking,
             spoken_appointment_number_hi: spokenNumHi,
             spoken_appointment_number_en: spokenNumEn,
-            instruction: `Booking ALREADY saved (${this.savedBooking.id}). Speak final confirmation once and thank the caller.`,
+            instruction: `Booking ALREADY saved (${this.savedBooking.id}). Speak final confirmation once including the appointment number (${spokenNumHi ? `"${spokenNumHi}"` : this.savedBooking.id} / ${spokenNumEn ? `"${spokenNumEn}"` : this.savedBooking.id}) and thank the caller.`,
           },
         });
         continue;
@@ -4030,6 +4221,52 @@ export class VoiceAgentSession {
     this.syncHub.notifyCallUpdated(this.buildActiveCallSnapshot());
   }
 
+  private emitGuaranteedEmergencyGuidance(
+    trigger: string,
+    category: EmergencyCategory | null
+  ): void {
+    const field = this.controller.getCurrentField();
+    const guidanceLine = buildEmergencyGuidanceLine(
+      this.settings.emergencyNumber,
+      this.callerLanguage === 'english' ? 'english' : 'hindi'
+    );
+    const emittedAt = new Date().toISOString();
+    this.emergencyGuidanceSpoken = true;
+    this.emergencyGuidanceSpokenAt = emittedAt;
+    this.emergencyTemplateEmittedThisTurn = true;
+    this.emergencyLastTemplateLine = guidanceLine;
+
+    const alreadyRecordedIdentical =
+      this.transcript.length > 0 &&
+      this.transcript[this.transcript.length - 1].speaker === 'agent' &&
+      this.transcript[this.transcript.length - 1].text === guidanceLine;
+    if (!alreadyRecordedIdentical) {
+      this.recordServerTranscriptEntry(
+        trigger === 'emergency_detected' ? 'agent-emerg-tpl' : 'agent-emerg-rec',
+        guidanceLine,
+        field
+      );
+    }
+
+    console.info(
+      `[VoiceSession ${this.sessionId}] emergency_guidance_spoken=true | call_id=${this.sessionId} | timestamp=${emittedAt} | category=${category || this.emergencyCategory || 'general_emergency'} | trigger=${trigger} | audio_template=true | line="${guidanceLine}"`
+    );
+
+    const langRule = this.getLanguageDirective();
+    const prefix =
+      trigger === 'emergency_detected'
+        ? `EMERGENCY DETECTED (${category || 'general_emergency'}): STOP the booking flow immediately! Do NOT ask any booking question (name/age/phone/doctor/date/time) and give NO medical advice, NO diagnosis, and NO medicine suggestions. Speak ONLY this calm emergency guidance verbatim: "${guidanceLine}". ${langRule}`
+        : `EMERGENCY RECOVERY: Speak ONLY this calm 108 emergency guidance verbatim right now: "${guidanceLine}". ${langRule}`;
+
+    this.controller.beginForcedCleanStepLineTurn();
+    this.sendClientContent(prefix, true);
+    this.armTurnStallTimer(
+      trigger === 'emergency_detected'
+        ? this.waitingWatchdogMs
+        : this.getRecoveryWatchdogDelayMs()
+    );
+  }
+
   private triggerEscalatedAudibleRecovery(
     reason: string,
     options?: { isPostTool?: boolean; partialText?: string }
@@ -4041,21 +4278,15 @@ export class VoiceAgentSession {
 
     // Emergency turns always speak 108 guidance immediately — never callback-close an emergency.
     if (this.emergencyTurnActive) {
-      const guidanceLine = buildEmergencyGuidanceLine(
-        this.settings.emergencyNumber,
-        this.callerLanguage === 'english' ? 'english' : 'hindi'
-      );
       this.recoveryCount += 1;
       console.error(
-        `[VoiceSession ${this.sessionId}] [CRITICAL] empty_reply_on_emergency_turn | audible_recovery | call_id=${this.sessionId} | trigger=${reason} | count=${this.emptyReplyCount} | step=${field} | line="${guidanceLine}"`
+        `[VoiceSession ${this.sessionId}] [CRITICAL] empty_reply_on_emergency_turn | audible_recovery | call_id=${this.sessionId} | trigger=${reason} | count=${this.emptyReplyCount} | step=${field}`
       );
-      this.recordServerTranscriptEntry('agent-emerg-rec', guidanceLine, field);
-      this.controller.beginForcedCleanStepLineTurn();
-      this.sendClientContent(
-        `EMERGENCY RECOVERY: Speak ONLY this calm 108 emergency guidance verbatim right now: "${guidanceLine}". ${langRule}`,
-        true
+      void watchdogMs;
+      this.emitGuaranteedEmergencyGuidance(
+        `empty_reply:${reason}`,
+        this.emergencyCategory
       );
-      this.armTurnStallTimer(watchdogMs);
       return;
     }
 
@@ -4249,36 +4480,47 @@ export class VoiceAgentSession {
       reason === 'invented_digit_readback' ||
       reason === 'invented_date_readback' ||
       reason === 'invented_time_readback' ||
+      reason === 'invented_doctor_readback' ||
       reason === 'mismatched_phone_readback' ||
       reason === 'mismatched_digit_readback' ||
       reason === 'mismatched_date_readback' ||
-      reason === 'mismatched_time_readback'
+      reason === 'mismatched_time_readback' ||
+      reason === 'mismatched_doctor_readback'
     ) {
       const lang: 'hindi' | 'english' =
         this.callerLanguage === 'english' ? 'english' : 'hindi';
-      const mismatchKind: 'phone' | 'date' | 'time' | null =
+      const mismatchKind: 'phone' | 'doctor' | 'date' | 'time' | null =
         reason.includes('phone') || reason.includes('digit')
           ? 'phone'
-          : reason.includes('date')
-            ? 'date'
-            : reason.includes('time')
-              ? 'time'
-              : null;
+          : reason.includes('doctor')
+            ? 'doctor'
+            : reason.includes('date')
+              ? 'date'
+              : reason.includes('time')
+                ? 'time'
+                : null;
       const onConfirmAllReady =
         field === 'confirm' && this.areAllRequiredBookingFieldsReady(details);
       const exactStateLine =
         !isExistingFlow && mismatchKind && !onConfirmAllReady
           ? buildExactStateReadbackLine(mismatchKind, details, lang)
           : '';
-      const readbackReplacement = exactStateLine || cleanReplacement;
-      const safePhone = details.phone || '(not captured yet)';
+      const readbackReplacement = onConfirmAllReady
+        ? buildSpokenConfirmationSummary(details, lang)
+        : exactStateLine || cleanReplacement;
+      const safePhone = details.phone
+        ? formatPhoneDigitByDigit(details.phone)
+        : '(not captured yet)';
+      const safeDate = details.date
+        ? formatReadableCalendarDateWithWeekday(details.date)
+        : '(not captured yet)';
       const spokenTimeHint = details.time
         ? `${details.time} (${formatSpokenTimeHindi(details.time)})`
         : '(not captured yet)';
       this.sendClientContent(
         isExistingFlow
-          ? `Correction: NEVER invent or alter digits, dates, or times. ${this.buildExistingBookingGuidance(details)}`
-          : `Correction: NEVER invent or alter digits, dates, or times (verified state: name="${details.name}", age="${details.age}", phone="${safePhone}", problem="${details.service}", doctor="${details.doctor_name}", date="${details.date}", time="${spokenTimeHint}"). Immediately speak ONLY this exact verified line verbatim: "${readbackReplacement}". ${langRule}`,
+          ? `Correction: NEVER invent or alter digits, dates, times, or doctor names. ${this.buildExistingBookingGuidance(details)}`
+          : `Correction: NEVER invent or alter digits, dates, times, or doctor names (verified state: name="${details.name}", age="${details.age}", phone="${safePhone}", problem="${details.service}", doctor="${details.doctor_name}", date="${safeDate}", time="${spokenTimeHint}"). Immediately speak ONLY this exact verified template line verbatim: "${readbackReplacement}". ${langRule}`,
         true
       );
       this.armTurnStallTimer(this.getRecoveryWatchdogDelayMs());
@@ -4418,6 +4660,22 @@ export class VoiceAgentSession {
         this.areAllRequiredBookingFieldsReady(details)
       ) {
         void this.executeVerifiedSaveBookingFallback();
+        return;
+      }
+
+      // Never fall back to a booking question or callback-close during an active emergency turn!
+      if (this.emergencyTurnActive) {
+        this.stallNudgesThisTurn += 1;
+        this.recoveryCount += 1;
+        if (this.stallNudgesThisTurn <= 3) {
+          console.error(
+            `[VoiceSession ${this.sessionId}] [CRITICAL] empty_reply_on_emergency_turn | stall_watchdog | call_id=${this.sessionId} | gap_ms=${gapMs} | nudge=${this.stallNudgesThisTurn}`
+          );
+          this.emitGuaranteedEmergencyGuidance(
+            'stall_watchdog',
+            this.emergencyCategory
+          );
+        }
         return;
       }
 
@@ -4682,13 +4940,60 @@ export class VoiceAgentSession {
     });
   }
 
+  private handleMaxDurationWrapUp(action: MaxDurationWrapUpAction): void {
+    if (this.stopped) return;
+    this.maxDurationWrapUpTriggered = true;
+    const isEnglish = this.callerLanguage === 'english';
+    const callbackNum = this.settings.human_callback_number.trim();
+    const lang = isEnglish ? 'english' : 'hindi';
+    const remainingSec = Math.max(1, Math.round(action.remainingMs / 1000));
+
+    let wrapLine: string;
+    if (this.savedBooking) {
+      const apptNum = formatSpokenAppointmentNumber(this.savedBooking.id, lang);
+      wrapLine = isEnglish
+        ? `Your appointment is already confirmed.${apptNum ? ` ${apptNum}` : ''} Our call time is almost complete, thank you for calling!`
+        : `Aapki appointment book ho chuki hai.${apptNum ? ` ${apptNum}` : ''} Call ka samay lagbhag poora hone wala hai, dhanyavaad!`;
+    } else if (action.field === 'confirm') {
+      wrapLine = isEnglish
+        ? callbackNum
+          ? `Our call time is almost complete (${remainingSec} seconds left). Please say yes to confirm your appointment, or our reception team will call you back from ${callbackNum}.`
+          : `Our call time is almost complete (${remainingSec} seconds left). Please say yes to confirm your appointment, or our reception team will call you back shortly.`
+        : callbackNum
+          ? `Call ka samay lagbhag poora hone wala hai. Kripya haan bolkar appointment confirm kar dijiye, ya hamari reception team aapko ${callbackNum} se callback kar legi.`
+          : 'Call ka samay lagbhag poora hone wala hai. Kripya haan bolkar appointment confirm kar dijiye, ya hamari reception team aapko callback kar legi.';
+    } else {
+      wrapLine = isEnglish
+        ? callbackNum
+          ? `Our call time is almost complete. If we cannot finish right now, our reception team will call you back from ${callbackNum} to complete your appointment.`
+          : 'Our call time is almost complete. If we cannot finish right now, our reception team will call you back shortly to complete your appointment.'
+        : callbackNum
+          ? `Call ka samay lagbhag poora hone wala hai — agar abhi poora na ho paye to hamari reception team aapko ${callbackNum} se callback kar legi.`
+          : action.line;
+    }
+
+    this.controller.beginForcedCleanStepLineTurn();
+    this.sendClientContent(
+      `PRE-CUTOFF WRAP-UP (${remainingSec}s remaining): Speak this polite wrap-up line verbatim and concisely: "${wrapLine}" ${this.getLanguageDirective()}`,
+      true
+    );
+  }
+
   private handleWatchdogTimeout(action: WatchdogTimeoutAction): void {
     if (this.stopped) return;
     this.clearBridgingTimer();
     this.clearTurnStallTimer();
+    const lang = this.callerLanguage === 'english' ? 'english' : 'hindi';
     const closingLine =
-      action.reason === 'max_duration' && this.callerLanguage === 'english'
-        ? 'Thank you for calling. Our demo call time limit is complete, so I will wrap up the call now. Goodbye!'
+      action.reason === 'max_duration'
+        ? buildMaxDurationClosingLine(lang, {
+            isDemoMode: this.isDemoMode,
+            callbackNumber: this.settings.human_callback_number,
+            hasSavedBooking: Boolean(this.savedBooking),
+            spokenAppointmentNumber: this.savedBooking
+              ? formatSpokenAppointmentNumber(this.savedBooking.id, lang)
+              : '',
+          })
         : action.closingLine;
     this.sendClientContent(
       `Speak this exact polite closing line cleanly and stop: "${closingLine}" ${this.getLanguageDirective()}`,
@@ -4765,6 +5070,7 @@ export class VoiceAgentSession {
       pendingTimeClarification: this.collectedState.getPendingTimeClarification(),
       pendingPhoneReadbackConfirm:
         this.collectedState.getPendingPhoneReadbackConfirm(),
+      activeDoctorNames: this.activeDoctors.map((d) => d.doctor_name),
       now: this.getNowDate(),
     });
   }
@@ -5010,8 +5316,24 @@ export class VoiceAgentSession {
       durationSeconds
     );
 
+    const limitSource =
+      resolvedEndReason === 'max_duration'
+        ? this.maxCallDurationLimitSource
+        : resolvedEndReason === 'inactivity_timeout'
+          ? this.controller.getLastWatchdogLimitSource() || 'inactivity_timeout'
+          : resolvedEndReason === 'closing_clear_goodbye' ||
+              resolvedEndReason === 'closing_silence_timeout'
+            ? this.savedBooking
+              ? 'booking_completed'
+              : 'graceful_goodbye'
+            : resolvedEndReason === 'transport_closed'
+              ? this.controller.isAutoHangupClosingMode()
+                ? 'transport_closed_after_goodbye'
+                : 'external_transport_closed'
+              : resolvedEndReason;
+
     console.info(
-      `[VoiceSession ${this.sessionId}] Stopped | model=${this.getModelName()} | end_reason=${resolvedEndReason} | end_category=${endCategory} | reason="${resolvedReason}" | duration=${durationSeconds}s | turns=${this.fullHistory.getLength()} | transcript_entries=${this.transcript.length} | cost_inr=${logRecord.gemini_cost_inr ?? 'n/a'} | text_in=${logRecord.text_input_tokens ?? 0} | audio_in=${logRecord.audio_input_tokens ?? 0} | audio_out=${logRecord.audio_output_tokens ?? 0} | empty_reply=${this.emptyReplyCount} | max_turn_gap_ms=${this.maxTurnGapMs} | filler=${this.fillerCount} | recovery=${this.recoveryCount} | phone_asks=${this.phoneAskCount} | save_attempts=${this.saveBookingTotalAttempts} | confirm_count=${this.confirmStepCount} | guard_blocks=${this.guardBlockCount}`
+      `[VoiceSession ${this.sessionId}] Stopped | model=${this.getModelName()} | end_reason=${resolvedEndReason} | end_category=${endCategory} | limit_source=${limitSource} | max_duration_s=${Math.round(this.maxCallDurationMs / 1000)} | inactivity_s=${this.config.inactivityTimeoutSeconds} | booking_saved=${String(Boolean(this.savedBooking))} | booking_id=${this.savedBooking?.id || 'none'} | appointment_id_spoken=${String(this.appointmentIdSpoken)} | wrapup_sent=${String(this.maxDurationWrapUpTriggered)} | emergency_detected=${String(this.emergencyDetected)} | emergency_guidance_spoken=${String(this.emergencyGuidanceSpoken)} | emergency_guidance_at=${this.emergencyGuidanceSpokenAt || 'none'} | emergency_audio_delivered=${String(this.emergencyGuidanceAudioDelivered)} | emergency_inform_confirmed=${String(this.emergencyHospitalInformConfirmed)} | reason="${resolvedReason}" | duration=${durationSeconds}s | turns=${this.fullHistory.getLength()} | transcript_entries=${this.transcript.length} | cost_inr=${logRecord.gemini_cost_inr ?? 'n/a'} | text_in=${logRecord.text_input_tokens ?? 0} | audio_in=${logRecord.audio_input_tokens ?? 0} | audio_out=${logRecord.audio_output_tokens ?? 0} | empty_reply=${this.emptyReplyCount} | max_turn_gap_ms=${this.maxTurnGapMs} | filler=${this.fillerCount} | recovery=${this.recoveryCount} | phone_asks=${this.phoneAskCount} | save_attempts=${this.saveBookingTotalAttempts} | confirm_count=${this.confirmStepCount} | guard_blocks=${this.guardBlockCount}`
     );
 
     if (!this.callLogPersisted && this.repo.saveCallLog) {

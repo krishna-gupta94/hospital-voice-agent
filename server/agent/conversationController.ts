@@ -20,6 +20,9 @@ import {
   INACTIVITY_CLOSING_LINE,
   INACTIVITY_WARNING_LINE,
   MAX_DURATION_CLOSING_LINE,
+  MAX_DURATION_WRAPUP_LEAD_SECONDS,
+  MAX_DURATION_WRAPUP_LINE,
+  MAX_DURATION_WRAPUP_MIN_CALL_SECONDS,
 } from './inactivityWatchdog.ts';
 import {
   deduplicateReplySentences,
@@ -55,6 +58,7 @@ export interface OutboundGuardContextSnapshot {
   lastCallerInvalidPhoneDigits?: string;
   pendingTimeClarification?: PendingTimeClarification | null;
   pendingPhoneReadbackConfirm?: string;
+  activeDoctorNames?: readonly string[];
   now?: Date;
 }
 
@@ -86,9 +90,23 @@ export type CallerActivitySource =
   | 'final_transcript'
   | 'state_update';
 
+export type WatchdogLimitSource =
+  | 'max_duration'
+  | 'inactivity_timeout'
+  | 'zero_human_interaction'
+  | 'no_answer_hard_timeout';
+
 export interface WatchdogTimeoutAction {
   reason: 'inactivity_timeout' | 'max_duration';
   closingLine: string;
+  limitSource?: WatchdogLimitSource;
+  limitSeconds?: number;
+}
+
+export interface MaxDurationWrapUpAction {
+  remainingMs: number;
+  line: string;
+  field: IntakeFieldKey;
 }
 
 export interface OffTopicRedirectAction {
@@ -144,6 +162,7 @@ export interface ConversationControllerCallbacks {
   onStateChange?: (state: ConversationState) => void;
   onSilenceAction: (action: SilenceAction) => void;
   onWatchdogTimeout?: (action: WatchdogTimeoutAction) => void;
+  onMaxDurationWrapUp?: (action: MaxDurationWrapUpAction) => void;
   onOffTopicRedirect?: (action: OffTopicRedirectAction) => void;
   onWatchdogLog?: (message: string) => void;
   onAutoEndCall?: (reason: string, endReasonCode: CallEndReason) => void;
@@ -372,14 +391,20 @@ export class ConversationController {
   private partialDeferralUsedForZeroInteraction = false;
   private partialDeferralUsedForHardTimeout = false;
   private maxDurationTimer: ReturnType<typeof setTimeout> | null = null;
+  private maxDurationWrapUpTimer: ReturnType<typeof setTimeout> | null = null;
+  private maxDurationWrapUpSent = false;
+  private pendingMaxDurationWrapUp = false;
   private watchdogClosingFallbackTimer: ReturnType<typeof setTimeout> | null =
     null;
   private watchdogClosingReason: 'inactivity_timeout' | 'max_duration' | null =
     null;
+  private watchdogLimitSource: WatchdogLimitSource | null = null;
+  private lastWatchdogLimitSource: WatchdogLimitSource | null = null;
   private pendingWatchdogTimeoutReason:
     | 'inactivity_timeout'
     | 'max_duration'
     | null = null;
+  private pendingWatchdogLimitSource: WatchdogLimitSource | null = null;
   private lastDetailsSignature = '';
 
   // Mid-flow silence & playback fallback timers
@@ -803,6 +828,7 @@ export class ConversationController {
     this.clearNoAnswerHardTimer();
     this.clearCallerSpeakingSafetyTimer();
     this.clearSystemPromptFallbackTimer();
+    this.clearMaxDurationWrapUpTimer();
   }
 
   /**
@@ -827,10 +853,19 @@ export class ConversationController {
     this.clearNoAnswerHardTimer();
     this.clearCallerSpeakingSafetyTimer();
     this.clearSystemPromptFallbackTimer();
+    this.clearMaxDurationWrapUpTimer();
   }
 
   isAutoHangupClosingMode(): boolean {
     return this.autoHangupClosingMode;
+  }
+
+  getLastWatchdogLimitSource(): WatchdogLimitSource | null {
+    return this.lastWatchdogLimitSource;
+  }
+
+  getMaxCallDurationMs(): number {
+    return this.maxCallDurationMs;
   }
 
   /**
@@ -1386,6 +1421,7 @@ export class ConversationController {
           pendingTimeClarification: this.guardContext.pendingTimeClarification ?? null,
           pendingPhoneReadbackConfirm:
             this.guardContext.pendingPhoneReadbackConfirm ?? '',
+          activeDoctorNames: this.guardContext.activeDoctorNames,
           isStreaming: true,
           now: this.guardContext.now,
         });
@@ -1634,8 +1670,22 @@ export class ConversationController {
     // 2. If watchdog expired while the agent was speaking a short turn, speak the closing line now!
     if (this.pendingWatchdogTimeoutReason !== null) {
       const reason = this.pendingWatchdogTimeoutReason;
-      this.beginWatchdogClosing(reason);
+      const limitSource = this.pendingWatchdogLimitSource ?? reason;
+      this.pendingWatchdogLimitSource = null;
+      this.beginWatchdogClosing(reason, limitSource);
       return { action: 'watchdog_closing', reason };
+    }
+
+    // 2b. If pre-cutoff wrap-up fired while agent was speaking, deliver it cleanly now (never cut mid-sentence!)
+    if (
+      this.pendingMaxDurationWrapUp &&
+      !this.maxDurationWrapUpSent &&
+      !this.pendingCloseAfterPlayback &&
+      this.state !== 'CLOSING'
+    ) {
+      this.pendingMaxDurationWrapUp = false;
+      this.triggerMaxDurationWrapUp();
+      return { action: 'ignored' };
     }
 
     if (this.state === 'CALLER_SPEAKING' || this.state === 'CLOSING') {
@@ -1902,12 +1952,73 @@ export class ConversationController {
 
   private armMaxDurationTimer(): void {
     this.clearMaxDurationTimer();
+    this.clearMaxDurationWrapUpTimer();
+    this.maxDurationWrapUpSent = false;
+    this.pendingMaxDurationWrapUp = false;
     if (this.disposed || this.maxCallDurationMs <= 0) return;
+
+    const wrapUpMinMs = MAX_DURATION_WRAPUP_MIN_CALL_SECONDS * 1_000;
+    const wrapUpLeadMs = MAX_DURATION_WRAPUP_LEAD_SECONDS * 1_000;
+    if (
+      this.callbacks.onMaxDurationWrapUp &&
+      this.maxCallDurationMs >= wrapUpMinMs
+    ) {
+      const wrapUpDelayMs = Math.max(1_000, this.maxCallDurationMs - wrapUpLeadMs);
+      this.maxDurationWrapUpTimer = this.timers.setTimeout(() => {
+        this.maxDurationWrapUpTimer = null;
+        this.handleMaxDurationWrapUpTimer();
+      }, wrapUpDelayMs);
+    }
 
     this.maxDurationTimer = this.timers.setTimeout(() => {
       this.maxDurationTimer = null;
       this.handleWatchdogExpiration('max_duration');
     }, this.maxCallDurationMs);
+  }
+
+  private handleMaxDurationWrapUpTimer(): void {
+    if (
+      this.disposed ||
+      this.maxDurationWrapUpSent ||
+      this.watchdogClosingReason !== null ||
+      this.pendingCloseAfterPlayback ||
+      this.state === 'CLOSING'
+    ) {
+      return;
+    }
+    if (this.state === 'AGENT_SPEAKING') {
+      this.pendingMaxDurationWrapUp = true;
+      return;
+    }
+    this.triggerMaxDurationWrapUp();
+  }
+
+  private triggerMaxDurationWrapUp(): void {
+    if (
+      this.disposed ||
+      this.maxDurationWrapUpSent ||
+      this.watchdogClosingReason !== null ||
+      this.pendingCloseAfterPlayback ||
+      this.state === 'CLOSING'
+    ) {
+      return;
+    }
+    this.maxDurationWrapUpSent = true;
+    const remainingMs = MAX_DURATION_WRAPUP_LEAD_SECONDS * 1_000;
+    this.clearSilenceTimer();
+    this.allowModelOutput = true;
+    this.currentTurnKind = 'recovery';
+    this.dropCurrentGeminiTurn = false;
+    this.currentTurnHadAudio = false;
+    this.callbacks.onWatchdogLog?.(
+      `watchdog: pre_cutoff_wrapup sent (remaining_s=${MAX_DURATION_WRAPUP_LEAD_SECONDS}, max_duration_s=${Math.round(this.maxCallDurationMs / 1000)}, field=${this.currentField})`
+    );
+    this.callbacks.onMaxDurationWrapUp?.({
+      remainingMs,
+      line: MAX_DURATION_WRAPUP_LINE,
+      field: this.currentField,
+    });
+    this.armSystemPromptFallbackTimer();
   }
 
   private handleWatchdogExpiration(
@@ -1946,6 +2057,7 @@ export class ConversationController {
     if (this.state === 'AGENT_SPEAKING') {
       if (reason === 'max_duration' || this.inactivityWarningSent) {
         this.pendingWatchdogTimeoutReason = reason;
+        this.pendingWatchdogLimitSource = reason;
       }
       return;
     }
@@ -2029,13 +2141,14 @@ export class ConversationController {
 
     if (this.state === 'AGENT_SPEAKING') {
       this.pendingWatchdogTimeoutReason = 'inactivity_timeout';
+      this.pendingWatchdogLimitSource = 'zero_human_interaction';
       return;
     }
 
     this.callbacks.onWatchdogLog?.(
-      `watchdog: TIMEOUT — no human interaction for ${Math.round(this.zeroHumanInteractionTimeoutMs / 1000)}s — closing call`
+      `watchdog: TIMEOUT — no human interaction for ${Math.round(this.zeroHumanInteractionTimeoutMs / 1000)}s (limit_source=zero_human_interaction) — closing call`
     );
-    this.beginWatchdogClosing('inactivity_timeout');
+    this.beginWatchdogClosing('inactivity_timeout', 'zero_human_interaction');
   }
 
   /**
@@ -2089,13 +2202,14 @@ export class ConversationController {
 
     if (this.state === 'AGENT_SPEAKING') {
       this.pendingWatchdogTimeoutReason = 'inactivity_timeout';
+      this.pendingWatchdogLimitSource = 'no_answer_hard_timeout';
       return;
     }
 
     this.callbacks.onWatchdogLog?.(
-      `watchdog: TIMEOUT — no meaningful answer for ${Math.round(this.noAnswerHardTimeoutMs / 1000)}s — closing call`
+      `watchdog: TIMEOUT — no meaningful answer for ${Math.round(this.noAnswerHardTimeoutMs / 1000)}s (limit_source=no_answer_hard_timeout) — closing call`
     );
-    this.beginWatchdogClosing('inactivity_timeout');
+    this.beginWatchdogClosing('inactivity_timeout', 'no_answer_hard_timeout');
   }
 
   /**
@@ -2139,7 +2253,8 @@ export class ConversationController {
   }
 
   private beginWatchdogClosing(
-    reason: 'inactivity_timeout' | 'max_duration'
+    reason: 'inactivity_timeout' | 'max_duration',
+    limitSource: WatchdogLimitSource = reason
   ): void {
     if (this.disposed || this.watchdogClosingReason !== null) return;
 
@@ -2151,9 +2266,14 @@ export class ConversationController {
     this.clearSystemPromptFallbackTimer();
     this.clearClosingTimer();
     this.clearMaxDurationTimer();
+    this.clearMaxDurationWrapUpTimer();
     this.pendingWatchdogTimeoutReason = null;
+    this.pendingWatchdogLimitSource = null;
+    this.pendingMaxDurationWrapUp = false;
     this.pendingCloseAfterPlayback = false;
     this.watchdogClosingReason = reason;
+    this.watchdogLimitSource = limitSource;
+    this.lastWatchdogLimitSource = limitSource;
 
     this.allowModelOutput = true;
     this.currentTurnKind = 'watchdog_closing';
@@ -2164,11 +2284,24 @@ export class ConversationController {
       reason === 'max_duration'
         ? MAX_DURATION_CLOSING_LINE
         : INACTIVITY_CLOSING_LINE;
+    const limitSeconds =
+      limitSource === 'max_duration'
+        ? Math.round(this.maxCallDurationMs / 1_000)
+        : limitSource === 'zero_human_interaction'
+          ? Math.round(this.zeroHumanInteractionTimeoutMs / 1_000)
+          : limitSource === 'no_answer_hard_timeout'
+            ? Math.round(this.noAnswerHardTimeoutMs / 1_000)
+            : Math.round(this.inactivityTimeoutMs / 1_000);
 
     this.callbacks.onWatchdogLog?.(
-      `watchdog: TIMEOUT — closing call (reason=${reason})`
+      `watchdog: TIMEOUT — closing call (reason=${reason}, limit_source=${limitSource}, limit_s=${limitSeconds})`
     );
-    this.callbacks.onWatchdogTimeout?.({ reason, closingLine });
+    this.callbacks.onWatchdogTimeout?.({
+      reason,
+      closingLine,
+      limitSource,
+      limitSeconds,
+    });
 
     // Hard server-side safety fallback: guarantee call ends even if audio playback_done never arrives
     this.clearWatchdogClosingFallbackTimer();
@@ -2183,12 +2316,15 @@ export class ConversationController {
   private finalizeWatchdogClose(): void {
     if (this.disposed || this.watchdogClosingReason === null) return;
     const reason = this.watchdogClosingReason;
+    const limitSource = this.watchdogLimitSource ?? reason;
     this.watchdogClosingReason = null;
+    this.watchdogLimitSource = null;
+    this.lastWatchdogLimitSource = limitSource;
     this.clearAllTimers();
     const message =
       reason === 'max_duration'
-        ? 'Maximum call duration reached — call ended automatically (max_duration)'
-        : 'No meaningful response received — call ended automatically (inactivity_timeout)';
+        ? `Maximum call duration reached — call ended automatically (${limitSource}, ${Math.round(this.maxCallDurationMs / 1_000)}s)`
+        : `No meaningful response received — call ended automatically (${limitSource})`;
     this.callbacks.onAutoEndCall?.(message, reason);
   }
 
@@ -2217,6 +2353,13 @@ export class ConversationController {
     if (this.maxDurationTimer !== null) {
       this.timers.clearTimeout(this.maxDurationTimer);
       this.maxDurationTimer = null;
+    }
+  }
+
+  private clearMaxDurationWrapUpTimer(): void {
+    if (this.maxDurationWrapUpTimer !== null) {
+      this.timers.clearTimeout(this.maxDurationWrapUpTimer);
+      this.maxDurationWrapUpTimer = null;
     }
   }
 
@@ -2296,6 +2439,7 @@ export class ConversationController {
     this.clearCallerSpeakingSafetyTimer();
     this.clearSystemPromptFallbackTimer();
     this.clearMaxDurationTimer();
+    this.clearMaxDurationWrapUpTimer();
     this.clearWatchdogClosingFallbackTimer();
     this.clearPlaybackFallbackTimer();
     this.clearAgentSpeakingNoAudioTimer();

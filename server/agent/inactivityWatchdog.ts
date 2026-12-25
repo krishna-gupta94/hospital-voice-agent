@@ -34,6 +34,8 @@ export const DEFAULT_ZERO_HUMAN_INTERACTION_SECONDS = 30;
 export const DEFAULT_NO_ANSWER_HARD_TIMEOUT_SECONDS = 60;
 export const DEFAULT_INACTIVITY_WARNING_GRACE_SECONDS = 18;
 export const DEFAULT_MAX_CALL_DURATION_SECONDS = 600;
+export const MAX_DURATION_WRAPUP_LEAD_SECONDS = 20;
+export const MAX_DURATION_WRAPUP_MIN_CALL_SECONDS = 60;
 
 export const INACTIVITY_WARNING_LINE =
   'Kya aap sun pa rahe hain? Agar aap bol rahe hain to kripya thoda zor se batayein, main sun rahi hoon.';
@@ -43,6 +45,47 @@ export const INACTIVITY_CLOSING_LINE =
 
 export const MAX_DURATION_CLOSING_LINE =
   'Lagta hai call ka samay poora ho gaya hai, isliye main call yahin samapt kar rahi hoon. Dhanyavaad! Aap kisi bhi samay dobara call karke appointment book kar sakte hain.';
+
+export const MAX_DURATION_WRAPUP_LINE =
+  'Call ka samay lagbhag poora hone wala hai — agar aap chahein to main turant appointment confirm kar deti hoon ya hamari reception team aapko callback kar legi.';
+
+export function buildMaxDurationClosingLine(
+  lang: 'hindi' | 'english',
+  options?: {
+    isDemoMode?: boolean;
+    callbackNumber?: string;
+    hasSavedBooking?: boolean;
+    spokenAppointmentNumber?: string;
+  }
+): string {
+  const isDemoMode = Boolean(options?.isDemoMode);
+  const callbackNumber = (options?.callbackNumber || '').trim();
+  const hasSavedBooking = Boolean(options?.hasSavedBooking);
+  const spokenAppointmentNumber = (options?.spokenAppointmentNumber || '').trim();
+
+  if (lang === 'english') {
+    if (hasSavedBooking) {
+      const idPart = spokenAppointmentNumber ? ` ${spokenAppointmentNumber}` : '';
+      return `Your appointment is confirmed.${idPart} Our call time limit is complete, so I will wrap up now. Thank you and goodbye!`;
+    }
+    if (isDemoMode) {
+      return 'Thank you for calling. Our demo call time limit is complete, so I will wrap up the call now. Goodbye!';
+    }
+    if (callbackNumber) {
+      return `Thank you for calling. Our call time limit is complete, so I will wrap up now. Our reception team can call you back from ${callbackNumber} to complete your appointment. Goodbye!`;
+    }
+    return 'Thank you for calling. Our call time limit is complete, so I will wrap up now. Please call back anytime or our reception team will assist you shortly. Goodbye!';
+  }
+
+  if (hasSavedBooking) {
+    const idPart = spokenAppointmentNumber ? ` ${spokenAppointmentNumber}` : '';
+    return `Aapki appointment book ho chuki hai.${idPart} Call ka samay poora ho gaya hai, isliye main call yahin samapt kar rahi hoon. Dhanyavaad, namaste!`;
+  }
+  if (callbackNumber) {
+    return `Call ka samay poora ho gaya hai, isliye main call yahin samapt kar rahi hoon. Hamari reception team aapko ${callbackNumber} se callback kar legi. Dhanyavaad, namaste!`;
+  }
+  return MAX_DURATION_CLOSING_LINE;
+}
 
 export const OFF_TOPIC_REDIRECT_BY_FIELD: Record<WatchdogIntakeField, string> = {
   greeting:

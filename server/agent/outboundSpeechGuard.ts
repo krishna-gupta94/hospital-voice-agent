@@ -114,6 +114,8 @@ export type OutboundGuardViolationReason =
   | 'mismatched_date_readback'
   | 'invented_time_readback'
   | 'mismatched_time_readback'
+  | 'invented_doctor_readback'
+  | 'mismatched_doctor_readback'
   | 'confirmation_already_locked'
   | 'single_field_reconfirm_only'
   | 'locked_field_reask'
@@ -151,6 +153,8 @@ export interface OutboundSpeechGuardInput {
   pendingPhoneReadbackConfirm?: string;
   /** True only when live WhatsApp booking confirmation is enabled and caller has not opted out. */
   whatsappConfirmationEnabled?: boolean;
+  /** Active clinic doctor names for validating doctor readbacks against stored state. */
+  activeDoctorNames?: readonly string[];
   now?: Date;
 }
 
@@ -196,15 +200,25 @@ export function isFieldValidlyCaptured(
  * model readbacks are always repaired from state instead of leaving dead air.
  */
 export function buildExactStateReadbackLine(
-  kind: 'phone' | 'date' | 'time',
+  kind: 'name' | 'phone' | 'doctor' | 'date' | 'time',
   details: CollectedDetails,
   language: 'hindi' | 'english' = 'hindi'
 ): string {
+  if (kind === 'name' && details.name.trim()) {
+    return language === 'english'
+      ? `Your name is ${details.name.trim()}.`
+      : `आपका नाम ${details.name.trim()} है।`;
+  }
   if (kind === 'phone' && isValidPhone(details.phone)) {
     const digits = formatPhoneDigitByDigit(details.phone);
     return language === 'english'
       ? `Your mobile number is ${digits}.`
       : `आपका मोबाइल नंबर ${digits} है।`;
+  }
+  if (kind === 'doctor' && details.doctor_name.trim()) {
+    return language === 'english'
+      ? `Your appointment is with ${details.doctor_name.trim()}.`
+      : `आपकी अपॉइंटमेंट ${details.doctor_name.trim()} के साथ है।`;
   }
   if (kind === 'date' && isValidRealIsoDate(details.date.trim())) {
     const readable = formatReadableCalendarDateWithWeekday(details.date.trim());
@@ -377,6 +391,47 @@ export function extractPhoneDigitSequences(
   const matches = scrubbed.match(/(?:\+?\d[\d\s\-.,]{4,}\d|\d{6,})/g) ?? [];
   const results: string[] = [];
 
+const SPOKEN_SINGLE_DIGIT_MAP: Record<string, string> = {
+  zero: '0', oh: '0', shunya: '0', sunya: '0', 'शून्य': '0', 'सिफर': '0', 'ज़ीरो': '0', 'जीरो': '0',
+  one: '1', ek: '1', 'एक': '1', 'वन': '1',
+  two: '2', do: '2', 'दो': '2', 'टू': '2',
+  three: '3', teen: '3', tin: '3', 'तीन': '3', 'थ्री': '3',
+  four: '4', char: '4', chaar: '4', 'चार': '4', 'फोर': '4',
+  five: '5', panch: '5', paanch: '5', 'पांच': '5', 'पाँच': '5', 'फाइव': '5',
+  six: '6', chhe: '6', che: '6', chah: '6', chhah: '6', 'छह': '6', 'छे': '6', 'छः': '6', 'सिक्स': '6',
+  seven: '7', saat: '7', sat: '7', 'सात': '7', 'सेवन': '7',
+  eight: '8', aath: '8', ath: '8', 'आठ': '8', 'एट': '8',
+  nine: '9', nau: '9', no: '9', 'नौ': '9', 'नाइन': '9',
+};
+
+function extractSpokenWordPhoneRuns(rawText: string): string[] {
+  const tokens = toAsciiDigits(rawText)
+    .toLowerCase()
+    .split(/[\s,.\-–—।!?()[\]]+/)
+    .filter(Boolean);
+  const runs: string[] = [];
+  let current = '';
+  for (const tok of tokens) {
+    if (/^\d$/.test(tok)) {
+      current += tok;
+      continue;
+    }
+    const mapped = SPOKEN_SINGLE_DIGIT_MAP[tok];
+    if (mapped !== undefined && tok !== 'no') {
+      current += mapped;
+      continue;
+    }
+    if (current.length >= 6 && current.length <= 12) {
+      runs.push(current);
+    }
+    current = '';
+  }
+  if (current.length >= 6 && current.length <= 12) {
+    runs.push(current);
+  }
+  return runs;
+}
+
   for (const m of matches) {
     const digitsOnly = m.replace(/\D/g, '');
     if (digitsOnly.length < 6) continue;
@@ -390,6 +445,20 @@ export function extractPhoneDigitSequences(
       continue;
     }
     results.push(digitsOnly);
+  }
+  // Also catch phone numbers read back as spoken Hindi/English/Devanagari single-digit words
+  for (const run of extractSpokenWordPhoneRuns(scrubbed)) {
+    if (
+      (allowedCallback && normalizePhoneDigits(run) === allowedCallback) ||
+      (rawCallbackDigits.length >= 6 && run === rawCallbackDigits) ||
+      (allowedEmergency && normalizePhoneDigits(run) === allowedEmergency) ||
+      (rawEmergencyDigits.length >= 6 && run === rawEmergencyDigits)
+    ) {
+      continue;
+    }
+    if (!results.includes(run)) {
+      results.push(run);
+    }
   }
   return results;
 }
@@ -687,7 +756,12 @@ export function validateOutboundSpeech(
   // 2b. Date readback validation (skip during slot-conflict or availability explanations)
   if (!isAvailabilityOrConflictExplanation) {
     const mentionedDate = resolveDateFromSpeech(text, now);
-    if (mentionedDate && READBACK_CONTEXT_CUE.test(text)) {
+    if (
+      mentionedDate &&
+      (READBACK_CONTEXT_CUE.test(text) ||
+        input.currentStep === 'confirm' ||
+        input.currentStep === 'date')
+    ) {
       if (allowedDates.size === 0) {
         const replacement = buildNextStepOrConfirmLine(
           input.details,
@@ -815,6 +889,67 @@ export function validateOutboundSpeech(
           askedStep,
           replacement,
           detail: `Spoke time "${mismatchTime}" instead of captured "${expectedTime || Array.from(allowedTimes).join('/')}"`,
+        };
+      }
+    }
+  }
+
+  // 2d. Doctor readback validation (on confirm step, only the stored doctor may be named)
+  const expectedDoctor = (
+    input.savedBooking?.doctor_name ||
+    input.details.doctor_name ||
+    ''
+  ).trim();
+  const activeDoctorList = (input.activeDoctorNames ?? [])
+    .map((d) => String(d || '').trim())
+    .filter(Boolean);
+  if (
+    !isExistingBookingFlow &&
+    !isAvailabilityOrConflictExplanation &&
+    activeDoctorList.length > 0 &&
+    (input.currentStep === 'confirm' || Boolean(input.savedBooking))
+  ) {
+    const lowText = text.toLowerCase();
+    const mentionsDoctor = (docName: string): boolean => {
+      const stripped = docName.toLowerCase().replace(/^dr\.?\s*/i, '').trim();
+      if (!stripped) return false;
+      if (lowText.includes(stripped)) return true;
+      const parts = stripped.split(/\s+/).filter((p) => p.length >= 4);
+      const last = parts[parts.length - 1];
+      return Boolean(last && new RegExp(`(?:dr\\.?|डॉ\\.?|doctor|डॉक्टर)\\s+[^,।.?!]{0,18}\\b${last.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'iu').test(lowText));
+    };
+    const mentionedDocs = activeDoctorList.filter((d) => mentionsDoctor(d));
+    if (mentionedDocs.length > 0) {
+      if (!expectedDoctor) {
+        const replacement = buildNextStepOrConfirmLine(
+          input.details,
+          input.currentStep,
+          input.pendingTimeClarification
+        );
+        return {
+          allowed: false,
+          reason: 'invented_doctor_readback',
+          askedStep,
+          replacement,
+          detail: `Spoke doctor [${mentionedDocs.join(', ')}] while collectedState.doctor_name is empty`,
+        };
+      }
+      const normExpected = expectedDoctor.toLowerCase().replace(/^dr\.?\s*/i, '').trim();
+      const mismatchedDoc = mentionedDocs.find(
+        (d) => d.toLowerCase().replace(/^dr\.?\s*/i, '').trim() !== normExpected
+      );
+      if (mismatchedDoc) {
+        const replacement =
+          input.currentStep === 'confirm' &&
+          areCoreBookingFieldsValidlyCaptured(input.details)
+            ? buildSpokenConfirmationSummary(input.details, 'hindi')
+            : buildExactStateReadbackLine('doctor', { ...input.details, doctor_name: expectedDoctor }, 'hindi');
+        return {
+          allowed: false,
+          reason: 'mismatched_doctor_readback',
+          askedStep,
+          replacement,
+          detail: `Spoke doctor "${mismatchedDoc}" instead of captured "${expectedDoctor}"`,
         };
       }
     }

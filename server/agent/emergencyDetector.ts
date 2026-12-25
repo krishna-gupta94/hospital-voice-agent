@@ -66,7 +66,7 @@ const EMERGENCY_PATTERNS: readonly EmergencyPattern[] = [
     category: 'breathing_choking',
     confidence: 'high',
     regex:
-      /\b(?:gale?\s+me(?:in)?\s+(?:kuch\s+)?atak\s+gaya|choking|choked|stuck\s+in\s+(?:the\s+)?throat|saans?\s+ruk\s+rahi|saans?\s+nahi\s+aa\s+rahi|saans?\s+lene\s+me(?:in)?\s+(?:takleef|dikkat|mushkil|pareshani)|dam\s+ghut\s+raha|can'?t\s+breathe|cannot\s+breathe|not\s+breathing|stopped\s+breathing|difficulty\s+breathing|shortness\s+of\s+breath|trouble\s+breathing|suffocat(?:ing|ion)|gasping\s+for\s+air)\b|(?:गले\s+में\s+(?:कुछ\s+)?अटक\s+गया|सांस\s+रुक\s+रही|साँस\s+रुक\s+रही|सांस\s+नहीं\s+आ|साँस\s+नहीं\s+आ|सांस\s+लेने\s+में\s+(?:तकलीफ|तकलीफ़|दिक्कत|परेशानी)|दम\s+घुट\s+रहा|दम\s+घुटता)/iu,
+      /\b(?:gale?\s+me(?:in)?\s+(?:kuch\s+)?atak\s+gaya|choking|choked|stuck\s+in\s+(?:the\s+)?throat|saans?\s+ruk\s+rahi|saans?\s+nahi\s+aa\s+rahi|saans?\s+lene\s+me(?:in)?\s+(?:takleef|dikkat|mushkil|pareshani)|saans?\s+ki\s+(?:takleef|dikkat|pareshani)|dam\s+ghut\s+raha|can'?t\s+breathe|cannot\s+breathe|not\s+breathing|stopped\s+breathing|difficulty\s+breathing|shortness\s+of\s+breath|trouble\s+breathing|breathing\s+(?:trouble|difficulty|problem|issue)|suffocat(?:ing|ion)|gasping\s+for\s+air)\b|(?:गले\s+में\s+(?:कुछ\s+)?अटक\s+गया|सांस\s+रुक\s+रही|साँस\s+रुक\s+रही|सांस\s+नहीं\s+आ|साँस\s+नहीं\s+आ|सांस\s+लेने\s+में\s+(?:तकलीफ|तकलीफ़|दिक्कत|परेशानी)|सांस\s+की\s+(?:तकलीफ|तकलीफ़|दिक्कत|परेशानी)|साँस\s+की\s+(?:तकलीफ|तकलीफ़|दिक्कत|परेशानी)|दम\s+घुट\s+रहा|दम\s+घुटता)/iu,
   },
 
   // 5. Poisoning / Snake bite / Dog bite (urgent) / Electric shock
@@ -114,7 +114,7 @@ const EMERGENCY_PATTERNS: readonly EmergencyPattern[] = [
     category: 'trauma_accident',
     confidence: 'high',
     regex:
-      /\b(?:accident\s+ho\s+gaya|road\s+accident|car\s+accident|bike\s+accident|had\s+an?\s+accident|accident\s+hua|chot\s+lag\s+gayi|sir\s+par\s+chot|sar\s+me(?:in)?\s+chot|head\s+injury|haddi\s+toot\s+gayi|bone\s+(?:broken|fractured?)|fracture\s+ho\s+gaya|chhat\s+se\s+gir|seedhi\s+se\s+gir|fell\s+from\s+(?:stairs|roof|height)|gir\s+gaye?\s+(?:hain|aur|se)|gambhir\s+chot|severe\s+injury)\b|(?:एक्सीडेंट\s+हो\s+गया|एक्सीडेंट\s+हुआ|दुर्घटना|चोट\s+लग\s+गई|हड्डी\s+टूट\s+गई|सिर\s+पर\s+चोट|सिर\s+में\s+चोट|गिर\s+गए\s+हैं|छत\s+से\s+गिर|सीढ़ी\s+से\s+गिर)/iu,
+      /\b(?:accident\s+ho\s+gaya|road\s+accident|car\s+accident|bike\s+accident|had\s+an?\s+accident|accident\s+hua|trauma|chot\s+lag\s+gayi|sir\s+par\s+chot|sar\s+me(?:in)?\s+chot|head\s+injury|haddi\s+toot\s+gayi|bone\s+(?:broken|fractured?)|fracture\s+ho\s+gaya|chhat\s+se\s+gir|seedhi\s+se\s+gir|fell\s+from\s+(?:stairs|roof|height)|gir\s+gaye?\s+(?:hain|aur|se)|gambhir\s+chot|severe\s+injury)\b|(?:एक्सीडेंट\s+हो\s+गया|एक्सीडेंट\s+हुआ|दुर्घटना|ट्रॉमा|चोट\s+लग\s+गई|हड्डी\s+टूट\s+गई|सिर\s+पर\s+चोट|सिर\s+में\s+चोट|गिर\s+गए\s+हैं|छत\s+से\s+गिर|सीढ़ी\s+से\s+गिर)/iu,
   },
 
   // 11. Explicit emergency cries ("emergency hai", "jaldi ambulance bhejo")
@@ -182,15 +182,15 @@ export function buildEmergencyGuidanceLine(
 
   if (language === 'english') {
     if (cleanNum) {
-      return `This sounds like an emergency. Please come to the hospital without delay, or call 108 immediately for an ambulance. Our hospital emergency number is ${cleanNum}. Repeating slowly: ${slowDigits}.`;
+      return `This sounds like an emergency. Please call 108 immediately or go to the nearest emergency hospital without delay. Our hospital emergency number is ${cleanNum}. Repeating slowly: ${slowDigits}. Would you like me to inform the hospital?`;
     }
-    return 'This sounds like an emergency. Please come to the hospital without delay, or call 108 immediately for an ambulance.';
+    return 'This sounds like an emergency. Please call 108 immediately or go to the nearest emergency hospital without delay. Would you like me to inform the hospital?';
   }
 
   if (cleanNum) {
-    return `ये आपातकालीन स्थिति लग रही है। कृपया बिना देर किए अस्पताल आएं, या तुरंत ambulance के लिए 108 पर call करें। हमारे अस्पताल का emergency number ${cleanNum} है। धीरे-धीरे दोहरा रही हूँ: ${slowDigits}।`;
+    return `ये आपातकालीन स्थिति लग रही है। कृपया तुरंत 108 पर call करें या बिना देर किए सबसे नज़दीकी emergency अस्पताल जाएं। हमारे अस्पताल का emergency number ${cleanNum} है। धीरे-धीरे दोहरा रही हूँ: ${slowDigits}। क्या मैं अस्पताल को सूचित कर दूँ?`;
   }
-  return 'ये आपातकालीन स्थिति लग रही है। कृपया बिना देर किए अस्पताल आएं, या तुरंत ambulance के लिए 108 पर call करें।';
+  return 'ये आपातकालीन स्थिति लग रही है। कृपया तुरंत 108 पर call करें या बिना देर किए सबसे नज़दीकी emergency अस्पताल जाएं। क्या मैं अस्पताल को सूचित कर दूँ?';
 }
 
 /** Safety helper for tests: detects medical advice, diagnosis, or medicine suggestions. */

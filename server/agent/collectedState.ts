@@ -1501,11 +1501,15 @@ export function buildSpokenConfirmationSummary(
       ? rawService.slice(0, 56).replace(/\s+\S*$/, '').trim()
       : rawService;
 
+  const digitByDigitPhone = details.phone.trim()
+    ? formatPhoneDigitByDigit(details.phone.trim())
+    : '';
+
   if (language === 'english') {
     const parts: string[] = [];
     if (details.name.trim()) parts.push(`name ${details.name.trim()}`);
     if (details.age.trim()) parts.push(`age ${details.age.trim()}`);
-    if (details.phone.trim()) parts.push(`mobile number ${details.phone.trim()}`);
+    if (digitByDigitPhone) parts.push(`mobile number ${digitByDigitPhone}`);
     if (conciseService) parts.push(`concern ${conciseService}`);
     if (details.doctor_name.trim()) parts.push(`doctor ${details.doctor_name.trim()}`);
     if (readableDate) parts.push(`date ${readableDate}`);
@@ -1516,7 +1520,7 @@ export function buildSpokenConfirmationSummary(
   const parts: string[] = [];
   if (details.name.trim()) parts.push(`naam ${details.name.trim()}`);
   if (details.age.trim()) parts.push(`umar ${details.age.trim()} saal`);
-  if (details.phone.trim()) parts.push(`mobile number ${details.phone.trim()}`);
+  if (digitByDigitPhone) parts.push(`mobile number ${digitByDigitPhone}`);
   if (conciseService) parts.push(`pareshani ${conciseService}`);
   if (details.doctor_name.trim()) parts.push(`doctor ${details.doctor_name.trim()}`);
   if (readableDate) parts.push(`tareekh ${readableDate}`);
@@ -2066,7 +2070,7 @@ export class CallCollectedState {
       case 'doctor_name':
         return `Theek hai, doctor badal kar ${change.newValue} kar doon?`;
       case 'phone':
-        return `Theek hai, phone number update karke ${change.newValue} kar doon?`;
+        return `Theek hai, phone number update karke ${formatPhoneDigitByDigit(change.newValue)} kar doon?`;
       case 'age':
         return `Theek hai, umar update karke ${change.newValue} saal kar doon?`;
       case 'name':

@@ -147,13 +147,13 @@ export function buildSystemInstruction(
     `- Ordinary symptoms (normal fever, cold, cough, mild pain, routine stomach ache without danger signs) must NOT trigger the emergency response — continue booking normally.`,
     `- Spoken emergency guidance (calm, short, NO medical advice, NO diagnosis, NO medicine suggestions, NEVER ask name/age/phone before giving this guidance):`,
     emergencyNumber
-      ? `  * Hindi: "ये आपातकालीन स्थिति लग रही है। कृपया बिना देर किए अस्पताल आएं, या तुरंत ambulance के लिए 108 पर call करें। हमारे अस्पताल का emergency number ${emergencyNumber} है। धीरे-धीरे दोहरा रही हूँ: ${emergencyDigitsSlow}।"`
-      : `  * Hindi: "ये आपातकालीन स्थिति लग रही है। कृपया बिना देर किए अस्पताल आएं, या तुरंत ambulance के लिए 108 पर call करें।"`,
+      ? `  * Hindi: "ये आपातकालीन स्थिति लग रही है। कृपया तुरंत 108 पर call करें या बिना देर किए सबसे नज़दीकी emergency अस्पताल जाएं। हमारे अस्पताल का emergency number ${emergencyNumber} है। धीरे-धीरे दोहरा रही हूँ: ${emergencyDigitsSlow}। क्या मैं अस्पताल को सूचित कर दूँ?"`
+      : `  * Hindi: "ये आपातकालीन स्थिति लग रही है। कृपया तुरंत 108 पर call करें या बिना देर किए सबसे नज़दीकी emergency अस्पताल जाएं। क्या मैं अस्पताल को सूचित कर दूँ?"`,
     emergencyNumber
-      ? `  * English: "This sounds like an emergency. Please come to the hospital without delay, or call 108 immediately for an ambulance. Our hospital emergency number is ${emergencyNumber}. Repeating slowly: ${emergencyDigitsSlow}."`
-      : `  * English: "This sounds like an emergency. Please come to the hospital without delay, or call 108 immediately for an ambulance."`,
-    `- Repeat the hospital emergency number ONCE slowly, digit by digit. Do NOT give any medicine, dosage, or home remedy.`,
-    `- After giving the emergency guidance, if the caller says they still want an appointment, resume the booking cleanly WITHOUT re-asking already-captured details.`,
+      ? `  * English: "This sounds like an emergency. Please call 108 immediately or go to the nearest emergency hospital without delay. Our hospital emergency number is ${emergencyNumber}. Repeating slowly: ${emergencyDigitsSlow}. Would you like me to inform the hospital?"`
+      : `  * English: "This sounds like an emergency. Please call 108 immediately or go to the nearest emergency hospital without delay. Would you like me to inform the hospital?"`,
+    `- Repeat the hospital emergency number ONCE slowly, digit by digit. Do NOT give any medicine, dosage, diagnosis, or home remedy.`,
+    `- Do NOT continue the normal booking flow after emergency guidance. Ask whether they want the hospital informed. Only resume booking if the caller explicitly says they still want an appointment (and never re-ask already-captured details).`,
     ``,
     `CLOSED DAYS & DOCTOR LEAVE GUARD (LIVE SETTINGS):`,
     `- NEVER book or confirm an appointment on a hospital-closed day or on a day that the chosen doctor is on leave.`,
@@ -183,7 +183,7 @@ export function buildSystemInstruction(
     `- Always read back the exact stored time in matching clear words during confirmation (e.g., for 12:00 PM say "dopahar ke baarah baje"; for 5:00 PM say "shaam ke paanch baje") so spoken time and saved time ALWAYS match.`,
     ``,
     `CONFIRMATION ONCE ONLY, APPOINTMENT NUMBER & HARD LOCK:`,
-    `- Once all 7 booking details (name, age, 10-digit phone number, problem/service, confirmed doctor, date, time) are captured, read the complete summary ONCE clearly and ask:`,
+    `- Once all 7 booking details (name, age, 10-digit phone number, problem/service, confirmed doctor, date, time) are captured, read the server-provided confirmation summary template ONCE verbatim (with phone strictly digit-by-digit like "9-8-7-6-5, 4-3-2-1-0", weekday+year date, exact spoken time, and exact doctor name — NEVER alter or invent any digit, date, time, or doctor name) and ask:`,
     `  "Kya ye jaankari sahi hai?" (or "Kya ye sab sahi hai?").`,
     `- NEVER call save_booking at the same time as reading the summary or on an unrelated reply (like "WhatsApp hai"). WAIT for the caller's explicit affirmative ("haan", "ji", "sahi hai", "yes", "ok", "book kar dijiye") FIRST, then IMMEDIATELY call save_booking in that SAME turn.`,
     `- Once the caller confirms ("haan", "sahi hai", "yes"), NEVER jump back to re-ask age, doctor, service, or repeat the summary again — save immediately.`,

@@ -6,7 +6,9 @@ import {
 import {
   formatPhoneDisplay,
   formatReadableCalendarDate,
+  formatReadableCalendarDateWithWeekday,
   formatRelativeDates,
+  getIstDateParts,
   isFullName,
   isValidFutureIsoDate,
   isValidPhone,
@@ -27,6 +29,7 @@ import type { IntakeFieldKey } from './conversationController.ts';
 import {
   formatSpokenTimeEnglish,
   formatSpokenTimeHindi,
+  isNightTimeForOpd,
   isUnusualClinicTime,
   parseHindiTime,
   resolveAmbiguousTimeQualifier,
@@ -52,7 +55,7 @@ export interface PendingFieldChange {
 }
 
 export interface PendingTimeClarification {
-  kind: 'ambiguous_12' | 'unusual_early_am';
+  kind: 'ambiguous_12' | 'ambiguous_11' | 'unusual_early_am';
   hour: number;
   minute: number;
   candidateTime?: string;
@@ -1211,12 +1214,13 @@ const SPOKEN_DAY_OF_MONTH_WORDS: Record<string, number> = {
 };
 
 function formatDateIsoFromParts(year: number, monthIdx: number, day: number): string | null {
-  const candidate = new Date(year, monthIdx, day);
+  if (year < 2000 || year > 2100) return null;
+  const candidate = new Date(Date.UTC(year, monthIdx, day));
   if (
     Number.isNaN(candidate.getTime()) ||
-    candidate.getFullYear() !== year ||
-    candidate.getMonth() !== monthIdx ||
-    candidate.getDate() !== day
+    candidate.getUTCFullYear() !== year ||
+    candidate.getUTCMonth() !== monthIdx ||
+    candidate.getUTCDate() !== day
   ) {
     return null;
   }
@@ -1225,9 +1229,10 @@ function formatDateIsoFromParts(year: number, monthIdx: number, day: number): st
 
 function resolveUpcomingDayOfMonth(day: number, now: Date): string | null {
   if (!Number.isInteger(day) || day < 1 || day > 31) return null;
-  let year = now.getFullYear();
-  let month = now.getMonth();
-  if (day < now.getDate()) {
+  const ist = getIstDateParts(now);
+  let year = ist.year;
+  let month = ist.month - 1;
+  if (day < ist.day) {
     month += 1;
     if (month > 11) {
       month = 0;
@@ -1245,6 +1250,74 @@ function resolveUpcomingDayOfMonth(day: number, now: Date): string | null {
     }
   }
   return null;
+}
+
+const DATE_MONTH_MAP: Record<string, number> = {
+  jan: 0, january: 0, 'जनवरी': 0,
+  feb: 1, february: 1, 'फरवरी': 1,
+  mar: 2, march: 2, 'मार्च': 2,
+  apr: 3, april: 3, 'अप्रैल': 3,
+  may: 4, 'मई': 4,
+  jun: 5, june: 5, 'जून': 5,
+  jul: 6, july: 6, 'जुलाई': 6,
+  aug: 7, august: 7, 'अगस्त': 7,
+  sep: 8, sept: 8, september: 8, 'सितंबर': 8, 'सितम्बर': 8,
+  oct: 9, october: 9, 'अक्टूबर': 9, 'अक्तूबर': 9,
+  nov: 10, november: 10, 'नवंबर': 10, 'नवम्बर': 10,
+  dec: 11, december: 11, 'दिसंबर': 11, 'दिसम्बर': 11,
+};
+
+const DATE_MONTH_PATTERN =
+  '(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|जनवरी|फरवरी|मार्च|अप्रैल|मई|जून|जुलाई|अगस्त|सितंबर|सितम्बर|अक्टूबर|अक्तूबर|नवंबर|नवम्बर|दिसंबर|दिसम्बर)';
+
+function hasImpossibleCalendarDateMention(text: string, now: Date = new Date()): boolean {
+  const low = convertDevanagariDigits(String(text || '')).toLowerCase();
+  const iso = low.match(/\b(\d{4}-\d{2}-\d{2})\b/);
+  if (iso && !isValidRealIsoDate(iso[1])) return true;
+
+  const ist = getIstDateParts(now);
+  const dmy = low.match(
+    new RegExp(
+      `(?:^|[^\\d])(\\d{1,2})(?:st|nd|rd|th)?\\s+(?:of\\s+)?${DATE_MONTH_PATTERN}(?:[,\\s]+(20\\d{2}))?(?:$|[^\\p{L}\\p{M}])`,
+      'iu'
+    )
+  );
+  if (dmy) {
+    const day = Number(dmy[1]);
+    const month = DATE_MONTH_MAP[dmy[2].toLowerCase()];
+    const year = dmy[3] ? Number(dmy[3]) : ist.year;
+    if (month !== undefined && !formatDateIsoFromParts(year, month, day)) {
+      if (dmy[3] || month !== 1 || day !== 29) return true;
+      // 29 Feb with no year: impossible only if neither current nor next year is a leap year
+      if (
+        !formatDateIsoFromParts(ist.year, 1, 29) &&
+        !formatDateIsoFromParts(ist.year + 1, 1, 29)
+      ) {
+        return true;
+      }
+    }
+  }
+  const mdy = low.match(
+    new RegExp(
+      `(?:^|[^\\p{L}\\p{M}])${DATE_MONTH_PATTERN}\\s+(\\d{1,2})(?:st|nd|rd|th)?(?:[,\\s]+(20\\d{2}))?(?:$|[^\\d])`,
+      'iu'
+    )
+  );
+  if (mdy) {
+    const month = DATE_MONTH_MAP[mdy[1].toLowerCase()];
+    const day = Number(mdy[2]);
+    const year = mdy[3] ? Number(mdy[3]) : ist.year;
+    if (month !== undefined && !formatDateIsoFromParts(year, month, day)) {
+      if (mdy[3] || month !== 1 || day !== 29) return true;
+      if (
+        !formatDateIsoFromParts(ist.year, 1, 29) &&
+        !formatDateIsoFromParts(ist.year + 1, 1, 29)
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 /**
@@ -1279,51 +1352,47 @@ export function resolveDateFromSpeech(
   }
 
   // Named month + day ("7 December 2026", "December 7", "10 Dec", "10 दिसंबर", "दिसंबर 10")
-  const months: Record<string, number> = {
-    jan: 0, january: 0, 'जनवरी': 0,
-    feb: 1, february: 1, 'फरवरी': 1,
-    mar: 2, march: 2, 'मार्च': 2,
-    apr: 3, april: 3, 'अप्रैल': 3,
-    may: 4, 'मई': 4,
-    jun: 5, june: 5, 'जून': 5,
-    jul: 6, july: 6, 'जुलाई': 6,
-    aug: 7, august: 7, 'अगस्त': 7,
-    sep: 8, sept: 8, september: 8, 'सितंबर': 8, 'सितम्बर': 8,
-    oct: 9, october: 9, 'अक्टूबर': 9, 'अक्तूबर': 9,
-    nov: 10, november: 10, 'नवंबर': 10, 'नवम्बर': 10,
-    dec: 11, december: 11, 'दिसंबर': 11, 'दिसम्बर': 11,
-  };
-  const monthPattern =
-    '(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|जनवरी|फरवरी|मार्च|अप्रैल|मई|जून|जुलाई|अगस्त|सितंबर|सितम्बर|अक्टूबर|अक्तूबर|नवंबर|नवम्बर|दिसंबर|दिसम्बर)';
+  // Resolved against Asia/Kolkata current year, rolling over to next year when month+day has passed without explicit year.
+  const ist = getIstDateParts(now);
 
   const dmy = low.match(
     new RegExp(
-      `(?:^|[^\\d])(\\d{1,2})(?:st|nd|rd|th)?\\s+(?:of\\s+)?${monthPattern}(?:[,\\s]+(20\\d{2}))?(?:$|[^\\p{L}\\p{M}])`,
+      `(?:^|[^\\d])(\\d{1,2})(?:st|nd|rd|th)?\\s+(?:of\\s+)?${DATE_MONTH_PATTERN}(?:[,\\s]+(20\\d{2}))?(?:$|[^\\p{L}\\p{M}])`,
       'iu'
     )
   );
   if (dmy) {
     const day = Number(dmy[1]);
-    const month = months[dmy[2].toLowerCase()];
-    const year = dmy[3] ? Number(dmy[3]) : now.getFullYear();
+    const month = DATE_MONTH_MAP[dmy[2].toLowerCase()];
+    const hasExplicitYear = Boolean(dmy[3]);
+    let year = hasExplicitYear ? Number(dmy[3]) : ist.year;
     if (month !== undefined && day >= 1 && day <= 31) {
-      const iso = formatDateIsoFromParts(year, month, day);
+      let iso = formatDateIsoFromParts(year, month, day);
+      if (!hasExplicitYear && (!iso || iso < dates.todayIso)) {
+        const nextIso = formatDateIsoFromParts(year + 1, month, day);
+        if (nextIso && nextIso >= dates.todayIso) iso = nextIso;
+      }
       if (iso) return iso;
     }
   }
 
   const mdy = low.match(
     new RegExp(
-      `(?:^|[^\\p{L}\\p{M}])${monthPattern}\\s+(\\d{1,2})(?:st|nd|rd|th)?(?:[,\\s]+(20\\d{2}))?(?:$|[^\\d])`,
+      `(?:^|[^\\p{L}\\p{M}])${DATE_MONTH_PATTERN}\\s+(\\d{1,2})(?:st|nd|rd|th)?(?:[,\\s]+(20\\d{2}))?(?:$|[^\\d])`,
       'iu'
     )
   );
   if (mdy) {
-    const month = months[mdy[1].toLowerCase()];
+    const month = DATE_MONTH_MAP[mdy[1].toLowerCase()];
     const day = Number(mdy[2]);
-    const year = mdy[3] ? Number(mdy[3]) : now.getFullYear();
+    const hasExplicitYear = Boolean(mdy[3]);
+    let year = hasExplicitYear ? Number(mdy[3]) : ist.year;
     if (month !== undefined && day >= 1 && day <= 31) {
-      const iso = formatDateIsoFromParts(year, month, day);
+      let iso = formatDateIsoFromParts(year, month, day);
+      if (!hasExplicitYear && (!iso || iso < dates.todayIso)) {
+        const nextIso = formatDateIsoFromParts(year + 1, month, day);
+        if (nextIso && nextIso >= dates.todayIso) iso = nextIso;
+      }
       if (iso) return iso;
     }
   }
@@ -1377,12 +1446,12 @@ export function resolveDateFromSpeech(
     const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const re = new RegExp(`(?:^|[\\s,.;:!?।()/-])${escaped}(?:$|[\\s,.;:!?।()/-])`, 'iu');
     if (re.test(low)) {
-      const base = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-      const diff = (targetDay - base.getDay() + 7) % 7 || 7;
-      base.setDate(base.getDate() + diff);
-      const y = base.getFullYear();
-      const m = String(base.getMonth() + 1).padStart(2, '0');
-      const d = String(base.getDate()).padStart(2, '0');
+      const base = new Date(Date.UTC(ist.year, ist.month - 1, ist.day));
+      const diff = (targetDay - base.getUTCDay() + 7) % 7 || 7;
+      base.setUTCDate(base.getUTCDate() + diff);
+      const y = base.getUTCFullYear();
+      const m = String(base.getUTCMonth() + 1).padStart(2, '0');
+      const d = String(base.getUTCDate()).padStart(2, '0');
       return `${y}-${m}-${d}`;
     }
   }
@@ -1419,7 +1488,7 @@ export function buildSpokenConfirmationSummary(
   language: 'hindi' | 'english' = 'hindi'
 ): string {
   const readableDate = details.date.trim()
-    ? formatReadableCalendarDate(details.date.trim())
+    ? formatReadableCalendarDateWithWeekday(details.date.trim())
     : '';
   const spokenTime = details.time.trim()
     ? language === 'english'
@@ -1524,7 +1593,198 @@ const CORRECTION_CUE =
   /\b(nahi|nahin|galat|wrong|change|badal|badalna|actually|sorry|correction|not|doosra|dusra)\b|(?:नहीं|गलत|बदल)/iu;
 
 const SYMPTOM_OR_SERVICE_CUE =
-  /\b(daant|dant|dental|tooth|teeth|pair|foot|leg|chot|injury|fracture|knee|ghutna|back|kamar|ortho|orthopedic|fever|bukhaar|bukhar|cough|khansi|cold|skin|twacha|eye|aankh|heart|dil|checkup|consultation|cleaning|scaling|root canal|pain|dard|ilaaj|ilaj|treatment|swelling|sujan|sprain|moch|allergy|rash)\b|(?:दांत|दाँत|पैर|चोट|हड्डी|घुटने|कमर|बुखार|खांसी|जुकाम|त्वचा|आंख|दिल|चेकअप|सफाई|दर्द|इलाज|सूजन|मोच)/iu;
+  /\b(daant|dant|dental|tooth|teeth|pair|foot|leg|hand|haath|chot|injury|fracture|knee|ghutn[ae]|back|kamar|neck|gardan|shoulder|kandha|chest|seen[ae]|pet|stomach|head|sar|sir|migraine|ortho|orthopedic|fever|bukhaar|bukhar|cough|khansi|cold|jukam|zukam|vomit|ulti|diarrhea|dast|gas|acidity|skin|twacha|eye|aankh|ear|kaan|nose|naak|throat|gala|heart|dil|sugar|diabetes|bp|thyroid|checkup|consultation|cleaning|scaling|root\s*canal|pain|dard|ilaaj|ilaj|treatment|swelling|sujan|sprain|moch|allergy|rash|infection|bleeding|weakness|kamjori|kamzori|chakkar|dizzy|pregnancy|x-?ray|mri|ct\s*scan|scan|ultrasound|blood\s*test|test|report|follow\s*-?\s*up|general|dawa|medicine|surgery|operation|ent|cardio|neuro|pediatric|gynec|gynae|derma|uro|gastro|pulmo)\b|(?:दांत|दाँत|पैर|हाथ|चोट|हड्डी|घुटने|घुटना|कमर|गर्दन|कंधे|छाती|सीने|पेट|सिर|सर|माइग्रेन|बुखार|खांसी|खाँसी|जुकाम|उल्टी|दस्त|गैस|एसिडिटी|त्वचा|आंख|आँख|कान|नाक|गले|गला|दिल|शुगर|बीपी|थायरॉइड|चेकअप|सफाई|दर्द|इलाज|सूजन|मोच|एलर्जी|इन्फेक्शन|चक्कर|कमजोरी|जांच|जाँच|रिपोर्ट|एक्स-?रे|स्कैन|दवा|परामर्श|फॉलोअप|ऑपरेशन|जनरल|प्रेग्नेंसी|बच्चे)/iu;
+
+const PERSONAL_DATA_INTRO_CUE =
+  /\b(?:mera\s+naam|my\s+name|i\s+am|this\s+is|naam\s+hai|bol\s+rah[ai]\s+h[ou]{1,2}n|speaking|umar|umr|age\s+is|saal\s+k[aei]|years?\s+old|mobile\s+number|phone\s+number|contact\s+number|number\s+hai|call\s+me)\b|(?:मेरा\s+नाम|नाम\s+है|बोल\s+रह[ाी]\s+हूँ|बोल\s+रह[ाी]\s+हूं|उम्र|उमर|साल\s+क[ाीे]|मोबाइल\s+नंबर|फोन\s+नंबर|फ़ोन\s+नंबर|नंबर\s+है)/iu;
+
+const SERVICE_DATE_TIME_CLAUSE_CUE =
+  /\b(?:kal|aaj|parso|today|tomorrow|subah|shaam|sham|dopahar|raat|baje|morning|evening|afternoon|night|appointment\s+(?:date|time)|tareekh|tarikh|date|time|slot|am|pm)\b|(?:कल|आज|परसों|सुबह|शाम|दोपहर|रात|बजे|तारीख़|तारीख|समय)/iu;
+
+function escapeRegexLiteral(input: string): string {
+  return input.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function stripPatientNameFromText(text: string, patientName?: string): string {
+  let out = text;
+  const cleanName = (patientName || '').trim();
+  if (!cleanName || cleanName.length < 3) return out;
+
+  // Strip exact full patient name first
+  const fullRe = new RegExp(
+    `(?:^|[\\s,;:|।]+)${escapeRegexLiteral(cleanName)}(?:$|[\\s,;:|।]+)`,
+    'giu'
+  );
+  out = out.replace(fullRe, ' ');
+
+  // Strip multi-char individual name tokens ONLY when there are 2+ words in the name
+  // and the token is clearly a name part (not a symptom word).
+  const tokens = cleanName
+    .split(/\s+/)
+    .map((t) => t.trim())
+    .filter((t) => t.length >= 3 && !SYMPTOM_OR_SERVICE_CUE.test(t));
+  if (tokens.length >= 2) {
+    for (const token of tokens) {
+      const tokenRe = new RegExp(
+        `(?:^|[\\s,;:|।]+)${escapeRegexLiteral(token)}(?:$|[\\s,;:|।]+)`,
+        'giu'
+      );
+      out = out.replace(tokenRe, ' ');
+    }
+  }
+  return out.replace(/\s{2,}/g, ' ').trim();
+}
+
+/**
+ * Returns true if a problem/service string contains personal data such as the
+ * patient's full name or a 10-digit phone number (digits or spoken words).
+ */
+export function isServiceContaminatedWithPersonalData(
+  serviceText: string,
+  patientName?: string
+): boolean {
+  const raw = String(serviceText || '').trim();
+  if (!raw) return false;
+  const digits = extractSpokenPhoneDigits(raw);
+  if (digits.length >= 10 || /\d{10,}/.test(raw.replace(/[\s\-+.()]/g, ''))) {
+    return true;
+  }
+  const cleanName = (patientName || '').trim().toLowerCase();
+  if (cleanName.length >= 3 && raw.toLowerCase().includes(cleanName)) {
+    return true;
+  }
+  if (PERSONAL_DATA_INTRO_CUE.test(raw) && !SYMPTOM_OR_SERVICE_CUE.test(raw)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Extracts ONLY clean, short symptom/problem text (never name, age, phone, date,
+ * or full transcript sentences). Returns '' if only personal/filler data was present.
+ */
+export function extractCleanServiceText(
+  rawInput: string,
+  options?: { patientName?: string; currentField?: IntakeFieldKey }
+): string {
+  const raw = String(rawInput || '').trim();
+  if (!raw) return '';
+  const patientName = options?.patientName?.trim() || '';
+  const currentField = options?.currentField;
+
+  // Split multi-clause sentences / transcript dumps so name/age/phone/date clauses drop cleanly.
+  const clauses = raw
+    .split(/[।.!?;,\n]+|(?:\s+[-–—]\s+)/)
+    .map((c) => c.trim())
+    .filter(Boolean);
+
+  const keptParts: string[] = [];
+  for (const clause of clauses) {
+    // Reject pure phone/digit-only or name-intro-only clauses unless they also carry a symptom
+    const clauseDigits = extractSpokenPhoneDigits(clause);
+    const hasPhoneDigits =
+      clauseDigits.length >= 6 || /\d{6,}/.test(clause.replace(/[\s\-+.()]/g, ''));
+    const hasSymptom = SYMPTOM_OR_SERVICE_CUE.test(clause);
+
+    if (hasPhoneDigits && !hasSymptom) continue;
+    if (PERSONAL_DATA_INTRO_CUE.test(clause) && !hasSymptom) continue;
+    if (
+      patientName &&
+      patientName.length >= 3 &&
+      clause.toLowerCase() === patientName.toLowerCase()
+    ) {
+      continue;
+    }
+    if (
+      SERVICE_DATE_TIME_CLAUSE_CUE.test(clause) &&
+      !hasSymptom &&
+      clauses.length > 1
+    ) {
+      continue;
+    }
+
+    let cleaned = clause;
+
+    // Strip embedded phone/mobile/number phrases & long digit sequences
+    cleaned = cleaned
+      .replace(
+        /(?:\b(?:mera\s+)?(?:mobile|phone|contact|whatsapp)?\s*number\s*(?:hai)?\s*[:\-]?\s*)?(?:\+?91[\s\-]?)?(?:\d[\s\-]*){6,12}/giu,
+        ' '
+      )
+      .replace(
+        /\b(?:mera\s+naam|my\s+name\s+is|i\s+am|this\s+is)\s+[a-z\u0900-\u097F]+(?:\s+[a-z\u0900-\u097F]+){0,2}(?:\s+hai)?/giu,
+        ' '
+      )
+      .replace(
+        /(?:मेरा\s+नाम)\s+[\u0900-\u097Fa-z]+(?:\s+[\u0900-\u097Fa-z]+){0,2}(?:\s+है)?/giu,
+        ' '
+      )
+      .replace(
+        /\b(?:meri\s+)?(?:umar|umr|age)\s*(?:hai|is)?\s*\d{1,3}\s*(?:saal|sal|years?|yrs?)?\b/giu,
+        ' '
+      )
+      .replace(
+        /(?:मेरी\s+)?(?:उम्र|उमर)\s*\d{1,3}\s*(?:साल|वर्ष)?/giu,
+        ' '
+      )
+      .replace(
+        /\b\d{1,3}\s*(?:saal|sal|years?|yrs?)\s*(?:k[aei]|old)?\b/giu,
+        ' '
+      )
+      .replace(/\d{1,3}\s*(?:साल|वर्ष)\s*(?:क[ाीे])?/giu, ' ')
+      .replace(/\b\d{4}-\d{2}-\d{2}\b/g, ' ')
+      .replace(/\b(?:subah|shaam|sham|dopahar|raat)\s+\d{1,2}(?::\d{2})?\s*(?:baje|am|pm)?\b/giu, ' ')
+      .replace(/(?:सुबह|शाम|दोपहर|रात)\s+\d{1,2}(?::\d{2})?\s*(?:बजे)?/giu, ' ')
+      .replace(/\b(?:kal|aaj|parso|tomorrow|today)\s+(?:ko|ki)?\b/giu, ' ')
+      .replace(/(?:कल|आज|परसों)\s*(?:को|की)?/giu, ' ');
+
+    if (patientName) {
+      cleaned = stripPatientNameFromText(cleaned, patientName);
+    }
+
+    // Strip polite intros, trailing booking verbs, and leftover conjunctions
+    cleaned = cleaned
+      .replace(
+        /^(?:(?:haan|han|yes|ji|actually|aur|and|mujhe|mere\s+ko|mer[ea]\s+naam\s+nahi|i\s+need|i\s+want|i\s+have|for|ke\s+liye|मुझे|मेरे\s+को|हाँ|हां|जी|और|अच्छा)(?:[\s,:\-]+|$))+/giu,
+        ''
+      )
+      .replace(
+        /[\s,:\-]*(?:(?:ke\s+liye\s+)?(?:appointment|booking|slot|parcha|parchi)\s+(?:chahiye|karna\s+hai|karwana\s+hai|lena\s+hai|book\s+kar(?:na|o| दीजिए| दो)?)|dikha(?:na|ni|wana|wani)\s+hai|karana\s+hai|karwana\s+hai|chahiye|ho\s+rahi\s+hai|ho\s+raha\s+hai|hai|hain|(?:के\s+लिए\s+)?(?:अपॉइंटमेंट|बुकिंग|पर्चा|पर्ची)\s*(?:चाहिए|करवाना\s+है|कराना\s+है|बुक\s+करनी\s+है)?|दिखाना\s+है|दिखानी\s+है|कराना\s+है|करवाना\s+है|चाहिए|हो\s+रहा\s+है|हो\s+रही\s+है|है|हैं)[.!?।]*$/giu,
+        ''
+      )
+      .replace(/^[,;\s\-–—:|।]+|[,;\s\-–—:|।]+$/g, '')
+      .replace(/\s{2,}/g, ' ')
+      .trim();
+
+    if (!cleaned || cleaned.length < 3) continue;
+
+    // Never keep a clause that still holds a 10-digit phone or pure patient name
+    if (isServiceContaminatedWithPersonalData(cleaned, patientName)) continue;
+
+    // When a single multi-word non-symptom phrase looks like a person's name (and not at a service-only prompt), drop it
+    const cleanedHasSymptom = SYMPTOM_OR_SERVICE_CUE.test(cleaned);
+    if (!cleanedHasSymptom) {
+      if (clauses.length > 1) continue;
+      if (currentField !== 'service') continue;
+      if (isFullName(cleaned) && (patientName && cleaned.toLowerCase() === patientName.toLowerCase())) {
+        continue;
+      }
+      const words = cleaned.split(/\s+/).filter(Boolean);
+      if (words.length > 6) continue;
+      if (PERSONAL_DATA_INTRO_CUE.test(clause)) continue;
+    }
+
+    if (!keptParts.some((p) => p.toLowerCase() === cleaned.toLowerCase())) {
+      keptParts.push(cleaned);
+    }
+  }
+
+  const joined = keptParts.join('; ').trim().slice(0, 80);
+  if (!joined || isServiceContaminatedWithPersonalData(joined, patientName)) {
+    return '';
+  }
+  return joined;
+}
 
 /**
  * Single Source of Truth for a live call's collected patient details.
@@ -1800,7 +2060,7 @@ export class CallCollectedState {
       case 'time':
         return `Theek hai, samay badal kar ${formatSpokenTimeHindi(change.newValue)} (${change.newValue}) kar doon?`;
       case 'date': {
-        const readable = formatReadableCalendarDate(change.newValue);
+        const readable = formatReadableCalendarDateWithWeekday(change.newValue);
         return `Theek hai, tareekh badal kar ${readable} kar doon?`;
       }
       case 'doctor_name':
@@ -1895,6 +2155,22 @@ export class CallCollectedState {
       }
     }
 
+    if (typeof cleanedPatch.service === 'string') {
+      const knownName =
+        (typeof cleanedPatch.name === 'string' && cleanedPatch.name.trim()) ||
+        this.details.name ||
+        this.earlierCallerName;
+      const cleanedSvc = extractCleanServiceText(cleanedPatch.service, {
+        patientName: knownName,
+        currentField: 'service',
+      });
+      if (cleanedSvc) {
+        cleanedPatch.service = cleanedSvc;
+      } else {
+        delete cleanedPatch.service;
+      }
+    }
+
     if (typeof cleanedPatch.date === 'string' && cleanedPatch.date.trim()) {
       const nowRef = options?.now ?? new Date();
       const rawDate = cleanedPatch.date.trim();
@@ -1911,7 +2187,11 @@ export class CallCollectedState {
     if (typeof cleanedPatch.time === 'string' && cleanedPatch.time.trim()) {
       const parsedTime = parseHindiTime(cleanedPatch.time);
       if (parsedTime.status === 'resolved' && parsedTime.canonicalTime) {
-        cleanedPatch.time = parsedTime.canonicalTime;
+        if (isNightTimeForOpd(parsedTime.canonicalTime)) {
+          delete cleanedPatch.time;
+        } else {
+          cleanedPatch.time = parsedTime.canonicalTime;
+        }
       } else if (parsedTime.status === 'ambiguous_noon_midnight') {
         delete cleanedPatch.time;
       }
@@ -1952,8 +2232,11 @@ export class CallCollectedState {
     if (this.details.doctor_name && options?.lockDoctor) {
       this.lockedFields.add('doctor_name');
     }
-    if (this.details.date && isValidRealIsoDate(this.details.date)) {
+    const nowForLock = options?.now ?? new Date();
+    if (this.details.date && isValidFutureIsoDate(this.details.date, nowForLock)) {
       this.lockedFields.add('date');
+    } else if (this.details.date && !isValidRealIsoDate(this.details.date)) {
+      this.details.date = '';
     }
     if (this.details.time && !this.pendingTimeClarification) {
       this.lockedFields.add('time');
@@ -1966,6 +2249,13 @@ export class CallCollectedState {
   clearDateForClosedDay(): void {
     this.details = { ...this.details, date: '', confirmed: false };
     this.lockedFields.delete('date');
+    this.reconfirmationRequired = false;
+  }
+
+  /** Clear a contaminated problem/service value (e.g. containing name or phone) and unlock it for re-asking. */
+  clearServiceForContamination(): void {
+    this.details = { ...this.details, service: '', confirmed: false };
+    this.lockedFields.delete('service');
     this.reconfirmationRequired = false;
   }
 
@@ -2090,21 +2380,36 @@ export class CallCollectedState {
         this.details.time
     );
 
-    if (hasExplicitCancelCue) {
-      this.details.intent = 'cancel';
-    } else if (
+    const hasAbandonExistingFlowCue =
+      /\b(?:cancel\s+rehne\s+do|reschedule\s+rehne\s+do|chhodo|skip\s+cancel|nahi\s+cancel|cancel\s+mat)\b|(?:कैंसल\s+रहने\s+दो|रीशेड्यूल\s+रहने\s+दो|छोड़ो|कैंसल\s+मत)/iu.test(
+        text
+      );
+    const hasPostCancelNewBookingCue =
+      /\b(?:book|booking|appointment|slot|milna|dikha|parcha|parchi|new|naya|nayi|ab|ek\s+aur)\b|(?:पर्चा|पर्ची|अपॉइंटमेंट|अपाइंटमेंट|बुक|दिखाना|नया|नई|अब|एक\s+और)/iu.test(
+        text
+      ) || SYMPTOM_OR_SERVICE_CUE.test(text);
+
+    if (
       options?.cancelAlreadyCompleted &&
       (this.details.intent === 'cancel' || this.details.intent === 'reschedule') &&
-      (/\b(?:book|booking|appointment|slot|milna|dikha|parcha|parchi|new|naya|nayi|ab|ek\s+aur)\b|(?:पर्चा|पर्ची|अपॉइंटमेंट|अपाइंटमेंट|बुक|दिखाना|नया|नई|अब|एक\s+और)/iu.test(
-        text
-      ) ||
-        SYMPTOM_OR_SERVICE_CUE.test(text))
+      hasPostCancelNewBookingCue
     ) {
-      // Prior cancel/reschedule already completed — transition cleanly to a brand-new booking!
+      // Prior cancel/reschedule already completed — NEVER let mentioning "cancel" re-poison the new booking!
       this.details.intent = 'booking';
       this.details.confirmed = false;
       this.reconfirmationRequired = false;
       this.pendingFieldChange = null;
+    } else if (
+      (this.details.intent === 'cancel' || this.details.intent === 'reschedule') &&
+      (hasAbandonExistingFlowCue || (hasExplicitNewBookingCue && !hasExplicitCancelCue))
+    ) {
+      // Caller explicitly abandoned the pending cancel/reschedule flow for a new booking.
+      this.details.intent = 'booking';
+      this.details.confirmed = false;
+      this.reconfirmationRequired = false;
+      this.pendingFieldChange = null;
+    } else if (hasExplicitCancelCue) {
+      this.details.intent = 'cancel';
     } else if (
       hasStrongRescheduleCue ||
       (hasGeneralRescheduleCue &&
@@ -2395,13 +2700,21 @@ export class CallCollectedState {
         if (chunkDigits.length >= 6 && chunkDigits.length <= 12) {
           this.lastCallerInvalidPhoneDigits = chunkDigits;
         }
-        const combinedCandidate =
-          this.pendingPhoneFragment.length >= 4 &&
-          this.pendingPhoneFragment.length + chunkDigits.length === 10
-            ? normalizePhoneDigits(`${this.pendingPhoneFragment}${chunkDigits}`)
+        const combinedRaw =
+          this.pendingPhoneFragment.length >= 3
+            ? `${this.pendingPhoneFragment}${chunkDigits}`
             : '';
-        if (combinedCandidate && isValidPhone(combinedCandidate)) {
-          const formatted = formatPhoneDisplay(combinedCandidate);
+        const combinedNormalized =
+          combinedRaw && combinedRaw.length >= 10
+            ? normalizePhoneDigits(combinedRaw)
+            : '';
+        if (
+          combinedNormalized &&
+          this.pendingPhoneFragment.length + chunkDigits.length >= 10 &&
+          this.pendingPhoneFragment.length + chunkDigits.length <= 12 &&
+          isValidPhone(combinedNormalized)
+        ) {
+          const formatted = formatPhoneDisplay(combinedNormalized);
           this.details.phone = formatted;
           this.lockedFields.add('phone');
           this.pendingPhoneFragment = '';
@@ -2410,8 +2723,26 @@ export class CallCollectedState {
           this.pendingPhoneReadbackConfirm = formatted;
           this.phoneCaptureNeedsReadback = true;
           newlyCaptured.push('phone');
-        } else if (chunkDigits.length >= 4 && chunkDigits.length <= 9) {
-          // Save valid leading prefix (4..9 digits, e.g., 5+5 or 8+2) so we ask ONLY for the missing digits.
+        } else if (
+          this.pendingPhoneFragment.length >= 3 &&
+          chunkDigits.length >= 1 &&
+          this.pendingPhoneFragment.length + chunkDigits.length <= 9 &&
+          /^(?:91|0)?[6-9]/.test(combinedRaw)
+        ) {
+          // Stitch multi-part fragments (e.g. 5+3, 3+4) so we ask ONLY for remaining digits!
+          this.pendingPhoneFragment = combinedRaw;
+          this.phoneFailedAttempts += 1;
+          rejectedFields.push({
+            field: 'phone',
+            reason: `partial_phone_prefix_${this.pendingPhoneFragment.length}`,
+            raw: this.pendingPhoneFragment,
+          });
+        } else if (
+          chunkDigits.length >= 3 &&
+          chunkDigits.length <= 9 &&
+          /^(?:91|0)?[6-9]/.test(chunkDigits)
+        ) {
+          // Save valid leading prefix (3..9 digits, e.g., 5+5 or 8+2) so we ask ONLY for the missing digits.
           // If a stale fragment couldn't combine to 10 digits (e.g., 8- or 9-digit mistake followed by a fresh
           // 5-digit restart), replace the stale fragment with the new prefix instead of discarding it.
           this.pendingPhoneFragment = chunkDigits;
@@ -2552,7 +2883,30 @@ export class CallCollectedState {
       newlyCaptured.push('doctor_name');
     }
 
-    // 6. Service / Problem (keep BOTH problems when caller mentions two; NEVER mistake confirmations, line checks, or off-task narration for a health concern!)
+    // 6. Service / Problem (store ONLY short clean symptom/problem; NEVER name, age, phone, date, or transcript dumps!)
+    const knownPatientName = (this.details.name || this.earlierCallerName || '').trim();
+    // Self-heal: if an earlier turn somehow left patient name or a 10-digit phone in `service`, clear it so we re-ask cleanly.
+    if (
+      this.details.service &&
+      isServiceContaminatedWithPersonalData(this.details.service, knownPatientName)
+    ) {
+      const resanitized = extractCleanServiceText(this.details.service, {
+        patientName: knownPatientName,
+        currentField: 'service',
+      });
+      if (resanitized) {
+        this.details.service = resanitized;
+      } else {
+        this.details.service = '';
+        this.lockedFields.delete('service');
+        rejectedFields.push({
+          field: 'service',
+          reason: 'personal_data_in_problem',
+          raw: 'cleared_contaminated_service',
+        });
+      }
+    }
+
     const hasSymptomCue = SYMPTOM_OR_SERVICE_CUE.test(text);
     const hasOffTaskMetaOrTestCue =
       /\b(?:assistant|ai|bot|robot|system|software|agent|model|mic|microphone|speaker|audio|voice|sound|volume|network|internet|connection|server|screen|laptop|phone\s+check|test|testing|demo|sample|trial|bla|blah|script|prompt|repeat|wrong|galti|sahi\s+se|samjho|samajh|suno|sun\s+rahe|bol\s+rahi|bol\s+raha|pooch\s+rahi|number\s+note|naam\s+note|confirm\s+karo|save\s+karo|record|recording)\b|(?:असिस्टेंट|एआई|बॉट|सिस्टम|माइक|आवाज़|आवाज|नेटवर्क|टेस्ट|टेस्टिंग|डेमो|ब्ला|गलत|गलती|सही\s+से|समझो|समझना|समझनी|सुनो|सुन\s+रही|बोल\s+रही|बोल\s+रहा|पूछ\s+रही|नंबर\s+नोट|नाम\s+नोट|कन्फर्म\s+करो|रिकॉर्ड|रिकॉर्डिंग|तुम्हें\s+अभी|तुम\s+मेरी|मेरी\s+बात)/iu.test(
@@ -2568,19 +2922,20 @@ export class CallCollectedState {
           currentField === 'service' &&
           wordCountForService >= 2 &&
           wordCountForService <= 8 &&
-          !isValidPhone(extractSpokenPhoneDigits(text))));
+          !isValidPhone(extractSpokenPhoneDigits(text)) &&
+          !PERSONAL_DATA_INTRO_CUE.test(text)));
 
     if (
       (!this.lockedFields.has('service') || isCorrection || hasSymptomCue) &&
       isLikelyServiceAnswer
     ) {
-      const cleanedService = text
-        .replace(/^(?:haan|han|yes|ji|actually|mujhe|mere\s+ko|i\s+need|i\s+want|i\s+have|मुझे|हाँ|जी)[,\s]+/iu, '')
-        .replace(/\s+(?:karana\s+hai|karwana\s+hai|chahiye|hai|कराना\s+है|करवाना\s+है|है)[.!?।]*$/iu, '')
-        .trim();
+      const cleanedService = extractCleanServiceText(text, {
+        patientName: knownPatientName,
+        currentField,
+      });
       if (cleanedService.length >= 3) {
         const prev = this.details.service.trim();
-        let nextSvc = cleanedService.slice(0, 220);
+        let nextSvc = cleanedService.slice(0, 80);
         // If caller already named one problem and adds a second problem without rejecting the first,
         // keep BOTH in `details.service` instead of dropping either half!
         if (
@@ -2591,7 +2946,7 @@ export class CallCollectedState {
           !nextSvc.toLowerCase().includes(prev.toLowerCase()) &&
           currentField !== 'confirm'
         ) {
-          nextSvc = `${prev}; ${nextSvc}`.slice(0, 220);
+          nextSvc = `${prev}; ${nextSvc}`.slice(0, 80);
         }
         const changedAfterLock = Boolean(
           prev && prev !== nextSvc && this.lockedFields.has('service')
@@ -2606,7 +2961,29 @@ export class CallCollectedState {
             newValue: nextSvc,
           });
         }
+      } else if (
+        currentField === 'service' &&
+        !this.details.service &&
+        (isServiceContaminatedWithPersonalData(text, knownPatientName) ||
+          PERSONAL_DATA_INTRO_CUE.test(text))
+      ) {
+        rejectedFields.push({
+          field: 'service',
+          reason: 'personal_data_in_problem',
+          raw: text.slice(0, 60),
+        });
       }
+    } else if (
+      currentField === 'service' &&
+      !this.details.service &&
+      (isServiceContaminatedWithPersonalData(text, knownPatientName) ||
+        PERSONAL_DATA_INTRO_CUE.test(text))
+    ) {
+      rejectedFields.push({
+        field: 'service',
+        reason: 'personal_data_in_problem',
+        raw: text.slice(0, 60),
+      });
     }
 
     // 7. Date — resolve relative/Hindi/calendar dates; validate real FUTURE YYYY-MM-DD
@@ -2633,11 +3010,27 @@ export class CallCollectedState {
       !rawResolvedDate &&
       currentField === 'date' &&
       !this.details.date &&
-      SYMPTOM_OR_SERVICE_CUE.test(text)
+      hasImpossibleCalendarDateMention(text, now)
     ) {
       rejectedFields.push({
         field: 'date',
-        reason: 'symptom_text_at_date_step',
+        reason: 'invalid_date_rejected',
+        raw: text.slice(0, 80),
+      });
+    } else if (
+      !rawResolvedDate &&
+      currentField === 'date' &&
+      !this.details.date &&
+      (SYMPTOM_OR_SERVICE_CUE.test(text) ||
+        PERSONAL_DATA_INTRO_CUE.test(text) ||
+        (this.details.name.trim().length >= 3 &&
+          text.toLowerCase().includes(this.details.name.trim().toLowerCase())))
+    ) {
+      rejectedFields.push({
+        field: 'date',
+        reason: SYMPTOM_OR_SERVICE_CUE.test(text)
+          ? 'symptom_text_at_date_step'
+          : 'invalid_date_rejected',
         raw: text.slice(0, 80),
       });
     }
@@ -2692,42 +3085,54 @@ export class CallCollectedState {
           pending.kind
         );
         if (clarified) {
-          resolvedTime = clarified.canonicalTime;
-          const hadPreviousTime = Boolean(this.details.time);
-          const isDifferentTime =
-            resolvedTime.toLowerCase() !== this.details.time.toLowerCase();
-          if (!hadPreviousTime || isDifferentTime) {
-            const prev = this.details.time;
-            if (hadPreviousTime && isDifferentTime && shouldLock) {
-              scheduleChangedAfterLock = true;
-              volunteeredChanges.push({
-                field: 'time',
-                previousValue: prev,
-                newValue: resolvedTime,
-              });
-            }
-            this.details.time = resolvedTime;
+          if (isNightTimeForOpd(clarified.canonicalTime)) {
             if (shouldLock) {
+              this.pendingTimeClarification = null;
+            }
+            rejectedFields.push({
+              field: 'time',
+              reason: 'night_time_rejected',
+              raw: clarified.canonicalTime,
+            });
+          } else {
+            resolvedTime = clarified.canonicalTime;
+            const hadPreviousTime = Boolean(this.details.time);
+            const isDifferentTime =
+              resolvedTime.toLowerCase() !== this.details.time.toLowerCase();
+            if (!hadPreviousTime || isDifferentTime) {
+              const prev = this.details.time;
+              if (hadPreviousTime && isDifferentTime && shouldLock) {
+                scheduleChangedAfterLock = true;
+                volunteeredChanges.push({
+                  field: 'time',
+                  previousValue: prev,
+                  newValue: resolvedTime,
+                });
+              }
+              this.details.time = resolvedTime;
+              if (shouldLock) {
+                this.pendingTimeClarification = null;
+                this.lockedFields.add('time');
+              }
+              newlyCaptured.push('time');
+            } else if (shouldLock) {
               this.pendingTimeClarification = null;
               this.lockedFields.add('time');
             }
-            newlyCaptured.push('time');
-          } else if (shouldLock) {
-            this.pendingTimeClarification = null;
-            this.lockedFields.add('time');
           }
         }
       } else {
         // 8b. Fresh time parsing via unified Hindi time parser
         const parsedTime = parseHindiTime(text);
         if (parsedTime.status === 'ambiguous_noon_midnight') {
-          // NEVER silently store "12:00 AM" for bare "12 baje" — ask one short clarification!
+          // NEVER silently store "12:00 AM" for bare "12 baje" or "11:00 PM" for bare "11 baje" — ask one short clarification!
           if (shouldLock) {
             this.pendingTimeClarification = {
-              kind: 'ambiguous_12',
+              kind: parsedTime.ambiguityKind === 'am_pm' ? 'ambiguous_11' : 'ambiguous_12',
               hour: parsedTime.hour ?? 12,
               minute: parsedTime.minute ?? 0,
-              questionHi: parsedTime.clarificationHi || 'Dopahar ke 12 baje, ya raat ke?',
+              questionHi:
+                parsedTime.clarificationHi || 'Dopahar ke 12 baje, ya raat ke?',
               questionEn:
                 parsedTime.clarificationEn || 'Do you mean 12 noon or 12 midnight?',
             };
@@ -2755,6 +3160,13 @@ export class CallCollectedState {
                 questionEn,
               };
             }
+          } else if (isNightTimeForOpd(parsedTime.canonicalTime)) {
+            // Clinic OPD slots only — never save late-night times (e.g. 10:00 PM, 11:00 PM, 6:00 AM)
+            rejectedFields.push({
+              field: 'time',
+              reason: 'night_time_rejected',
+              raw: parsedTime.canonicalTime,
+            });
           } else {
             resolvedTime = parsedTime.canonicalTime;
             const hadPreviousTime = Boolean(this.details.time);
@@ -2809,13 +3221,13 @@ export class CallCollectedState {
           ((Boolean(resolvedTime) &&
             !newlyCaptured.includes('time') &&
             (hasAffirmativeWord ||
-              /\b(?:ok|okay|sahi|theek|thik|yes|haan|han|ji|bilkul|pakka|final|done)\b|(?:सही|ठीक|हाँ|हां|जी|बिल्कुल|बिलकुल|पक्का|फाइनल|डन|ओके)/iu.test(
+              /\b(?:ok|okay|sahi|theek|thik|yes|haan|han|ji|bilkul|pakka|final|done|chalega|achha|accha)\b|(?:सही|ठीक|हाँ|हां|जी|बिल्कुल|बिलकुल|पक्का|फाइनल|डन|ओके|अच्छा|चलेगा)/iu.test(
                 text
               ))) ||
             (Boolean(resolvedDate) &&
               !newlyCaptured.includes('date') &&
               (hasAffirmativeWord ||
-                /\b(?:ok|okay|sahi|theek|thik|yes|haan|han|ji|bilkul|pakka|final|done)\b|(?:सही|ठीक|हाँ|हां|जी|बिल्कुल|बिलकुल|पक्का|फाइनल|डन|ओके)/iu.test(
+                /\b(?:ok|okay|sahi|theek|thik|yes|haan|han|ji|bilkul|pakka|final|done|chalega|achha|accha)\b|(?:सही|ठीक|हाँ|हां|जी|बिल्कुल|बिलकुल|पक्का|फाइनल|डन|ओके|अच्छा|चलेगा)/iu.test(
                   text
                 )))))) &&
       volunteeredChanges.length === 0

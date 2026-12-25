@@ -6,13 +6,7 @@ import type {
 } from '../../shared/types.ts';
 import { INACTIVITY_CLOSING_LINE } from './inactivityWatchdog.ts';
 import { formatEmergencyNumberDigitByDigit } from './emergencyDetector.ts';
-
-function formatIsoDate(date: Date): string {
-  const year = date.getFullYear();
-  const month = String(date.getMonth() + 1).padStart(2, '0');
-  const day = String(date.getDate()).padStart(2, '0');
-  return `${year}-${month}-${day}`;
-}
+import { formatRelativeDates, getIstDateParts } from './detailExtractor.ts';
 
 export function getSpokenHospitalName(settings: HospitalSettings): string {
   return settings.hospital_name.trim() || 'our hospital';
@@ -37,14 +31,12 @@ export function buildSystemInstruction(
   const hospitalType = settings.hospital_type.trim() || 'Hospital';
   const greeting = buildHospitalGreeting(settings);
 
-  const todayIso = formatIsoDate(now);
-  const tomorrow = new Date(now);
-  tomorrow.setDate(tomorrow.getDate() + 1);
-  const tomorrowIso = formatIsoDate(tomorrow);
-  const dayAfter = new Date(now);
-  dayAfter.setDate(dayAfter.getDate() + 2);
-  const dayAfterIso = formatIsoDate(dayAfter);
-  const todayWeekday = now.toLocaleDateString('en-IN', { weekday: 'long' });
+  const relDates = formatRelativeDates(now);
+  const istParts = getIstDateParts(now);
+  const todayIso = relDates.todayIso;
+  const tomorrowIso = relDates.tomorrowIso;
+  const dayAfterIso = relDates.dayAfterIso;
+  const todayWeekday = istParts.weekday;
   const emergencyNumber = (settings.emergencyNumber || '').trim();
   const emergencyDigitsSlow = emergencyNumber
     ? formatEmergencyNumberDigitByDigit(emergencyNumber)
@@ -142,11 +134,11 @@ export function buildSystemInstruction(
     `  NEVER guess or make up an answer.`,
     `- Call tools immediately and silently without saying filler phrases like "Ek second" beforehand — wait for the tool response and then speak your complete, helpful answer cleanly.`,
     ``,
-    `CALENDAR REFERENCE FOR RELATIVE DATES:`,
-    `- Today: ${todayIso} (${todayWeekday})`,
-    `- Tomorrow ("kal" / "कल"): ${tomorrowIso}`,
-    `- Day after tomorrow ("parso" / "परसों"): ${dayAfterIso}`,
-    `- Always pass dates to tools in strict YYYY-MM-DD format and speak dates clearly to the caller (e.g., "17 December").`,
+    `CALENDAR REFERENCE FOR RELATIVE DATES (Asia/Kolkata / IST):`,
+    `- Today: ${relDates.todayReadable} (${todayIso}, ${todayWeekday})`,
+    `- Tomorrow ("kal" / "कल"): ${relDates.tomorrowReadable} (${tomorrowIso})`,
+    `- Day after tomorrow ("parso" / "परसों"): ${relDates.dayAfterReadable} (${dayAfterIso})`,
+    `- Always pass dates to tools in strict YYYY-MM-DD format with the correct current or next year, and speak dates back with the weekday and year (e.g., "${relDates.tomorrowReadable}").`,
     ``,
     `EMERGENCY DETECTION & SAFETY (HIGHEST PRIORITY — OVERRIDES BOOKING FLOW):`,
     `- At ANY point in the call — even mid-booking or when calling for someone else — if the caller describes ANY life-threatening or time-critical emergency (judge by meaning, not only exact keywords), STOP the booking flow immediately.`,
@@ -184,7 +176,9 @@ export function buildSystemInstruction(
     `  * "dopahar ke 12 baje" / "12 baje dopahar" / "noon" = 12:00 PM (NEVER 12:00 AM).`,
     `  * "raat ke 12 baje" / "aadhi raat" / "midnight" = 12:00 AM.`,
     `  * "subah" = AM; "dopahar" = PM (12:00 PM to 4:00 PM); "shaam" = PM; "raat" = PM (8:00 PM to 11:00 PM), unless the caller explicitly says otherwise.`,
+    `- If the caller says bare "11 baje" with no AM/PM cue, ask: "Subah 11 baje ya raat 11 baje?" (English: "Do you mean 11:00 AM or 11:00 PM?").`,
     `- If the caller says bare "12 baje" with no morning/afternoon/night qualifier, NEVER silently store 12:00 AM — ask one short clarification: "Dopahar ke 12 baje, ya raat ke?" (in English: "Do you mean 12 noon or 12 midnight?") and wait for their answer.`,
+    `- Clinic OPD slots only: NEVER book late-night times (9:01 PM to 6:59 AM, including 11:00 PM or 12:00 AM). If a caller asks for a night time, politely ask for a daytime clinic slot.`,
     `- If a captured appointment time falls between 12:00 AM and 5:59 AM for a normal clinic booking, confirm it in words first (e.g., "Dopahar ke baarah baje?") before moving to the final summary.`,
     `- Always read back the exact stored time in matching clear words during confirmation (e.g., for 12:00 PM say "dopahar ke baarah baje"; for 5:00 PM say "shaam ke paanch baje") so spoken time and saved time ALWAYS match.`,
     ``,
@@ -226,10 +220,9 @@ export function buildFollowupSystemInstruction(
   now = new Date()
 ): string {
   const hospitalName = getSpokenHospitalName(settings);
-  const todayIso = formatIsoDate(now);
-  const tomorrow = new Date(now);
-  tomorrow.setDate(tomorrow.getDate() + 1);
-  const tomorrowIso = formatIsoDate(tomorrow);
+  const relDates = formatRelativeDates(now);
+  const todayIso = relDates.todayIso;
+  const tomorrowIso = relDates.tomorrowIso;
 
   return [
     `ROLE & CONTEXT:`,

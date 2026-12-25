@@ -758,7 +758,7 @@ export class ConversationController {
    */
   syncDetails(
     details: CollectedDetails,
-    holdPhoneForReadback = Boolean(this.guardContext?.pendingPhoneReadbackConfirm?.trim())
+    holdPhoneForReadback = false
   ): void {
     let nextField = getNextMissingField(details, this.greetingCompleted);
     if (nextField !== 'greeting') {

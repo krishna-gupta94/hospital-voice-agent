@@ -8,6 +8,7 @@ import {
 } from './collectedState.ts';
 import {
   formatReadableCalendarDate,
+  formatReadableCalendarDateWithWeekday,
   isFullName,
   isValidPhone,
   isValidRealIsoDate,
@@ -206,7 +207,7 @@ export function buildExactStateReadbackLine(
       : `आपका मोबाइल नंबर ${digits} है।`;
   }
   if (kind === 'date' && isValidRealIsoDate(details.date.trim())) {
-    const readable = formatReadableCalendarDate(details.date.trim());
+    const readable = formatReadableCalendarDateWithWeekday(details.date.trim());
     return language === 'english'
       ? `Your appointment date is ${readable}.`
       : `आपकी अपॉइंटमेंट की तारीख़ ${readable} है।`;
@@ -701,7 +702,17 @@ export function validateOutboundSpeech(
           detail: `Spoke date "${mentionedDate}" while collectedState.date is empty`,
         };
       }
-      if (!allowedDates.has(mentionedDate)) {
+      const hasExplicitYear = /\b20\d{2}\b/.test(text);
+      const isExistingBookingReadback =
+        input.details.intent === 'reschedule' ||
+        input.details.intent === 'cancel' ||
+        input.details.intent === 'inquiry';
+      const mentionedMonthDay = mentionedDate.slice(5);
+      const matchesExistingBookingMonthDay =
+        isExistingBookingReadback &&
+        !hasExplicitYear &&
+        Array.from(allowedDates).some((d) => d.slice(5) === mentionedMonthDay);
+      if (!allowedDates.has(mentionedDate) && !matchesExistingBookingMonthDay) {
         const allReadyForConfirm =
           input.currentStep === 'confirm' &&
           !input.pendingTimeClarification &&

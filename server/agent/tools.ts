@@ -14,6 +14,7 @@ import type { BookingSyncHook } from '../integrations/sync/syncHook.ts';
 import { getSpokenHospitalName } from './systemPrompt.ts';
 import {
   formatReadableCalendarDate,
+  formatReadableCalendarDateWithWeekday,
   isFullName,
   isValidFutureIsoDate,
   isValidPhone,
@@ -23,10 +24,64 @@ import {
 } from './detailExtractor.ts';
 import {
   buildConfirmationSummary,
+  buildSpokenConfirmationSummary,
   cleanPersonName,
+  extractCleanServiceText,
   formatSpokenAppointmentNumber,
+  isServiceContaminatedWithPersonalData,
   resolveDateFromSpeech,
 } from './collectedState.ts';
+
+export interface ExistingBookingSummaryForSpeech {
+  id?: string | null;
+  doctor_name?: string | null;
+  appointment_date?: string | null;
+  appointment_time?: string | null;
+}
+
+/**
+ * Builds a clear spoken double-booking explanation reading existing doctor, date,
+ * and time (plus optional ID) and explicitly offering reschedule, cancel, or keep.
+ */
+export function buildDoubleBookingMessage(
+  existing: ExistingBookingSummaryForSpeech | null | undefined,
+  language: 'hindi' | 'english' = 'hindi'
+): string {
+  const idPart = existing?.id ? ` (ID ${existing.id})` : '';
+  const doctorPart = existing?.doctor_name?.trim() || '';
+  const datePart = existing?.appointment_date?.trim()
+    ? formatReadableCalendarDate(existing.appointment_date.trim())
+    : '';
+  const timePart = existing?.appointment_time?.trim()
+    ? language === 'english'
+      ? formatSpokenTimeEnglish(existing.appointment_time.trim())
+      : formatSpokenTimeHindi(existing.appointment_time.trim())
+    : '';
+
+  if (language === 'english') {
+    const details = [
+      doctorPart ? `with ${doctorPart}` : '',
+      datePart ? `on ${datePart}` : '',
+      timePart ? `at ${timePart}` : '',
+    ]
+      .filter(Boolean)
+      .join(' ');
+    return details
+      ? `An appointment already exists for this phone number ${details}${idPart}. Would you like to reschedule it, cancel it, or keep it as is?`
+      : `An appointment already exists for this phone number${idPart}. Would you like to reschedule it, cancel it, or keep it as is?`;
+  }
+
+  const details = [
+    doctorPart ? `${doctorPart} के साथ` : '',
+    datePart ? `${datePart} को` : '',
+    timePart ? timePart : '',
+  ]
+    .filter(Boolean)
+    .join(', ');
+  return details
+    ? `इस मोबाइल नंबर से पहले से एक अपॉइंटमेंट बुक है: ${details}${idPart}। क्या आप इसे बदलना (रीशेड्यूल) चाहते हैं, रद्द करना चाहते हैं, या यही रखना चाहते हैं?`
+    : `इस मोबाइल नंबर से पहले से एक अपॉइंटमेंट बुक है${idPart}। क्या आप इसे बदलना (रीशेड्यूल) चाहते हैं, रद्द करना चाहते हैं, या यही रखना चाहते हैं?`;
+}
 import {
   findNearestAlternativeDoctors,
   matchActiveDoctorsByProblems,
@@ -36,6 +91,7 @@ import { normalizeDateKey, normalizeSlotTimeKey } from '../storage/slotUtils.ts'
 import {
   formatSpokenTimeEnglish,
   formatSpokenTimeHindi,
+  isNightTimeForOpd,
   parseHindiTime,
 } from './hindiTimeParser.ts';
 import {
@@ -321,18 +377,28 @@ export async function executeAgentTool(
     }
 
     case 'get_doctors_for_problem': {
-      const problem = String(
+      const rawProblem = String(
         args.problem_or_specialization ?? args.problem ?? ''
       ).trim();
+      const callerName = ctx.getDetails().name;
+      const cleanedProblem = extractCleanServiceText(rawProblem, {
+        patientName: callerName,
+        currentField: 'service',
+      });
+      const problem =
+        cleanedProblem ||
+        (isServiceContaminatedWithPersonalData(rawProblem, callerName)
+          ? ''
+          : rawProblem);
 
       if (!problem) {
         return {
           response: {
             ok: false,
             error:
-              'Please specify the health problem or specialization to match against active doctors.',
+              'Please specify only the health problem or symptom (never patient name or phone number) to match against active doctors.',
           },
-          summary: 'Doctor lookup required a problem or specialization',
+          summary: 'Doctor lookup required a clean problem or specialization',
           bookingsChanged: false,
           cached: cachedWarm,
         };
@@ -561,15 +627,43 @@ export async function executeAgentTool(
       const age = parseAge(args.age as string | number);
       const phoneRaw = String(args.phone || '').trim();
       const normalizedPhoneArg = normalizePhoneDigits(phoneRaw);
-      const service = String(args.service || '').trim();
+      const rawService = String(args.service || '').trim();
+      const serviceCleaned = extractCleanServiceText(rawService, {
+        patientName: captured.name || name,
+        currentField: 'service',
+      });
+      const serviceContaminated =
+        isServiceContaminatedWithPersonalData(rawService, captured.name || name) ||
+        isServiceContaminatedWithPersonalData(captured.service, captured.name || name);
+      const service =
+        serviceCleaned || (serviceContaminated ? '' : rawService);
+      if (serviceContaminated && !service) {
+        ctx.setDetails({ ...captured, service: '' });
+        return {
+          response: {
+            ok: false,
+            do_not_confirm: true,
+            stop_retrying: true,
+            blocked_reason: 'invalid_problem_field',
+            spoken_message_hi: 'आपको किस परेशानी या तकलीफ़ के लिए अपॉइंटमेंट चाहिए?',
+            spoken_message_en: 'What health problem or symptom do you need the appointment for?',
+            error:
+              'SAVE BLOCKED: Problem/service field contained personal data (patient name or phone number). Clear it and ask the caller only for their health problem/symptom.',
+          },
+          summary: 'Blocked save_booking: problem/service field contained personal data',
+          bookingsChanged: false,
+          cached: true,
+        };
+      }
       const doctorName = String(
         args.doctor_name ?? captured.doctor_name ?? ''
       ).trim();
+      const nowForTool = ctx.now ?? new Date();
       const rawDate = String(args.date || '').trim();
       const resolvedDate =
         /^\d{4}-\d{2}-\d{2}$/.test(rawDate)
           ? rawDate
-          : (resolveDateFromSpeech(rawDate) ?? rawDate);
+          : (resolveDateFromSpeech(rawDate, nowForTool) ?? rawDate);
       const date = resolvedDate.trim();
       const rawTime = String(args.time || '').trim();
       const parsedTimeArg = parseHindiTime(rawTime);
@@ -591,22 +685,33 @@ export async function executeAgentTool(
           .some(
             (e) =>
               e.speaker === 'caller' &&
-              /\b(?:new\s+appointment|naya\s+appointment|nayi\s+appointment|book\s+(?:a\s+)?new|ek\s+aur\s+appointment|another\s+appointment)\b|(?:नया\s+अपॉइंटमेंट|नई\s+अपॉइंटमेंट|नया\s+पर्चा|एक\s+और\s+अपॉइंटमेंट)/iu.test(
+              /\b(?:new\s+appointment|naya\s+appointment|nayi\s+appointment|book\s+(?:a\s+)?new|ek\s+aur\s+appointment|another\s+appointment|cancel\s+rehne\s+do|chhodo|skip\s+cancel|nahi\s+cancel|cancel\s+mat)\b|(?:नया\s+अपॉइंटमेंट|नई\s+अपॉइंटमेंट|नया\s+पर्चा|एक\s+और\s+अपॉइंटमेंट|कैंसल\s+रहने\s+दो|छोड़ो|कैंसल\s+मत)/iu.test(
                 e.text
               )
           );
         if (!callerAskedForBrandNew) {
+          const spokenHi =
+            captured.intent === 'reschedule'
+              ? 'पहले आपकी पिछली अपॉइंटमेंट रीशेड्यूल करनी होगी, या आप चाहें तो इसे छोड़कर नई बुकिंग कर सकती हूँ। आप क्या करना चाहेंगे?'
+              : 'पहले आपकी पिछली अपॉइंटमेंट कैंसल करनी होगी, फिर नई बुकिंग करूँगी। या आप चाहें तो कैंसल छोड़कर नई बुकिंग कर सकती हूँ।';
+          const spokenEn =
+            captured.intent === 'reschedule'
+              ? 'We should finish rescheduling your existing appointment first, or we can skip it and book a new one. Which would you prefer?'
+              : 'We should complete cancelling your existing appointment first before making a new booking, or we can skip cancelling and book a new one.';
           return {
             response: {
               ok: false,
               do_not_confirm: true,
               do_not_retry_save: true,
+              stop_retrying: true,
               blocked_reason: 'wrong_tool_for_existing_booking_intent',
               intent: captured.intent,
+              spoken_message_hi: spokenHi,
+              spoken_message_en: spokenEn,
               error:
                 captured.intent === 'reschedule'
-                  ? 'SAVE BLOCKED: Do NOT retry save_booking yet. Finish the pending reschedule first using find_booking/update_booking, or confirm with the caller in Hindi if they want to abandon it and book a new appointment.'
-                  : 'SAVE BLOCKED: Do NOT retry save_booking yet. Complete the pending cancellation first using find_booking/cancel_booking, and tell the caller clearly in Hindi: "पहले आपकी पिछली अपॉइंटमेंट कैंसल करनी होगी, फिर नई बुकिंग करूँगी।"',
+                  ? `SAVE BLOCKED: Do NOT retry save_booking yet. Finish the pending reschedule first using find_booking/update_booking, or ask the caller: "${spokenHi}"`
+                  : `SAVE BLOCKED: Do NOT retry save_booking yet. Complete the pending cancellation first using find_booking/cancel_booking, and tell the caller clearly in Hindi: "${spokenHi}"`,
             },
             summary: `Blocked save_booking during ${captured.intent} flow (must use ${captured.intent === 'reschedule' ? 'update_booking' : 'cancel_booking'})`,
             bookingsChanged: false,
@@ -647,6 +752,8 @@ export async function executeAgentTool(
         }
 
         const summaryToConfirm = buildConfirmationSummary(captured);
+        const spokenSummaryHi = buildSpokenConfirmationSummary(captured, 'hindi');
+        const spokenSummaryEn = buildSpokenConfirmationSummary(captured, 'english');
 
         if (ctx.isReconfirmationRequired?.()) {
           return {
@@ -655,6 +762,8 @@ export async function executeAgentTool(
               do_not_confirm: true,
               blocked_reason: 'reconfirmation_required',
               summary_to_confirm: summaryToConfirm,
+              spoken_message_hi: spokenSummaryHi,
+              spoken_message_en: spokenSummaryEn,
               error: `SAVE BLOCKED: Caller updated the appointment details (${summaryToConfirm}). Read back this updated summary and get explicit yes/haan before calling save_booking.`,
             },
             summary: `Blocked save_booking: updated schedule requires caller re-confirmation (${captured.date} ${captured.time})`,
@@ -672,6 +781,8 @@ export async function executeAgentTool(
               blocked_reason: 'phone_mismatch',
               expected_phone: captured.phone,
               summary_to_confirm: summaryToConfirm,
+              spoken_message_hi: `मेरे पास आपका नंबर ${captured.phone} दर्ज है। क्या यही नंबर सही है?`,
+              spoken_message_en: `I have your number as ${captured.phone}. Is that correct?`,
               error: `SAVE BLOCKED: Phone "${phoneRaw}" does not match the 10-digit phone confirmed in THIS call ("${captured.phone}"). Never substitute a previous booking's phone or garbled digits — use "${capturedPhoneDigits}" only.`,
             },
             summary: `Blocked save_booking: phone mismatch (got "${phoneRaw}", expected "${capturedPhoneDigits}")`,
@@ -689,6 +800,8 @@ export async function executeAgentTool(
               blocked_reason: 'age_mismatch',
               expected_age: capturedAge,
               summary_to_confirm: summaryToConfirm,
+              spoken_message_hi: `मेरे पास आपकी उम्र ${capturedAge} साल दर्ज है। क्या यह सही है?`,
+              spoken_message_en: `I have your age as ${capturedAge}. Is that correct?`,
               error: `SAVE BLOCKED: Age "${String(args.age ?? '')}" does not match the age stated in THIS call (${capturedAge}). Never copy age from a previous booking.`,
             },
             summary: `Blocked save_booking: age mismatch (got ${String(args.age ?? '')}, expected ${capturedAge})`,
@@ -710,6 +823,8 @@ export async function executeAgentTool(
               blocked_reason: 'doctor_mismatch',
               expected_doctor: capturedDoctor,
               summary_to_confirm: summaryToConfirm,
+              spoken_message_hi: `मेरे पास डॉक्टर ${capturedDoctor} दर्ज हैं। क्या आप उन्हीं से अपॉइंटमेंट चाहते हैं?`,
+              spoken_message_en: `I have ${capturedDoctor} selected. Would you like to book with them?`,
               error: `SAVE BLOCKED: Doctor "${doctorName}" does not match "${capturedDoctor}" chosen in THIS call. Never copy a doctor from a previous booking.`,
             },
             summary: `Blocked save_booking: doctor mismatch (got "${doctorName}", expected "${capturedDoctor}")`,
@@ -719,15 +834,18 @@ export async function executeAgentTool(
         }
 
         if (normalizeDateKey(date) !== normalizeDateKey(captured.date)) {
+          const readableCapturedDate = formatReadableCalendarDate(captured.date);
           return {
             response: {
               ok: false,
               do_not_confirm: true,
               blocked_reason: 'date_mismatch',
               expected_date: captured.date,
-              expected_readable_date: formatReadableCalendarDate(captured.date),
+              expected_readable_date: readableCapturedDate,
               summary_to_confirm: summaryToConfirm,
-              error: `SAVE BLOCKED: Date "${date}" does not match the caller's latest date in THIS call (${captured.date} / ${formatReadableCalendarDate(captured.date)}). Re-confirm "${summaryToConfirm}" and save with "${captured.date}".`,
+              spoken_message_hi: `मेरे पास तारीख़ ${readableCapturedDate} दर्ज है। क्या यही तारीख़ सही है?`,
+              spoken_message_en: `I have the date as ${readableCapturedDate}. Is that correct?`,
+              error: `SAVE BLOCKED: Date "${date}" does not match the caller's latest date in THIS call (${captured.date} / ${readableCapturedDate}). Re-confirm "${summaryToConfirm}" and save with "${captured.date}".`,
             },
             summary: `Blocked save_booking: date mismatch (got "${date}", expected "${captured.date}")`,
             bookingsChanged: false,
@@ -736,6 +854,9 @@ export async function executeAgentTool(
         }
 
         if (normalizeSlotTimeKey(time) !== normalizeSlotTimeKey(captured.time)) {
+          const readableCapturedDate = formatReadableCalendarDate(captured.date);
+          const spokenTimeHi = formatSpokenTimeHindi(captured.time);
+          const spokenTimeEn = formatSpokenTimeEnglish(captured.time);
           return {
             response: {
               ok: false,
@@ -744,7 +865,9 @@ export async function executeAgentTool(
               blocked_reason: 'time_mismatch',
               expected_time: captured.time,
               summary_to_confirm: summaryToConfirm,
-              error: `SAVE BLOCKED: Time "${time}" does not match the caller's confirmed time in state ("${captured.time}"). Do NOT retry with a different time — speak "${captured.time}" once and ask the caller in Hindi if they accept "${captured.time}".`,
+              spoken_message_hi: `समय की पुष्टि कर लेते हैं: ${captured.doctor_name ? `${captured.doctor_name} के साथ ` : ''}${readableCapturedDate} को ${spokenTimeHi}। क्या यह समय सही है?`,
+              spoken_message_en: `Let me confirm the exact slot: ${captured.doctor_name ? `with ${captured.doctor_name} ` : ''}on ${readableCapturedDate} at ${spokenTimeEn}. Is that time right?`,
+              error: `SAVE BLOCKED: Time "${time}" does not match the caller's confirmed time in state ("${captured.time}"). Do NOT retry with a different time — speak "${spokenTimeHi}" once and ask the caller in Hindi if they accept it.`,
             },
             summary: `Blocked save_booking: time mismatch (got "${time}", expected "${captured.time}")`,
             bookingsChanged: false,
@@ -760,6 +883,8 @@ export async function executeAgentTool(
               do_not_confirm: true,
               blocked_reason: 'caller_confirmation_required',
               summary_to_confirm: summaryToConfirm,
+              spoken_message_hi: spokenSummaryHi,
+              spoken_message_en: spokenSummaryEn,
               error: `SAVE BLOCKED: Caller has NOT explicitly confirmed yet! First read the full summary (${summaryToConfirm}), ask "Kya ye jaankari sahi hai?", and WAIT for the caller's explicit "yes"/"haan" before calling save_booking.`,
             },
             summary: `Blocked save_booking: caller explicit confirmation required before saving (${summaryToConfirm})`,
@@ -810,15 +935,22 @@ export async function executeAgentTool(
         };
       }
 
-      if (!service || !isValidFutureIsoDate(date, ctx.now ?? new Date()) || !time) {
+      if (!service || !isValidFutureIsoDate(date, nowForTool) || !time) {
+        const badDate = Boolean(date && !isValidFutureIsoDate(date, nowForTool));
         return {
           response: {
             ok: false,
             do_not_confirm: true,
-            blocked_reason:
-              date && !isValidFutureIsoDate(date, ctx.now ?? new Date())
-                ? 'invalid_or_past_date'
-                : 'missing_required_fields',
+            stop_retrying: true,
+            blocked_reason: badDate
+              ? 'invalid_or_past_date'
+              : 'missing_required_fields',
+            spoken_message_hi: badDate
+              ? 'माफ़ कीजिए, यह तारीख़ बीत चुकी है या सही नहीं है। कृपया आज या आने वाली कोई तारीख़ बता दीजिए।'
+              : 'कृपया अपनी परेशानी, सही भविष्य की तारीख़ और समय बता दीजिए।',
+            spoken_message_en: badDate
+              ? 'Sorry, that date is in the past or invalid. Please tell me today or an upcoming date.'
+              : 'Please share your problem, a valid upcoming date, and preferred time.',
             error:
               'Service/problem, a real future calendar date (YYYY-MM-DD), and preferred time are all required before saving. Reject past dates or symptom text in the date field and ask the caller once for a valid future date.',
           },
@@ -842,6 +974,26 @@ export async function executeAgentTool(
           ? captured.time.trim()
           : time;
 
+      if (isNightTimeForOpd(authoritativeTime)) {
+        return {
+          response: {
+            ok: false,
+            do_not_confirm: true,
+            stop_retrying: true,
+            blocked_reason: 'night_time_not_allowed',
+            spoken_message_hi:
+              'माफ़ कीजिए, रात के समय OPD अपॉइंटमेंट उपलब्ध नहीं होती। कृपया सुबह या शाम के क्लिनिक समय का स्लॉट बताइए।',
+            spoken_message_en:
+              'Sorry, OPD appointments are not available at night. Please choose a daytime clinic slot.',
+            error:
+              'SAVE BLOCKED: Night times are not allowed for OPD appointments. Ask the caller for a daytime clinic slot (7:00 AM - 9:00 PM).',
+          },
+          summary: `Blocked save_booking: night time "${authoritativeTime}" is not valid for OPD`,
+          bookingsChanged: false,
+          cached: true,
+        };
+      }
+
       // HARD GUARD: prevent duplicate active booking for the same phone + date (even at a different slot!)
       if (
         enforceCurrentCallState &&
@@ -858,21 +1010,29 @@ export async function executeAgentTool(
             normalizeDateKey(b.appointment_date) === normalizeDateKey(date)
         );
         if (existingSameDay) {
+          const existingInfo = {
+            id: existingSameDay.id,
+            doctor_name: existingSameDay.doctor_name,
+            appointment_date: existingSameDay.appointment_date,
+            appointment_time: existingSameDay.appointment_time,
+          };
+          const spokenHi = buildDoubleBookingMessage(existingInfo, 'hindi');
+          const spokenEn = buildDoubleBookingMessage(existingInfo, 'english');
           return {
             response: {
               ok: false,
               conflict: true,
+              conflict_kind: 'same_phone_existing_booking',
               do_not_confirm: true,
               do_not_retry_save: true,
+              stop_retrying: true,
               blocked_reason: 'double_booking_conflict',
               existing_booking_id: existingSameDay.id,
-              existing_booking: {
-                id: existingSameDay.id,
-                doctor_name: existingSameDay.doctor_name,
-                appointment_date: existingSameDay.appointment_date,
-                appointment_time: existingSameDay.appointment_time,
-              },
-              error: `DOUBLE-BOOKING BLOCKED: An active appointment (${existingSameDay.id}) already exists for this phone number on ${existingSameDay.appointment_date} (${formatReadableCalendarDate(existingSameDay.appointment_date)}) at ${existingSameDay.appointment_time}. Do NOT retry save_booking — tell the caller in Hindi that an appointment already exists with ID ${existingSameDay.id}.`,
+              existing_booking: existingInfo,
+              options: ['reschedule', 'cancel', 'keep'],
+              spoken_message_hi: spokenHi,
+              spoken_message_en: spokenEn,
+              error: `DOUBLE-BOOKING BLOCKED: Do NOT retry save_booking. Speak this exact Hindi message to the caller right now: "${spokenHi}"`,
             },
             summary: `Blocked double-booking: existing appointment ${existingSameDay.id} for same phone on ${date}`,
             bookingsChanged: false,
@@ -938,6 +1098,8 @@ export async function executeAgentTool(
             next_open_date: nextOpenDate,
             readable_next_open_date: formatReadableCalendarDate(nextOpenDate),
             alternative_doctor_available_that_day: altDoctor?.doctor_name || null,
+            spoken_message_hi: msgHi,
+            spoken_message_en: msgEn,
             instruction: `CLOSED DAY BLOCK: Do NOT confirm or say booked. Speak plainly and offer the next open day. Hindi: "${msgHi}" English: "${msgEn}"`,
           },
           summary: `Blocked save_booking on ${closedCheck.scope}-closed date ${date} (next open: ${nextOpenDate})`,
@@ -988,6 +1150,9 @@ export async function executeAgentTool(
             ok: false,
             save_failed: true,
             do_not_confirm: true,
+            blocked_reason: 'save_failed',
+            spoken_message_hi: 'माफ़ कीजिए, अभी सिस्टम में अपॉइंटमेंट सेव नहीं हो पाई। हमारी रिसेप्शन टीम आपको थोड़ी देर में कॉल करके कन्फर्म कर देगी। धन्यवाद!',
+            spoken_message_en: 'I am sorry, the system could not save your appointment right now. Our reception team will call you back shortly to confirm. Thank you!',
             error: `SAVE FAILED AFTER RETRY (${errMsg}). DO NOT announce the appointment as booked or confirmed. Apologize politely, say the system could not save the appointment right now, and offer to try again or arrange a reception callback${callbackHint}.`,
           },
           summary: `save_booking failed after retry: ${errMsg}`,
@@ -998,17 +1163,48 @@ export async function executeAgentTool(
 
       if (result.conflict || !result.booking) {
         const conflict = result.conflict;
+        const isSamePhoneConflict = Boolean(
+          conflict &&
+            authoritativePhone &&
+            normalizePhoneDigits(conflict.phone || '') === authoritativePhone
+        );
+        const existingInfo = conflict
+          ? {
+              id: conflict.id,
+              doctor_name: conflict.doctor_name,
+              appointment_date: conflict.appointment_date,
+              appointment_time: conflict.appointment_time,
+            }
+          : null;
+        const spokenHi = isSamePhoneConflict
+          ? buildDoubleBookingMessage(existingInfo, 'hindi')
+          : conflict
+            ? `माफ़ कीजिए, ${conflict.doctor_name || hospitalName} का ${formatReadableCalendarDate(conflict.appointment_date)} को ${formatSpokenTimeHindi(conflict.appointment_time)} वाला स्लॉट पहले से बुक है। आप किस दूसरे समय या तारीख़ पर आना चाहेंगे?`
+            : 'माफ़ कीजिए, यह स्लॉट उपलब्ध नहीं है। आप किस दूसरे समय या तारीख़ पर आना चाहेंगे?';
+        const spokenEn = isSamePhoneConflict
+          ? buildDoubleBookingMessage(existingInfo, 'english')
+          : conflict
+            ? `Sorry, the slot with ${conflict.doctor_name || hospitalName} on ${formatReadableCalendarDate(conflict.appointment_date)} at ${formatSpokenTimeEnglish(conflict.appointment_time)} is already booked. What other date or time works for you?`
+            : 'Sorry, that time slot is unavailable. What other date or time would work for you?';
         return {
           response: {
             ok: false,
             conflict: true,
+            conflict_kind: isSamePhoneConflict
+              ? 'same_phone_existing_booking'
+              : 'doctor_slot_conflict',
             do_not_confirm: true,
             do_not_retry_save: true,
+            stop_retrying: true,
             blocked_reason: 'double_booking_conflict',
             existing_booking_id: conflict?.id ?? null,
-            error: conflict
-              ? `SLOT BLOCKED (double-booking prevented): ${conflict.doctor_name || hospitalName} already has an appointment (${conflict.id}) on ${conflict.appointment_date} (${formatReadableCalendarDate(conflict.appointment_date)}) at ${conflict.appointment_time}. DO NOT retry save_booking — tell the caller this appointment/slot is already booked${conflict.id ? ` (ID ${conflict.id})` : ''} and ask for another date or time.`
-              : 'SLOT BLOCKED: That appointment slot is unavailable. DO NOT retry save_booking — ask the caller for another preferred time.',
+            existing_booking: existingInfo,
+            options: isSamePhoneConflict
+              ? ['reschedule', 'cancel', 'keep']
+              : ['different_time', 'different_date'],
+            spoken_message_hi: spokenHi,
+            spoken_message_en: spokenEn,
+            error: `SLOT BLOCKED (double-booking prevented): DO NOT retry save_booking. Speak this exact Hindi message to the caller right now: "${spokenHi}"`,
           },
           summary: `Blocked double-booking on ${date} at ${authoritativeTime}${authoritativeDoctor ? ` (${authoritativeDoctor})` : ''}`,
           bookingsChanged: false,
@@ -1037,6 +1233,9 @@ export async function executeAgentTool(
       );
 
       const readableDate = formatReadableCalendarDate(created.appointment_date);
+      const readableDateWithWeekday = formatReadableCalendarDateWithWeekday(
+        created.appointment_date
+      );
       const spokenTimeHi = formatSpokenTimeHindi(created.appointment_time);
       const spokenTimeEn = formatSpokenTimeEnglish(created.appointment_time);
       const spokenNumberHi = formatSpokenAppointmentNumber(created.id, 'hindi');
@@ -1057,6 +1256,7 @@ export async function executeAgentTool(
             doctor_name: created.doctor_name,
             appointment_date: created.appointment_date,
             readable_date: readableDate,
+            readable_date_with_weekday: readableDateWithWeekday,
             appointment_time: created.appointment_time,
             spoken_time_hi: spokenTimeHi,
             spoken_time_en: spokenTimeEn,
@@ -1068,6 +1268,7 @@ export async function executeAgentTool(
             doctor_name: created.doctor_name,
             appointment_date: created.appointment_date,
             readable_date: readableDate,
+            readable_date_with_weekday: readableDateWithWeekday,
             appointment_time: created.appointment_time,
             spoken_time_hi: spokenTimeHi,
             spoken_time_en: spokenTimeEn,
@@ -1075,8 +1276,8 @@ export async function executeAgentTool(
             spoken_appointment_number_en: spokenNumberEn,
           },
           instruction: ctx.whatsappConfirmationEnabled
-            ? `Booking SAVED (${created.id}). Speak the final confirmation EXACTLY ONCE from these saved details only: ${created.patient_name}, ${created.doctor_name || hospitalName}, ${readableDate} at ${created.appointment_time} (Hindi: "${spokenTimeHi}", English: "${spokenTimeEn}"). Also speak the appointment number in simple words (${spokenNumberHi ? `"${spokenNumberHi}"` : created.id} / ${spokenNumberEn ? `"${spokenNumberEn}"` : created.id}). Then add this ONE line in Devanagari: "आपके नंबर पर WhatsApp पर confirmation भी भेज दिया जाएगा।" Then thank the caller and stop.`
-            : `Booking SAVED (${created.id}). Speak the final confirmation EXACTLY ONCE from these saved details only: ${created.patient_name}, ${created.doctor_name || hospitalName}, ${readableDate} at ${created.appointment_time} (Hindi: "${spokenTimeHi}", English: "${spokenTimeEn}"). Also speak the appointment number in simple words (${spokenNumberHi ? `"${spokenNumberHi}"` : created.id} / ${spokenNumberEn ? `"${spokenNumberEn}"` : created.id}). Do NOT promise any SMS or WhatsApp confirmation message. Then thank the caller and stop.`,
+            ? `Booking SAVED (${created.id}). Speak the final confirmation EXACTLY ONCE from these saved details only: ${created.patient_name}, ${created.doctor_name || hospitalName}, ${readableDateWithWeekday} at ${created.appointment_time} (Hindi: "${spokenTimeHi}", English: "${spokenTimeEn}"). Also speak the appointment number in simple words (${spokenNumberHi ? `"${spokenNumberHi}"` : created.id} / ${spokenNumberEn ? `"${spokenNumberEn}"` : created.id}). Then add this ONE line in Devanagari: "आपके नंबर पर WhatsApp पर confirmation भी भेज दिया जाएगा।" Then thank the caller and stop.`
+            : `Booking SAVED (${created.id}). Speak the final confirmation EXACTLY ONCE from these saved details only: ${created.patient_name}, ${created.doctor_name || hospitalName}, ${readableDateWithWeekday} at ${created.appointment_time} (Hindi: "${spokenTimeHi}", English: "${spokenTimeEn}"). Also speak the appointment number in simple words (${spokenNumberHi ? `"${spokenNumberHi}"` : created.id} / ${spokenNumberEn ? `"${spokenNumberEn}"` : created.id}). Do NOT promise any SMS or WhatsApp confirmation message. Then thank the caller and stop.`,
         },
         summary: `Saved booking ${created.id} for ${created.patient_name} (${created.appointment_date} at ${created.appointment_time})`,
         booking: created,
@@ -1256,10 +1457,11 @@ export async function executeAgentTool(
         }
       }
 
+      const nowForUpdate = ctx.now ?? new Date();
       const rawNewDate = String(args.new_date || '').trim();
       const newDate = /^\d{4}-\d{2}-\d{2}$/.test(rawNewDate)
         ? rawNewDate
-        : (resolveDateFromSpeech(rawNewDate) ?? rawNewDate).trim();
+        : (resolveDateFromSpeech(rawNewDate, nowForUpdate) ?? rawNewDate).trim();
       const rawNewTime = String(args.new_time || '').trim();
       const parsedNewTime = parseHindiTime(rawNewTime);
       const newTime =
@@ -1271,15 +1473,44 @@ export async function executeAgentTool(
           ? args.doctor_name.trim()
           : undefined;
 
-      if (!id || !/^\d{4}-\d{2}-\d{2}$/.test(newDate) || !newTime) {
+      if (!id || !isValidFutureIsoDate(newDate, nowForUpdate) || !newTime) {
+        const badNewDate = Boolean(newDate && !isValidFutureIsoDate(newDate, nowForUpdate));
         return {
           response: {
             ok: false,
             do_not_confirm: true,
+            stop_retrying: true,
+            blocked_reason: badNewDate ? 'invalid_or_past_date' : 'missing_required_fields',
+            spoken_message_hi: badNewDate
+              ? 'माफ़ कीजिए, यह तारीख़ बीत चुकी है या सही नहीं है। कृपया आज या आने वाली कोई तारीख़ बता दीजिए।'
+              : 'कृपया रीशेड्यूल के लिए सही भविष्य की तारीख़ और समय बता दीजिए।',
+            spoken_message_en: badNewDate
+              ? 'Sorry, that date is in the past or invalid. Please tell me today or an upcoming date.'
+              : 'Please provide a valid upcoming date and time to reschedule.',
             error:
-              'Booking id, a valid calendar new_date (YYYY-MM-DD), and new_time are required to reschedule.',
+              'Booking id, a valid future calendar new_date (YYYY-MM-DD), and new_time are required to reschedule.',
           },
-          summary: 'Validation: missing id, valid new_date, or new_time',
+          summary: 'Validation: missing id, valid future new_date, or new_time',
+          bookingsChanged: false,
+          cached: false,
+        };
+      }
+
+      if (isNightTimeForOpd(newTime)) {
+        return {
+          response: {
+            ok: false,
+            do_not_confirm: true,
+            stop_retrying: true,
+            blocked_reason: 'night_time_not_allowed',
+            spoken_message_hi:
+              'माफ़ कीजिए, रात के समय OPD अपॉइंटमेंट उपलब्ध नहीं होती। कृपया सुबह या शाम के क्लिनिक समय का स्लॉट बताइए।',
+            spoken_message_en:
+              'Sorry, OPD appointments are not available at night. Please choose a daytime clinic slot.',
+            error:
+              'RESCHEDULE BLOCKED: Night times are not allowed for OPD appointments. Ask the caller for a daytime clinic slot.',
+          },
+          summary: `Blocked update_booking: night time "${newTime}" is not valid for OPD`,
           bookingsChanged: false,
           cached: false,
         };

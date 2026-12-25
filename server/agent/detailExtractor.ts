@@ -46,6 +46,37 @@ export function formatPhoneDisplay(raw: string): string {
   return digits || raw.trim();
 }
 
+export const CLINIC_TIMEZONE = 'Asia/Kolkata';
+
+export interface IstDateParts {
+  year: number;
+  month: number; // 1..12
+  day: number; // 1..31
+  weekday: string;
+}
+
+/**
+ * Returns the calendar date parts (year, month 1..12, day 1..31, weekday)
+ * for `now` in `Asia/Kolkata` regardless of host OS timezone.
+ */
+export function getIstDateParts(now: Date = new Date()): IstDateParts {
+  const safeNow = Number.isNaN(now.getTime()) ? new Date() : now;
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: CLINIC_TIMEZONE,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(safeNow);
+  const year = Number(parts.find((p) => p.type === 'year')?.value ?? safeNow.getUTCFullYear());
+  const month = Number(parts.find((p) => p.type === 'month')?.value ?? safeNow.getUTCMonth() + 1);
+  const day = Number(parts.find((p) => p.type === 'day')?.value ?? safeNow.getUTCDate());
+  const weekday = safeNow.toLocaleDateString('en-IN', {
+    timeZone: CLINIC_TIMEZONE,
+    weekday: 'long',
+  });
+  return { year, month, day, weekday };
+}
+
 /**
  * Formats an ISO calendar date (`YYYY-MM-DD`) into a clear spoken/readable form
  * like `"10 December 2026"` so the agent always reads back the exact resolved date.
@@ -58,16 +89,47 @@ export function formatReadableCalendarDate(isoDate: string): string {
   const year = Number(match[1]);
   const monthIdx = Number(match[2]) - 1;
   const day = Number(match[3]);
-  const d = new Date(year, monthIdx, day);
+  const d = new Date(Date.UTC(year, monthIdx, day));
   if (
     Number.isNaN(d.getTime()) ||
-    d.getFullYear() !== year ||
-    d.getMonth() !== monthIdx ||
-    d.getDate() !== day
+    d.getUTCFullYear() !== year ||
+    d.getUTCMonth() !== monthIdx ||
+    d.getUTCDate() !== day
   ) {
     return String(isoDate || '').trim();
   }
   return d.toLocaleDateString('en-IN', {
+    timeZone: 'UTC',
+    day: 'numeric',
+    month: 'long',
+    year: 'numeric',
+  });
+}
+
+/**
+ * Formats an ISO calendar date (`YYYY-MM-DD`) with weekday and full year
+ * like `"Thursday, 10 December 2026"` for spoken readbacks and confirmations.
+ */
+export function formatReadableCalendarDateWithWeekday(isoDate: string): string {
+  const match = String(isoDate || '')
+    .trim()
+    .match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!match) return String(isoDate || '').trim();
+  const year = Number(match[1]);
+  const monthIdx = Number(match[2]) - 1;
+  const day = Number(match[3]);
+  const d = new Date(Date.UTC(year, monthIdx, day));
+  if (
+    Number.isNaN(d.getTime()) ||
+    d.getUTCFullYear() !== year ||
+    d.getUTCMonth() !== monthIdx ||
+    d.getUTCDate() !== day
+  ) {
+    return String(isoDate || '').trim();
+  }
+  return d.toLocaleDateString('en-IN', {
+    timeZone: 'UTC',
+    weekday: 'long',
     day: 'numeric',
     month: 'long',
     year: 'numeric',
@@ -76,7 +138,7 @@ export function formatReadableCalendarDate(isoDate: string): string {
 
 /**
  * Verifies strict `YYYY-MM-DD` format AND real calendar validity (rejects symptom text,
- * freeform strings, and impossible dates like `2026-02-31`).
+ * freeform strings, hallucinated years, and impossible dates like `2026-02-31`).
  */
 export function isValidRealIsoDate(isoDate: string): boolean {
   const match = String(isoDate || '')
@@ -86,18 +148,19 @@ export function isValidRealIsoDate(isoDate: string): boolean {
   const year = Number(match[1]);
   const monthIdx = Number(match[2]) - 1;
   const day = Number(match[3]);
-  const d = new Date(year, monthIdx, day);
+  if (year < 2000 || year > 2100) return false;
+  const d = new Date(Date.UTC(year, monthIdx, day));
   return (
     !Number.isNaN(d.getTime()) &&
-    d.getFullYear() === year &&
-    d.getMonth() === monthIdx &&
-    d.getDate() === day
+    d.getUTCFullYear() === year &&
+    d.getUTCMonth() === monthIdx &&
+    d.getUTCDate() === day
   );
 }
 
 /**
  * Verifies the value is a real `YYYY-MM-DD` calendar date and is NOT in the past
- * (today or future is accepted; past dates and non-date strings are rejected).
+ * against `Asia/Kolkata` today (today or future is accepted; past dates and non-date strings are rejected).
  */
 export function isValidFutureIsoDate(
   isoDate: string,
@@ -137,34 +200,34 @@ export interface RelativeDateContext {
 }
 
 export function formatRelativeDates(now: Date = new Date()): RelativeDateContext {
-  const fmtIso = (d: Date): string => {
-    const year = d.getFullYear();
-    const month = String(d.getMonth() + 1).padStart(2, '0');
-    const day = String(d.getDate()).padStart(2, '0');
+  const fmtIsoUtc = (d: Date): string => {
+    const year = d.getUTCFullYear();
+    const month = String(d.getUTCMonth() + 1).padStart(2, '0');
+    const day = String(d.getUTCDate()).padStart(2, '0');
     return `${year}-${month}-${day}`;
   };
 
-  const fmtReadable = (d: Date): string =>
+  const fmtReadableUtc = (d: Date): string =>
     d.toLocaleDateString('en-IN', {
+      timeZone: 'UTC',
       weekday: 'long',
       day: 'numeric',
       month: 'long',
       year: 'numeric',
     });
 
-  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  const tomorrow = new Date(today);
-  tomorrow.setDate(today.getDate() + 1);
-  const dayAfter = new Date(today);
-  dayAfter.setDate(today.getDate() + 2);
+  const ist = getIstDateParts(now);
+  const today = new Date(Date.UTC(ist.year, ist.month - 1, ist.day));
+  const tomorrow = new Date(Date.UTC(ist.year, ist.month - 1, ist.day + 1));
+  const dayAfter = new Date(Date.UTC(ist.year, ist.month - 1, ist.day + 2));
 
   return {
-    todayIso: fmtIso(today),
-    todayReadable: fmtReadable(today),
-    tomorrowIso: fmtIso(tomorrow),
-    tomorrowReadable: fmtReadable(tomorrow),
-    dayAfterIso: fmtIso(dayAfter),
-    dayAfterReadable: fmtReadable(dayAfter),
+    todayIso: fmtIsoUtc(today),
+    todayReadable: fmtReadableUtc(today),
+    tomorrowIso: fmtIsoUtc(tomorrow),
+    tomorrowReadable: fmtReadableUtc(tomorrow),
+    dayAfterIso: fmtIsoUtc(dayAfter),
+    dayAfterReadable: fmtReadableUtc(dayAfter),
   };
 }
 

@@ -170,6 +170,26 @@ export function isUnusualClinicTime(canonicalTime: string): boolean {
   return h === 12 || (h >= 1 && h <= 5);
 }
 
+/**
+ * Returns true if a canonical time falls outside OPD clinic hours (night time:
+ * 9:01 PM – 11:59 PM or 12:00 AM – 6:59 AM), so night slots are never saved for OPD.
+ */
+export function isNightTimeForOpd(canonicalTime: string): boolean {
+  const parsed = parseHindiTime(canonicalTime);
+  const canonical = parsed.status === 'resolved' && parsed.canonicalTime
+    ? parsed.canonicalTime
+    : String(canonicalTime || '').trim();
+  const m = canonical.match(/^(\d{1,2}):(\d{2})\s*(AM|PM)$/i);
+  if (!m) return false;
+  const h = Number(m[1]);
+  const min = Number(m[2]);
+  const mer = m[3].toUpperCase();
+  if (mer === 'AM') {
+    return h === 12 || (h >= 1 && h <= 6);
+  }
+  return (h >= 10 && h <= 11) || (h === 9 && min > 0);
+}
+
 function buildResolved(
   hour: number,
   minute: number,
@@ -284,6 +304,17 @@ export function stripScheduleTimeRanges(text: string): string {
       ' '
     )
     .replace(
+      /\b\d{1,2}:\d{2}\s*(?:-|–|—|to|se|से)\s*\d{1,2}:\d{2}\b/giu,
+      ' '
+    )
+    .replace(
+      new RegExp(
+        `(?:${PERIOD_TOKEN_PATTERN}\\s+${LINKER_WORDS})?(?:\\b\\d{1,2}(?::\\d{2})?|${SPOKEN_HOUR_PATTERN})\\s*(?:baje|बजे)?\\s*(?:se|से|to|-|–|—)\\s*(?:${PERIOD_TOKEN_PATTERN}\\s+${LINKER_WORDS})(?:\\d{1,2}(?::\\d{2})?|${SPOKEN_HOUR_PATTERN})(?:\\s*(?:baje|बजे))?(?:\\s*(?:tak|तक))?`,
+        'giu'
+      ),
+      ' '
+    )
+    .replace(
       new RegExp(
         `(?:${PERIOD_TOKEN_PATTERN}\\s+${LINKER_WORDS})?(?:\\b\\d{1,2}(?::\\d{2})?|${SPOKEN_HOUR_PATTERN})\\s*(?:baje|बजे)?\\s*(?:se|से|to|-|–|—)\\s*(?:${PERIOD_TOKEN_PATTERN}\\s+${LINKER_WORDS})?(?:\\b\\d{1,2}(?::\\d{2})?|${SPOKEN_HOUR_PATTERN})\\s*(?:baje|बजे)(?:\\s*(?:tak|तक))?`,
         'giu'
@@ -312,12 +343,28 @@ export function parseHindiTime(raw: string): ParsedHindiTime {
       /(?:^|[\s,।.!?])(?:subah|savere|sawere|morning|सुबह|सवेरे)(?:$|[\s,।.!?])/iu.test(
         low
       );
-    const hasExplicitEveningOrNightWord =
-      /(?:^|[\s,।.!?])(?:shaam|sham|evening|raat|rat|night|शाम|रात)(?:$|[\s,।.!?])/iu.test(
+    const hasExplicitAfternoonEveningWord =
+      /(?:^|[\s,।.!?])(?:dopahar|dophar|duphar|afternoon|noon|midday|shaam|sham|evening|दोपहर|शाम)(?:$|[\s,।.!?])/iu.test(
         low
       );
-    if (hasExplicitMorningWord && !hasExplicitEveningOrNightWord && h >= 1 && h <= 11) {
+    const hasExplicitNightWord =
+      /(?:^|[\s,।.!?])(?:raat|rat|night|रात)(?:$|[\s,।.!?])/iu.test(low);
+    if (
+      hasExplicitMorningWord &&
+      !hasExplicitAfternoonEveningWord &&
+      !hasExplicitNightWord &&
+      h >= 1 &&
+      h <= 11
+    ) {
       mer = 'AM';
+    } else if (
+      hasExplicitAfternoonEveningWord &&
+      !hasExplicitMorningWord &&
+      (h === 12 || (h >= 1 && h <= 10))
+    ) {
+      mer = 'PM';
+    } else if (hasExplicitNightWord && !hasExplicitMorningWord && h >= 6 && h <= 11) {
+      mer = 'PM';
     }
     if (h >= 1 && h <= 12 && min >= 0 && min <= 59) {
       return buildResolved(h, min, mer, ampm[0]);
@@ -457,7 +504,7 @@ export function resolveAmbiguousTimeQualifier(
   raw: string,
   pendingHour: number,
   pendingMinute = 0,
-  kind: 'ambiguous_12' | 'unusual_early_am' = 'ambiguous_12'
+  kind: 'ambiguous_12' | 'ambiguous_11' | 'unusual_early_am' = 'ambiguous_12'
 ): AmbiguousQualifierResolution | null {
   const low = toAsciiTimeDigits(raw).trim().toLowerCase();
   if (!low) return null;

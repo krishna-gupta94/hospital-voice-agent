@@ -54,7 +54,12 @@ import {
   buildSystemInstruction,
   getSpokenHospitalName,
 } from './systemPrompt.ts';
-import { buildAgentFunctionDeclarations, executeAgentTool } from './tools.ts';
+import {
+  buildAgentFunctionDeclarations,
+  buildDoubleBookingMessage,
+  executeAgentTool,
+  type ExistingBookingSummaryForSpeech,
+} from './tools.ts';
 import {
   ConversationController,
   NO_ANSWER_HARD_TIMEOUT_MS,
@@ -103,6 +108,7 @@ import {
 } from './outboundSpeechGuard.ts';
 import {
   formatReadableCalendarDate,
+  formatReadableCalendarDateWithWeekday,
   isValidPhone,
   parseAge,
 } from './detailExtractor.ts';
@@ -335,9 +341,11 @@ export class VoiceAgentSession {
   private saveBookingTotalAttempts = 0;
   private saveBookingIntentSignature = '';
   private saveBookingBlockedConflict = false;
+  private doubleBookingExisting: ExistingBookingSummaryForSpeech | null = null;
   private cancelledBookingId: string | null = null;
   private cancelOrRescheduleCompleted = false;
   private phoneAskCount = 0;
+  private partialPhoneStitchAsked = false;
   private emptyReplyCount = 0;
   private consecutiveEmptyRepliesThisTurn = 0;
   private maxTurnGapMs = 0;
@@ -347,6 +355,7 @@ export class VoiceAgentSession {
   private confirmStepCount = 0;
   private guardBlockCount = 0;
   private pastDateRejectedOnce = false;
+  private nightTimeRejectedOnce = false;
 
   private activeCallerDraftId: string | null = null;
   private activeCallerDraft = '';
@@ -1691,7 +1700,10 @@ export class VoiceAgentSession {
         this.pendingSuggestedOpenDate = nextOpenDateIso;
         const detailsCleared = this.collectedState.getDetails();
         this.syncControllerGuardContext();
-        this.controller.syncDetails(detailsCleared, Boolean(pendingPhoneReadbackAfter));
+        this.controller.syncDetails(
+          detailsCleared,
+          this.collectedState.needsPhoneReadbackHold()
+        );
         this.transport.sendEvent({ type: 'details', details: detailsCleared });
         this.syncHub.notifyCallDetailsUpdated(this.buildActiveCallSnapshot());
 
@@ -1984,15 +1996,47 @@ export class VoiceAgentSession {
     // 4. Phone partial-prefix progress (4..9 digits, e.g., 5+5 or 8+2), missing-digits ask ONCE,
     //    and hard cap of MAX_PHONE_ASKS_PER_CALL (2) phone asks per call!
     if (!isExistingFlow && preField === 'phone' && !isValidPhone(updatedDetails.phone)) {
+      const emitPhoneAskCapCallback = (): void => {
+        this.callbackOffered = true;
+        this.callbackAgreed = true;
+        this.controller.markWorkCompleteForAutoHangup(
+          'Phone ask cap reached — callback offered and call ended automatically',
+          'closing_clear_goodbye'
+        );
+        const callbackNum = this.settings.human_callback_number.trim();
+        const phoneFallback = isEnglish
+          ? callbackNum
+            ? `No problem, our reception team will call you back from ${callbackNum} to confirm your appointment. Thank you!`
+            : 'No problem, our reception team will call you back shortly to confirm your appointment. Thank you!'
+          : callbackNum
+            ? `कोई बात नहीं, अभी नंबर पूरा नहीं मिल पाया। हमारी रिसेप्शन टीम आपको ${callbackNum} से कॉल करके अपॉइंटमेंट कन्फर्म कर देगी। धन्यवाद!`
+            : 'कोई बात नहीं, अभी नंबर पूरा नहीं मिल पाया। हमारी रिसेप्शन टीम आपको कॉल करके अपॉइंटमेंट कन्फर्म कर देगी। धन्यवाद!';
+        console.warn(
+          `[VoiceSession ${this.sessionId}] Phone ask cap (${MAX_PHONE_ASKS_PER_CALL}) reached | phone_asks=${this.phoneAskCount} | action=offer_callback`
+        );
+        this.controller.beginForcedCleanStepLineTurn();
+        this.sendClientContent(
+          `Phone ask cap (${MAX_PHONE_ASKS_PER_CALL}) reached. Do NOT ask for the phone number again. Speak ONLY this line verbatim: "${phoneFallback}". ${this.getLanguageDirective()}`,
+          true
+        );
+        this.armTurnStallTimer(this.waitingWatchdogMs);
+      };
+
       if (
         phoneFragmentAfter &&
         phoneFragmentAfter !== prevPhoneFragment &&
-        phoneFragmentAfter.length >= 4 &&
+        phoneFragmentAfter.length >= 3 &&
         phoneFragmentAfter.length <= 9
       ) {
-        this.phoneAskCount += 1;
-        if (this.phoneAskCount > MAX_PHONE_ASKS_PER_CALL && offerCallbackIfReaskCapReached('phone')) {
+        const isFirstSubstantialHalf =
+          !this.partialPhoneStitchAsked && phoneFragmentAfter.length >= 5;
+        if (this.phoneAskCount >= MAX_PHONE_ASKS_PER_CALL && !isFirstSubstantialHalf) {
+          emitPhoneAskCapCallback();
           return;
+        }
+        this.partialPhoneStitchAsked = true;
+        if (this.phoneAskCount < MAX_PHONE_ASKS_PER_CALL) {
+          this.phoneAskCount += 1;
         }
         const remaining = 10 - phoneFragmentAfter.length;
         const partialDigitsSpoken = formatPhoneDigitByDigit(phoneFragmentAfter);
@@ -2011,25 +2055,11 @@ export class VoiceAgentSession {
         return;
       }
       if (phoneFailsAfter >= 2 && phoneFailsAfter > prevPhoneFails) {
-        this.phoneAskCount += 1;
-        if (this.phoneAskCount > MAX_PHONE_ASKS_PER_CALL || offerCallbackIfReaskCapReached('phone')) {
-          this.callbackOffered = true;
-          const callbackNum = this.settings.human_callback_number.trim();
-          const phoneFallback = isEnglish
-            ? callbackNum
-              ? `No problem, our reception team will call you back from ${callbackNum} to confirm your appointment. Thank you!`
-              : 'No problem, our reception team will call you back shortly to confirm your appointment. Thank you!'
-            : callbackNum
-              ? `कोई बात नहीं, अभी नंबर पूरा नहीं मिल पाया। हमारी रिसेप्शन टीम आपको ${callbackNum} से कॉल करके अपॉइंटमेंट कन्फर्म कर देगी। धन्यवाद!`
-              : 'कोई बात नहीं, अभी नंबर पूरा नहीं मिल पाया। हमारी रिसेप्शन टीम आपको कॉल करके अपॉइंटमेंट कन्फर्म कर देगी। धन्यवाद!';
-          this.controller.beginForcedCleanStepLineTurn();
-          this.sendClientContent(
-            `Phone ask cap (${MAX_PHONE_ASKS_PER_CALL}) reached. Do NOT ask for the phone number again. Speak ONLY this line verbatim: "${phoneFallback}". ${this.getLanguageDirective()}`,
-            true
-          );
-          this.armTurnStallTimer(this.waitingWatchdogMs);
+        if (this.phoneAskCount >= MAX_PHONE_ASKS_PER_CALL) {
+          emitPhoneAskCapCallback();
           return;
         }
+        this.phoneAskCount += 1;
         const slowDownLine = isEnglish
           ? 'No problem, please say your 10-digit mobile number slowly — first 5 digits, then the last 5 digits.'
           : 'कोई बात नहीं, कृपया अपना 10 अंकों का मोबाइल नंबर धीरे-धीरे बोल दीजिए — पहले 5 अंक, फिर आखिरी 5 अंक।';
@@ -2048,10 +2078,11 @@ export class VoiceAgentSession {
         (capture.lastPhoneDigitCount > 0 && capture.lastPhoneDigitCount !== 10) ||
         (phoneFailsAfter === 1 && phoneFailsAfter > prevPhoneFails && !phoneFragmentAfter)
       ) {
-        this.phoneAskCount += 1;
-        if (this.phoneAskCount > MAX_PHONE_ASKS_PER_CALL && offerCallbackIfReaskCapReached('phone')) {
+        if (this.phoneAskCount >= MAX_PHONE_ASKS_PER_CALL) {
+          emitPhoneAskCapCallback();
           return;
         }
+        this.phoneAskCount += 1;
         const phoneRetryLine = getFieldNotHeardLine(
           'phone',
           isEnglish ? 'english' : 'hindi'
@@ -2108,6 +2139,40 @@ export class VoiceAgentSession {
         return;
       }
       if (offerCallbackIfReaskCapReached('date')) {
+        return;
+      }
+    }
+
+    // 4a-2. Night-time OPD slot rejection (e.g. 11:00 PM / 10:00 PM / 6:00 AM):
+    //       reject cleanly without saving and ask once for a daytime clinic slot.
+    const nightTimeRejection = capture.rejectedFields.find(
+      (rej) => rej.field === 'time' && rej.reason === 'night_time_rejected'
+    );
+    if (
+      nightTimeRejection &&
+      !isExistingFlow &&
+      !this.savedBooking &&
+      !this.callbackOffered &&
+      !isFieldValidlyCaptured(updatedDetails, 'time')
+    ) {
+      if (!this.nightTimeRejectedOnce) {
+        this.nightTimeRejectedOnce = true;
+        const nightReaskLine = isEnglish
+          ? 'Sorry, OPD appointments are not available at night. Please choose a daytime clinic slot.'
+          : 'माफ़ कीजिए, रात के समय OPD अपॉइंटमेंट उपलब्ध नहीं होती। कृपया सुबह या शाम के क्लिनिक समय का स्लॉट बताइए।';
+        console.info(
+          `[VoiceSession ${this.sessionId}] Night-time OPD slot rejected — asking for clinic slot | raw="${nightTimeRejection.raw ?? ''}"`
+        );
+        this.controller.markClarificationUsed('time');
+        this.controller.beginForcedCleanStepLineTurn();
+        this.sendClientContent(
+          `The caller requested a night time (${nightTimeRejection.raw ?? ''}) which is outside OPD clinic hours. Do NOT store it. Speak ONLY this single line verbatim: "${nightReaskLine}". ${this.getLanguageDirective()}`,
+          true
+        );
+        this.armTurnStallTimer(this.waitingWatchdogMs);
+        return;
+      }
+      if (offerCallbackIfReaskCapReached('time')) {
         return;
       }
     }
@@ -2235,7 +2300,6 @@ export class VoiceAgentSession {
       !capture.changed
     ) {
       this.nonYesConfirmAttempts += 1;
-      this.confirmStepCount += 1;
       const callbackNum = this.settings.human_callback_number.trim();
       const callbackOffer = isEnglish
         ? callbackNum
@@ -2249,7 +2313,7 @@ export class VoiceAgentSession {
         : 'Kya ye jaankari sahi hai?';
       const shouldCloseUnconfirmed =
         this.nonYesConfirmAttempts >= 2 ||
-        this.confirmStepCount > MAX_CONFIRM_STEPS_PER_CALL;
+        this.confirmStepCount >= MAX_CONFIRM_STEPS_PER_CALL;
       if (shouldCloseUnconfirmed) {
         this.callbackOffered = true;
         this.callbackAgreed = true;
@@ -2257,6 +2321,8 @@ export class VoiceAgentSession {
           'Unconfirmed booking — callback offered and call ended automatically',
           'closing_clear_goodbye'
         );
+      } else {
+        this.confirmStepCount += 1;
       }
       const nextPrompt = !shouldCloseUnconfirmed
         ? `The caller did NOT confirm the summary (they said "${utterance}"). Do NOT call save_booking. Ask ONLY this short confirmation question once more verbatim: "${confirmPromptLine}" ${this.getLanguageDirective()}`
@@ -3146,6 +3212,22 @@ export class VoiceAgentSession {
               'closing_clear_goodbye'
             );
           }
+          const isEnglishCap = this.callerLanguage === 'english';
+          const callbackNumCap = this.settings.human_callback_number.trim();
+          const callbackFallbackHi = callbackNumCap
+            ? `माफ़ कीजिए, अभी अपॉइंटमेंट सेव करने में दिक्कत आ रही है। हमारी रिसेप्शन टीम आपको ${callbackNumCap} से कॉल करके कन्फर्म कर देगी। धन्यवाद!`
+            : 'माफ़ कीजिए, अभी अपॉइंटमेंट सेव करने में दिक्कत आ रही है। हमारी रिसेप्शन टीम आपको कॉल करके कन्फर्म कर देगी। धन्यवाद!';
+          const callbackFallbackEn = callbackNumCap
+            ? `I am sorry, there is trouble saving your appointment right now. Our reception team will call you back from ${callbackNumCap} to confirm. Thank you!`
+            : 'I am sorry, there is trouble saving your appointment right now. Our reception team will call you back shortly to confirm. Thank you!';
+          const conflictCapMsgHi = buildDoubleBookingMessage(
+            this.doubleBookingExisting,
+            'hindi'
+          );
+          const conflictCapMsgEn = buildDoubleBookingMessage(
+            this.doubleBookingExisting,
+            'english'
+          );
           functionResponses.push({
             id: toolId,
             name: toolName,
@@ -3154,9 +3236,15 @@ export class VoiceAgentSession {
               do_not_retry_save: true,
               stop_retrying: true,
               blocked_reason: capReason,
+              spoken_message_hi: this.saveBookingBlockedConflict
+                ? conflictCapMsgHi
+                : callbackFallbackHi,
+              spoken_message_en: this.saveBookingBlockedConflict
+                ? conflictCapMsgEn
+                : callbackFallbackEn,
               error: this.saveBookingBlockedConflict
-                ? 'STOP RETRYING save_booking. Tell the caller an appointment already exists for this phone/date and ask for a different date or time.'
-                : 'STOP RETRYING save_booking. Speak this Hindi fallback once and close: "माफ़ कीजिए, अभी अपॉइंटमेंट सेव करने में दिक्कत आ रही है। हमारी रिसेप्शन टीम आपको कॉल करके कन्फर्म कर देगी। धन्यवाद!"',
+                ? `STOP RETRYING save_booking. Speak this exact message verbatim: "${isEnglishCap ? conflictCapMsgEn : conflictCapMsgHi}"`
+                : `STOP RETRYING save_booking. Speak this fallback once and close: "${isEnglishCap ? callbackFallbackEn : callbackFallbackHi}"`,
             },
           });
           continue;
@@ -3252,7 +3340,9 @@ export class VoiceAgentSession {
             !isWrongToolBlock &&
             !isTimeMismatchBlock &&
             !isMissingFieldsBlock &&
-            !isInvalidDateBlock);
+            !isInvalidDateBlock &&
+            blockedReason !== 'invalid_problem_field' &&
+            blockedReason !== 'night_time_not_allowed');
         const isScheduleOrAvailabilityLookup =
           toolName === 'get_doctor_schedule' ||
           toolName === 'get_doctors_for_problem';
@@ -3266,6 +3356,8 @@ export class VoiceAgentSession {
             result.response = {
               ...result.response,
               stop_retrying: true,
+              spoken_message_hi: 'क्या यह जानकारी सही है?',
+              spoken_message_en: 'Is all this information correct?',
               error:
                 'STOP RETRYING save_booking until the caller responds! Ask "क्या यह जानकारी सही है?" once clearly and wait for the caller.',
             };
@@ -3274,9 +3366,30 @@ export class VoiceAgentSession {
           this.saveBookingBlockedConflict = true;
           this.slotConflictActive = true;
           this.isSlotConflictTurn = true;
+          const existingRaw = result.response.existing_booking as
+            | ExistingBookingSummaryForSpeech
+            | null
+            | undefined;
+          const existingId =
+            typeof result.response.existing_booking_id === 'string' &&
+            result.response.existing_booking_id.trim()
+              ? result.response.existing_booking_id.trim()
+              : existingRaw?.id || null;
+          this.doubleBookingExisting = existingRaw
+            ? { ...existingRaw, id: existingId }
+            : existingId
+              ? { id: existingId }
+              : null;
+          if (existingId && !this.matchedBookingId) {
+            this.matchedBookingId = existingId;
+          }
           if (this.controller.isConfirmationLocked()) {
             this.controller.unlockForSingleFieldChange('time');
           }
+          result.response = {
+            ...result.response,
+            stop_retrying: true,
+          };
         } else if (isInvalidDateBlock) {
           if (this.controller.isConfirmationLocked()) {
             this.controller.unlockForSingleFieldChange('date');
@@ -3285,8 +3398,23 @@ export class VoiceAgentSession {
             ...result.response,
             stop_retrying: true,
           };
+        } else if (blockedReason === 'invalid_problem_field') {
+          this.collectedState.clearServiceForContamination();
+          if (this.controller.isConfirmationLocked()) {
+            this.controller.unlockForSingleFieldChange('service');
+          }
+          result.response = {
+            ...result.response,
+            stop_retrying: true,
+          };
         } else if (isWrongToolBlock || isTimeMismatchBlock) {
           // Do NOT mark as slotConflictActive or unlock time; handle the exact reason cleanly in this turn.
+          if (
+            this.saveBookingAttemptsForIntent >= MAX_SAVE_BOOKING_ATTEMPTS_PER_INTENT &&
+            isTimeMismatchBlock
+          ) {
+            this.callbackOffered = true;
+          }
           result.response = {
             ...result.response,
             stop_retrying: true,
@@ -3345,15 +3473,21 @@ export class VoiceAgentSession {
           this.cancelOrRescheduleCompleted = true;
           this.matchedBookingId = result.booking.id;
           this.saveBookingBlockedConflict = false;
+          this.doubleBookingExisting = null;
           this.saveBookingAttemptsForIntent = 0;
+          this.saveBookingIntentSignature = '';
         } else if (
           result.booking &&
           (result.action === 'created' || result.action === 'updated')
         ) {
           this.savedBooking = result.booking;
           this.matchedBookingId = result.booking.id;
+          this.doubleBookingExisting = null;
           if (result.action === 'updated') {
             this.cancelOrRescheduleCompleted = true;
+            this.saveBookingBlockedConflict = false;
+            this.saveBookingAttemptsForIntent = 0;
+            this.saveBookingIntentSignature = '';
           }
         } else if (
           toolName === 'find_booking' &&
@@ -3652,20 +3786,34 @@ export class VoiceAgentSession {
         if (this.controller.isConfirmationLocked()) {
           this.controller.unlockForSingleFieldChange('time');
         }
-        this.syncControllerGuardContext();
-        const isEnglish = this.callerLanguage === 'english';
+        const existingRaw = result.response.existing_booking as
+          | ExistingBookingSummaryForSpeech
+          | null
+          | undefined;
         const existingId =
           typeof result.response.existing_booking_id === 'string' &&
           result.response.existing_booking_id.trim()
             ? result.response.existing_booking_id.trim()
-            : '';
-        const conflictLine = isEnglish
-          ? existingId
-            ? `An appointment already exists for this phone and date (ID ${existingId}). Please choose a different date or time.`
-            : 'Sorry, that time slot is already booked. What other time would work for you?'
+            : existingRaw?.id || null;
+        this.doubleBookingExisting = existingRaw
+          ? { ...existingRaw, id: existingId }
           : existingId
-            ? `इस नंबर और तारीख के लिए पहले से एक अपॉइंटमेंट मौजूद है (ID ${existingId})। कृपया कोई दूसरी तारीख या समय चुनें।`
-            : 'माफ़ कीजिए, यह स्लॉट पहले से बुक है। आप किस दूसरे समय पर आना चाहेंगे?';
+            ? { id: existingId }
+            : null;
+        if (existingId && !this.matchedBookingId) {
+          this.matchedBookingId = existingId;
+        }
+        this.syncControllerGuardContext();
+        const isEnglish = this.callerLanguage === 'english';
+        const conflictLine = isEnglish
+          ? typeof result.response.spoken_message_en === 'string' &&
+            result.response.spoken_message_en.trim()
+            ? result.response.spoken_message_en.trim()
+            : buildDoubleBookingMessage(this.doubleBookingExisting, 'english')
+          : typeof result.response.spoken_message_hi === 'string' &&
+              result.response.spoken_message_hi.trim()
+            ? result.response.spoken_message_hi.trim()
+            : buildDoubleBookingMessage(this.doubleBookingExisting, 'hindi');
         this.controller.beginForcedCleanStepLineTurn();
         this.sendClientContent(
           `Slot conflict while saving. DO NOT retry save_booking or say booked. Speak ONLY this line verbatim: "${conflictLine}". ${this.getLanguageDirective()}`,
@@ -3675,12 +3823,31 @@ export class VoiceAgentSession {
       } else {
         this.syncControllerGuardContext();
         const isEnglish = this.callerLanguage === 'english';
-        const failLine = isEnglish
-          ? 'I am sorry, the system could not save your appointment right now. Our reception team will help you shortly.'
-          : 'माफ़ कीजिए, अभी सिस्टम में अपॉइंटमेंट सेव नहीं हो पाई। हमारी रिसेप्शन टीम आपको थोड़ी देर में कॉल करके कन्फर्म कर देगी।';
+        const specificMsg = isEnglish
+          ? typeof result.response.spoken_message_en === 'string'
+            ? result.response.spoken_message_en.trim()
+            : ''
+          : typeof result.response.spoken_message_hi === 'string'
+            ? result.response.spoken_message_hi.trim()
+            : '';
+        const callbackNum = this.settings.human_callback_number.trim();
+        const hitRetryCap =
+          this.saveBookingAttemptsForIntent >= MAX_SAVE_BOOKING_ATTEMPTS_PER_INTENT;
+        if (hitRetryCap) {
+          this.callbackOffered = true;
+        }
+        const failLine =
+          specificMsg ||
+          (isEnglish
+            ? callbackNum
+              ? `I am sorry, the system could not save your appointment right now. Our reception team will call you back from ${callbackNum} to confirm. Thank you!`
+              : 'I am sorry, the system could not save your appointment right now. Our reception team will call you back shortly to confirm. Thank you!'
+            : callbackNum
+              ? `माफ़ कीजिए, अभी सिस्टम में अपॉइंटमेंट सेव नहीं हो पाई। हमारी रिसेप्शन टीम आपको ${callbackNum} से कॉल करके कन्फर्म कर देगी। धन्यवाद!`
+              : 'माफ़ कीजिए, अभी सिस्टम में अपॉइंटमेंट सेव नहीं हो पाई। हमारी रिसेप्शन टीम आपको थोड़ी देर में कॉल करके कन्फर्म कर देगी।');
         this.controller.beginForcedCleanStepLineTurn();
         this.sendClientContent(
-          `save_booking FAILED. DO NOT announce the appointment as booked. Speak ONLY this honest apology verbatim: "${failLine}". ${this.getLanguageDirective()}`,
+          `save_booking FAILED (${fbReason}). DO NOT announce the appointment as booked and DO NOT retry blindly. Speak ONLY this line verbatim: "${failLine}". ${this.getLanguageDirective()}`,
           true
         );
         this.armTurnStallTimer(this.waitingWatchdogMs);
@@ -3703,7 +3870,7 @@ export class VoiceAgentSession {
   ): string {
     const isEnglish = this.callerLanguage === 'english';
     if (this.savedBooking) {
-      const readableDate = formatReadableCalendarDate(
+      const readableDate = formatReadableCalendarDateWithWeekday(
         this.savedBooking.appointment_date
       );
       const spokenTime = isEnglish
@@ -4367,7 +4534,7 @@ export class VoiceAgentSession {
         case 'doctor_name':
           return `Alright, I have noted ${newValue}.`;
         case 'date':
-          return `Alright, I have noted the date as ${formatReadableCalendarDate(newValue)}.`;
+          return `Alright, I have noted the date as ${formatReadableCalendarDateWithWeekday(newValue)}.`;
         case 'time':
           return `Alright, I have noted the time as ${formatSpokenTimeEnglish(newValue)}.`;
         default:
@@ -4386,7 +4553,7 @@ export class VoiceAgentSession {
       case 'doctor_name':
         return `ठीक है, डॉक्टर ${newValue} नोट कर लिया।`;
       case 'date':
-        return `ठीक है, तारीख ${formatReadableCalendarDate(newValue)} नोट कर ली।`;
+        return `ठीक है, तारीख ${formatReadableCalendarDateWithWeekday(newValue)} नोट कर ली।`;
       case 'time':
         return `ठीक है, समय ${formatSpokenTimeHindi(newValue)} नोट कर लिया।`;
       default:
@@ -4407,9 +4574,36 @@ export class VoiceAgentSession {
       this.callerLanguage === 'english' ? 'english' : 'hindi';
     if (action.kind === 'reminder') {
       const field = action.field;
-      // On confirm step after summary, ask "Kya ye jaankari sahi hai?" once more (never save on silence!)
+      // On confirm step after summary, ask "Kya ye jaankari sahi hai?" at most once more (never save on silence!)
       if (field === 'confirm' && this.summarySpokenForCurrentState && !this.savedBooking) {
         this.nonYesConfirmAttempts += 1;
+        if (
+          this.nonYesConfirmAttempts >= 2 ||
+          this.confirmStepCount >= MAX_CONFIRM_STEPS_PER_CALL
+        ) {
+          const callbackNum = this.settings.human_callback_number.trim();
+          const callbackOffer =
+            lang === 'english'
+              ? callbackNum
+                ? `No problem, our reception team will call you back from ${callbackNum}. Thank you.`
+                : 'No problem, our reception team will call you back shortly. Thank you.'
+              : callbackNum
+                ? `कोई बात नहीं, हमारी रिसेप्शन टीम आपको ${callbackNum} से कॉल बैक कर लेगी। धन्यवाद!`
+                : 'कोई बात नहीं, हमारी रिसेप्शन टीम आपको थोड़ी देर में कॉल बैक कर लेगी। धन्यवाद!';
+          this.callbackOffered = true;
+          this.callbackAgreed = true;
+          this.controller.markWorkCompleteForAutoHangup(
+            'Unconfirmed booking after silence — callback offered and call ended automatically',
+            'closing_clear_goodbye'
+          );
+          this.controller.beginForcedCleanStepLineTurn();
+          this.sendClientContent(
+            `Confirm step cap (${MAX_CONFIRM_STEPS_PER_CALL}) reached after silence. Do NOT save the booking. Speak ONLY this callback line verbatim ONCE and stop: "${callbackOffer}"`,
+            true
+          );
+          return;
+        }
+        this.confirmStepCount += 1;
         this.sendClientContent(
           `The caller has been silent after the summary. Do NOT save the booking. Ask ONLY this line verbatim: "Kya ye jaankari sahi hai?"`,
           true
